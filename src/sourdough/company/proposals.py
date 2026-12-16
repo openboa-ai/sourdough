@@ -12,6 +12,7 @@ from sourdough.company.outbound import (
     OutboundExecutor,
     assert_no_unknown_blocking_actions_tx,
     debit_financial_window,
+    enforce_and_debit_commons_quota_tx,
     release_financial_window,
     unblock_task_if_no_open_proposals_tx,
     upsert_unknown_reconciliation_proposal_tx,
@@ -19,6 +20,7 @@ from sourdough.company.outbound import (
 from sourdough.company.validators import (
     NonNegInt,
     StrictModel,
+    assert_agent_connector_allowed_tx,
     assert_no_inflight_task_work_tx,
     require_non_blank,
     require_row,
@@ -523,7 +525,19 @@ class ProposalService:
             if conn is None:
                 raise ConflictError("connector_disabled", "Connector is disabled or missing.")
             connector_row = dict(conn)
+            assert_agent_connector_allowed_tx(
+                tx, agent_id=agent_id, connector_slug=str(connector_row["slug"])
+            )
             secret_val = self._outbound.load_active_connector_secret(tx, connector_row["secret_id"])
+            enforce_and_debit_commons_quota_tx(
+                tx,
+                connector=connector_row,
+                agent_id=agent_id,
+                task_priority=1,
+                epoch_seconds=int(now_dt.timestamp()),
+                now=now,
+                allow_override=True,
+            )
             self._cas_proposal_tx(
                 tx,
                 proposal_id=prop_id,

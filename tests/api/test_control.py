@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import stat
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING
@@ -276,12 +277,26 @@ async def test_control_and_worker_plane_security_crud_mcp_undo_and_sse(
             )
             assert r_ag.status_code == 201
             lead_id = str(r_ag.json()["agent_id"])
+            assert r_ag.json()["allowed_connectors_json"] is None
             assert len((await ctrl.get("/api/v1/agents", headers=auth)).json()["agents"]) == 1
-            assert (
-                await ctrl.patch(
-                    f"/api/v1/agents/{lead_id}", headers=auth, json={"role_summary": "Builder"}
-                )
-            ).status_code == 200
+            r_ag_patch = await ctrl.patch(
+                f"/api/v1/agents/{lead_id}",
+                headers=auth,
+                json={"role_summary": "Builder", "allowed_connectors": ["broker", "data"]},
+            )
+            assert r_ag_patch.status_code == 200
+            assert r_ag_patch.json()["allowed_connectors_json"] == '["broker", "data"]'
+            # Omitting allowed_connectors preserves existing allowlist; explicit null resets.
+            r_ag_keep = await ctrl.patch(
+                f"/api/v1/agents/{lead_id}", headers=auth, json={"role_summary": "Lead Builder"}
+            )
+            assert r_ag_keep.status_code == 200
+            assert r_ag_keep.json()["allowed_connectors_json"] == '["broker", "data"]'
+            r_ag_reset = await ctrl.patch(
+                f"/api/v1/agents/{lead_id}", headers=auth, json={"allowed_connectors": None}
+            )
+            assert r_ag_reset.status_code == 200
+            assert r_ag_reset.json()["allowed_connectors_json"] is None
 
             r_sec = await ctrl.post(
                 "/api/v1/secrets",
@@ -312,11 +327,38 @@ async def test_control_and_worker_plane_security_crud_mcp_undo_and_sse(
             assert r_conn.status_code == 201
             conn_id = str(r_conn.json()["connector_id"])
             assert (await ctrl.get("/api/v1/connectors", headers=auth)).status_code == 200
+            r_rl_set = await ctrl.patch(
+                f"/api/v1/connectors/{conn_id}",
+                headers=auth,
+                json={
+                    "rate_limit_policy": {
+                        "window_seconds": 60,
+                        "max_calls_total": 5,
+                        "per_agent_max_calls": 3,
+                        "p1_reserved_calls": 1,
+                    }
+                },
+            )
+            assert r_rl_set.status_code == 200
+            assert json.loads(str(r_rl_set.json()["rate_limit_policy_json"])) == {
+                "max_calls_total": 5,
+                "p1_reserved_calls": 1,
+                "per_agent_max_calls": 3,
+                "window_seconds": 60,
+            }
+            # Omitting rate_limit_policy preserves it; explicit null clears it to "{}".
+            r_rl_keep = await ctrl.patch(
+                f"/api/v1/connectors/{conn_id}", headers=auth, json={"enabled": False}
+            )
+            assert r_rl_keep.status_code == 200
             assert (
-                await ctrl.patch(
-                    f"/api/v1/connectors/{conn_id}", headers=auth, json={"enabled": False}
-                )
-            ).status_code == 200
+                json.loads(str(r_rl_keep.json()["rate_limit_policy_json"]))["window_seconds"] == 60
+            )
+            r_rl_clear = await ctrl.patch(
+                f"/api/v1/connectors/{conn_id}", headers=auth, json={"rate_limit_policy": None}
+            )
+            assert r_rl_clear.status_code == 200
+            assert r_rl_clear.json()["rate_limit_policy_json"] == "{}"
             assert (
                 await ctrl.post(f"/api/v1/secrets/{sec_id}/revoke", headers=auth)
             ).status_code == 200

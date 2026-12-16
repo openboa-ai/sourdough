@@ -7,6 +7,7 @@ import contextlib
 import inspect
 import json
 import shutil
+from enum import Enum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol
 
@@ -27,10 +28,35 @@ if TYPE_CHECKING:
     from sourdough.platform.git_cli import GitWorkspace
     from sourdough.platform.secrets import SecretScrubber
 
-__all__ = ("CompanyService", "PauseKillCallback", "policy_from_mapping", "policy_to_json")
+__all__ = (
+    "UNSET_CONNECTORS",
+    "CompanyService",
+    "PauseKillCallback",
+    "UnsetConnectors",
+    "policy_from_mapping",
+    "policy_to_json",
+)
+
+
+class UnsetConnectors(Enum):
+    """Sentinel distinguishing omitted `allowed_connectors` from explicit `None` reset."""
+
+    UNSET = 0
+
+
+UNSET_CONNECTORS: Final[UnsetConnectors] = UnsetConnectors.UNSET
 _SEVERITY_RANK: Final[Mapping[str, int]] = MappingProxyType(
     {"info": 0, "warning": 1, "critical": 2}
 )
+
+
+def _resolve_updated_connectors_json(
+    current_json: object, allowed_connectors: Sequence[str] | UnsetConnectors | None
+) -> str | None:
+    if isinstance(allowed_connectors, UnsetConnectors):
+        return current_json if isinstance(current_json, str) else None
+    cleaned = v.validate_allowed_connectors(allowed_connectors)
+    return None if cleaned is None else json.dumps(cleaned)
 
 
 class PauseKillCallback(Protocol):
@@ -504,6 +530,7 @@ class CompanyService:
         model: str,
         role_summary: str = "",
         writable_path_globs: Sequence[str] = (),
+        allowed_connectors: Sequence[str] | None = None,
         daily_budget_micros: int = 5_000_000,
     ) -> dict[str, object]:
         """Register one persistent living Agent."""
@@ -516,6 +543,8 @@ class CompanyService:
         if isinstance(daily_budget_micros, bool) or daily_budget_micros < 0:
             raise err.ValidationError("invalid_budget", "daily_budget_micros must be >= 0.")
         globs = list(v.validate_glob_sequence(writable_path_globs, "writable_path_globs"))
+        clean_conns = v.validate_allowed_connectors(allowed_connectors)
+        conns_json = None if clean_conns is None else json.dumps(clean_conns)
         agent_id, now = self.ids.new_id("agent"), now_utc_str(self.clock)
         params = (
             agent_id,
@@ -525,6 +554,7 @@ class CompanyService:
             harness,
             clean_model,
             json.dumps(globs),
+            conns_json,
             daily_budget_micros,
             now,
             now,
@@ -535,11 +565,16 @@ class CompanyService:
                 raise err.ConflictError("agent_slug_exists", f"Agent slug '{clean_slug}' exists.")
             tx.execute(
                 "INSERT INTO agents (agent_id, slug, name, role_summary, harness, model, "
-                "writable_path_globs_json, daily_budget_micros, status, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
+                "writable_path_globs_json, allowed_connectors_json, daily_budget_micros, status, "
+                "created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)",
                 params,
             )
-            detail = {"slug": clean_slug, "harness": harness, "model": clean_model}
+            detail: dict[str, object] = {
+                "slug": clean_slug,
+                "harness": harness,
+                "model": clean_model,
+                "allowed_connectors": clean_conns,
+            }
             self._audit_founder(tx, "agent.created", "agent", agent_id, detail)
             created = tx.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
         return v.require_row(created, "agent")
@@ -624,6 +659,7 @@ class CompanyService:
         status: kt.AgentStatus | None = None,
         model: str | None = None,
         writable_path_globs: Sequence[str] | None = None,
+        allowed_connectors: Sequence[str] | UnsetConnectors | None = UNSET_CONNECTORS,
         daily_budget_micros: int | None = None,
         role_summary: str | None = None,
     ) -> dict[str, object]:
@@ -639,12 +675,16 @@ class CompanyService:
             new_model = model.strip() if model is not None else str(row["model"])
             if not new_model:
                 raise err.ValidationError("invalid_agent", "Agent model cannot be empty.")
-            if writable_path_globs is not None:
-                new_globs = json.dumps(
+            new_globs = (
+                json.dumps(
                     list(v.validate_glob_sequence(writable_path_globs, "writable_path_globs"))
                 )
-            else:
-                new_globs = str(row["writable_path_globs_json"])
+                if writable_path_globs is not None
+                else str(row["writable_path_globs_json"])
+            )
+            new_conns_json = _resolve_updated_connectors_json(
+                row["allowed_connectors_json"], allowed_connectors
+            )
             new_budget = (
                 daily_budget_micros
                 if daily_budget_micros is not None
@@ -659,10 +699,26 @@ class CompanyService:
                 self._retire_agent_tx(tx, agent_id, now)
             tx.execute(
                 "UPDATE agents SET status = ?, model = ?, writable_path_globs_json = ?, "
-                "daily_budget_micros = ?, role_summary = ?, updated_at = ? WHERE agent_id = ?",
-                (new_status, new_model, new_globs, new_budget, new_role, now, agent_id),
+                "allowed_connectors_json = ?, daily_budget_micros = ?, role_summary = ?, "
+                "updated_at = ? WHERE agent_id = ?",
+                (
+                    new_status,
+                    new_model,
+                    new_globs,
+                    new_conns_json,
+                    new_budget,
+                    new_role,
+                    now,
+                    agent_id,
+                ),
             )
-            detail = {"status": new_status, "model": new_model}
+            detail: dict[str, object] = {
+                "status": new_status,
+                "model": new_model,
+                "allowed_connectors": (
+                    None if new_conns_json is None else json.loads(new_conns_json)
+                ),
+            }
             self._audit_founder(tx, "agent.updated", "agent", agent_id, detail)
             updated = tx.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
         if new_status == "paused":

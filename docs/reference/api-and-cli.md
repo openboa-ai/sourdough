@@ -14,10 +14,10 @@ Sourdough runs **two isolated HTTP listeners**:
 |---|---|
 | **Health & Briefing** | `GET /healthz` · `GET /api/v1/briefing` · `GET /api/v1/events` *(SSE live stream)* |
 | **Company & Workspace** | `POST /api/v1/company/init` *(`409` once initialized)* · `GET /api/v1/company` · `PUT /api/v1/company/policy` · `POST /api/v1/company/pause` · `POST /api/v1/company/resume` · `GET /api/v1/workspace/file` · `PUT /api/v1/workspace/protected-file` *(founder edits to `COMPANY.md`, `.sourdough/checks.json`, meta-skills)* |
-| **Agents & Triggers** | `GET /api/v1/agents` · `POST /api/v1/agents` · `PATCH /api/v1/agents/{id}` · `GET /api/v1/triggers` · `POST /api/v1/triggers` · `PATCH /api/v1/triggers/{id}` |
+| **Agents & Triggers** | `GET /api/v1/agents` · `POST /api/v1/agents` *(optional `allowed_connectors`: omitted/`null` = all, `[]` = none, `["slug", ...]` = allowlist)* · `PATCH /api/v1/agents/{id}` *(omitting `allowed_connectors` preserves; explicit `null` resets to all; `[]` revokes all)* · `GET /api/v1/triggers` · `POST /api/v1/triggers` · `PATCH /api/v1/triggers/{id}` |
 | **Tasks & Sessions** | `GET /api/v1/tasks` · `POST /api/v1/tasks` · `GET /api/v1/tasks/{id}` · `POST /api/v1/tasks/{id}/steer` · `POST /api/v1/tasks/{id}/cancel` · `POST /api/v1/tasks/{id}/undo` · `GET /api/v1/sessions/{id}/logs` |
 | **Proposals & Findings** | `GET /api/v1/proposals` · `POST /api/v1/proposals/{id}/resolve` *(requires `expected_payload_sha256`)* · `GET /api/v1/findings` · `PATCH /api/v1/findings/{id}` |
-| **Secrets, Connectors & Audit** | `GET /api/v1/secrets` · `POST /api/v1/secrets` *(creates or rotates active `slug`, requires `scope`)* · `POST /api/v1/secrets/{id}/revoke` · `GET /api/v1/connectors` · `POST /api/v1/connectors` · `PATCH /api/v1/connectors/{id}` · `GET /api/v1/external-actions` · `GET /api/v1/audit` |
+| **Secrets, Connectors & Audit** | `GET /api/v1/secrets` · `POST /api/v1/secrets` *(creates or rotates active `slug`, requires `scope`)* · `POST /api/v1/secrets/{id}/revoke` · `GET /api/v1/connectors` · `POST /api/v1/connectors` *(optional `rate_limit_policy`)* · `PATCH /api/v1/connectors/{id}` *(toggles `enabled` and/or sets/clears `rate_limit_policy`; omitting preserves, explicit `null` or `{}` clears)* · `GET /api/v1/external-actions` · `GET /api/v1/audit` |
 
 ---
 

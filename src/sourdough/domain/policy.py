@@ -30,6 +30,7 @@ from sourdough.domain.types import (
     CompanyPolicy,
     ConnectorKind,
     ConnectorOperationRule,
+    ConnectorRateLimitPolicy,
     HeaderAuth,
     PolicyEvaluation,
     StandingCheckSpec,
@@ -322,6 +323,76 @@ def evaluate_external_action_policy(
             stop_kind="financial_threshold",
             code="financial_threshold_stop",
             reason="Financial action exceeds autonomous approval ceiling.",
+        )
+    return PolicyEvaluation(allowed=True)
+
+
+def parse_rate_limit_policy(raw: Mapping[str, object] | None) -> ConnectorRateLimitPolicy | None:
+    """Parse optional connector `rate_limit_policy` mapping into a validated policy model."""
+    if not raw:
+        return None
+    try:
+        return ConnectorRateLimitPolicy.model_validate(dict(raw))
+    except PydanticValidationError as exc:
+        raise ValidationError(
+            "invalid_rate_limit_policy",
+            f"Invalid rate_limit_policy: {format_pydantic_errors(exc)}",
+        ) from exc
+
+
+def rate_limit_bucket_key(epoch_seconds: int, window_seconds: int) -> str:
+    """Compute canonical deterministic integer bucket key (`b<index>`) for a quota window."""
+    if (
+        isinstance(window_seconds, bool)
+        or not isinstance(window_seconds, int)
+        or window_seconds < 1
+    ):
+        raise ValidationError("invalid_rate_limit_policy", "window_seconds must be >= 1.")
+    bucket = max(0, int(epoch_seconds)) // window_seconds
+    return f"b{bucket}"
+
+
+def evaluate_commons_quota(
+    *,
+    priority: int,
+    window_calls: int,
+    agent_window_calls: int,
+    rate_limit: ConnectorRateLimitPolicy,
+) -> PolicyEvaluation:
+    """Deterministically enforce shared connector window cap, P1 reservation, and per-agent cap."""
+    if isinstance(priority, bool) or not isinstance(priority, int) or priority not in {1, 2, 3}:
+        raise ValidationError("invalid_priority", "Task priority must be 1, 2, or 3.")
+    w_calls = _require_non_negative_int(window_calls, "invalid_quota_count", "window_calls")
+    a_calls = _require_non_negative_int(
+        agent_window_calls, "invalid_quota_count", "agent_window_calls"
+    )
+    if w_calls >= rate_limit.max_calls_total:
+        return PolicyEvaluation(
+            allowed=False,
+            code="connector_rate_limit_exceeded",
+            reason=(
+                f"Connector window limit reached ({w_calls}/{rate_limit.max_calls_total} "
+                f"calls in {rate_limit.window_seconds}s window)."
+            ),
+        )
+    non_p1_cap = rate_limit.max_calls_total - rate_limit.p1_reserved_calls
+    if priority != 1 and w_calls >= non_p1_cap:
+        return PolicyEvaluation(
+            allowed=False,
+            code="commons_reserved_for_p1",
+            reason=(
+                f"Remaining {rate_limit.p1_reserved_calls} connector call(s) in this "
+                f"{rate_limit.window_seconds}s window are reserved for priority=1 tasks."
+            ),
+        )
+    if a_calls >= rate_limit.per_agent_max_calls:
+        return PolicyEvaluation(
+            allowed=False,
+            code="agent_rate_limit_exceeded",
+            reason=(
+                f"Agent window quota reached ({a_calls}/{rate_limit.per_agent_max_calls} "
+                f"calls in {rate_limit.window_seconds}s window)."
+            ),
         )
     return PolicyEvaluation(allowed=True)
 

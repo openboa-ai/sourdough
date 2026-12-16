@@ -11,7 +11,7 @@ import pytest
 
 from sourdough.domain.errors import ConflictError, InvariantError, NotFoundError, ValidationError
 from sourdough.domain.ids import Uuid7IdGenerator
-from sourdough.platform.db import CompanyDatabase
+from sourdough.platform.db import SCHEMA_VERSION, CompanyDatabase
 from sourdough.platform.host_files import write_exclusive_file
 from sourdough.platform.secrets import REDACTED_TOKEN, LocalAesGcmSecretStore, SecretScrubber
 
@@ -133,7 +133,7 @@ def test_sqlite_wal_lock_schema_and_audit_immutability(tmp_path: pathlib.Path) -
                 rtx.fetch_int("SELECT 'not-an-int'")
             ver_row = rtx.fetchone("PRAGMA user_version;")
             assert ver_row is not None
-            assert int(str(next(iter(ver_row.values())))) == 1
+            assert int(str(next(iter(ver_row.values())))) == SCHEMA_VERSION
             with pytest.raises(ValidationError):
                 rtx.fetch_bounded("SELECT audit_id FROM audit_log", limit=10_000)
             with pytest.raises(InvariantError), db.write_tx():
@@ -285,3 +285,130 @@ def test_secret_store_aes_gcm_and_scrubber(tmp_path: pathlib.Path) -> None:
     assert pem_ftr not in after_end
     assert "safe-tail" in after_end
     assert pem_stream.scrub_line("normal line") == "normal line"
+
+
+def test_sqlite_v1_to_v2_migration_preserves_data_and_enables_commons_windows(
+    tmp_path: pathlib.Path,
+) -> None:
+    company_dir = tmp_path / "v1-company"
+    company_dir.mkdir(parents=True)
+    db_path = company_dir / "state.db"
+    ts = "2026-06-15T12:00:00.000000Z"
+    raw = sqlite3.connect(str(db_path))
+    try:
+        raw.executescript(
+            """
+            PRAGMA journal_mode = WAL;
+            CREATE TABLE agents (
+                agent_id TEXT PRIMARY KEY,
+                slug TEXT NOT NULL UNIQUE CHECK (length(trim(slug)) > 0),
+                name TEXT NOT NULL CHECK (length(trim(name)) > 0),
+                role_summary TEXT NOT NULL DEFAULT '',
+                harness TEXT NOT NULL CHECK (harness IN ('codex', 'claude', 'gemini', 'scripted')),
+                model TEXT NOT NULL CHECK (length(trim(model)) > 0),
+                writable_path_globs_json TEXT NOT NULL DEFAULT '[]'
+                    CHECK (json_valid(writable_path_globs_json)),
+                daily_budget_micros INTEGER NOT NULL CHECK (daily_budget_micros >= 0),
+                status TEXT NOT NULL CHECK (status IN ('active', 'paused', 'retired')),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            ) STRICT;
+            CREATE TABLE connectors (
+                connector_id TEXT PRIMARY KEY,
+                slug TEXT NOT NULL UNIQUE CHECK (length(trim(slug)) > 0),
+                kind TEXT NOT NULL CHECK (kind IN ('http', 'mcp')),
+                base_url TEXT NOT NULL CHECK (length(trim(base_url)) > 0),
+                allowed_hosts_json TEXT NOT NULL CHECK (json_valid(allowed_hosts_json)),
+                allowed_methods_json TEXT NOT NULL CHECK (json_valid(allowed_methods_json)),
+                allowed_paths_json TEXT NOT NULL CHECK (json_valid(allowed_paths_json)),
+                allowed_tools_json TEXT NOT NULL DEFAULT '[]'
+                    CHECK (json_valid(allowed_tools_json)),
+                operation_rules_json TEXT NOT NULL DEFAULT '[]'
+                    CHECK (json_valid(operation_rules_json)),
+                secret_id TEXT,
+                auth_injection_json TEXT NOT NULL DEFAULT '{}'
+                    CHECK (json_valid(auth_injection_json)),
+                enabled INTEGER NOT NULL CHECK (enabled IN (0, 1)),
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            ) STRICT;
+            CREATE TABLE budget_windows (
+                window_kind TEXT NOT NULL CHECK (
+                    window_kind IN ('company_daily', 'company_monthly', 'agent_daily')
+                ),
+                scope_ref TEXT NOT NULL CHECK (length(trim(scope_ref)) > 0),
+                window_key TEXT NOT NULL CHECK (
+                    (window_kind = 'company_monthly'
+                     AND window_key GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]')
+                    OR (window_kind IN ('company_daily', 'agent_daily')
+                     AND window_key GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]')
+                ),
+                spent_micros INTEGER NOT NULL DEFAULT 0 CHECK (spent_micros >= 0),
+                financial_committed_micros INTEGER NOT NULL DEFAULT 0
+                    CHECK (financial_committed_micros >= 0),
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (window_kind, scope_ref, window_key)
+            ) STRICT;
+            PRAGMA user_version = 1;
+            """
+        )
+        raw.execute(
+            "INSERT INTO agents (agent_id, slug, name, harness, model, daily_budget_micros, "
+            "status, created_at, updated_at) "
+            "VALUES ('agt_legacy', 'legacy-bot', 'Legacy', 'scripted', 'm', 1000, 'active', ?, ?)",
+            (ts, ts),
+        )
+        raw.execute(
+            "INSERT INTO connectors (connector_id, slug, kind, base_url, allowed_hosts_json, "
+            "allowed_methods_json, allowed_paths_json, enabled, created_at, updated_at) "
+            "VALUES ('con_legacy', 'legacy', 'http', 'http://127.0.0.1:9', '[\"127.0.0.1\"]', "
+            "'[\"GET\"]', '[\"/\"]', 1, ?, ?)",
+            (ts, ts),
+        )
+        raw.execute(
+            "INSERT INTO budget_windows (window_kind, scope_ref, window_key, spent_micros, "
+            "financial_committed_micros, updated_at) "
+            "VALUES ('company_monthly', 'cmp_1', '2026-06', 123, 456, ?)",
+            (ts,),
+        )
+        raw.commit()
+    finally:
+        raw.close()
+
+    migrated = CompanyDatabase(company_dir)
+    try:
+        with migrated.read_tx() as rtx:
+            assert rtx.fetch_int("PRAGMA user_version;") == SCHEMA_VERSION
+            con = rtx.fetchone(
+                "SELECT rate_limit_policy_json FROM connectors WHERE connector_id = 'con_legacy'"
+            )
+            assert con is not None
+            assert con["rate_limit_policy_json"] == "{}"
+            ag = rtx.fetchone(
+                "SELECT allowed_connectors_json FROM agents WHERE agent_id = 'agt_legacy'"
+            )
+            assert ag is not None
+            assert ag["allowed_connectors_json"] is None
+            bw = rtx.fetchone(
+                "SELECT spent_micros, financial_committed_micros, call_count FROM budget_windows "
+                "WHERE window_kind = 'company_monthly' AND scope_ref = 'cmp_1'"
+            )
+            assert bw == {"spent_micros": 123, "financial_committed_micros": 456, "call_count": 0}
+        with migrated.write_tx() as wtx:
+            wtx.execute(
+                "INSERT INTO budget_windows (window_kind, scope_ref, window_key, call_count, "
+                "updated_at) VALUES ('connector_window', 'con_legacy', 'b42', 3, ?)",
+                (ts,),
+            )
+        with pytest.raises(sqlite3.IntegrityError), migrated.write_tx() as wtx:
+            wtx.execute(
+                "INSERT INTO budget_windows (window_kind, scope_ref, window_key, call_count, "
+                "updated_at) VALUES ('connector_window', 'con_legacy', 'bad-key', 1, ?)",
+                (ts,),
+            )
+        with pytest.raises(sqlite3.IntegrityError), migrated.write_tx() as wtx:
+            wtx.execute(
+                "UPDATE agents SET allowed_connectors_json = '{}' WHERE agent_id = 'agt_legacy'"
+            )
+    finally:
+        migrated.close()

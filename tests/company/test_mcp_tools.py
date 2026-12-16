@@ -1069,6 +1069,65 @@ async def test_mcp_protocol_auth_external_call_and_validation_edge_cases(
             str(_as_dict(_as_dict(fnd_res["result"])["structuredContent"])["evidence_json"])
         )
         assert ev_stored["reviewed_sha"] == "a" * 40
+
+        # 9. `sourdough_company_state` filters visible connectors strictly by agent allowlist.
+        ConnectorRegistry(company=svc).create_connector(
+            slug="public-feed",
+            kind="http",
+            base_url="http://127.0.0.1:9",
+            allowed_hosts=("127.0.0.1",),
+            allowed_methods=("POST",),
+            allowed_paths=("/feed",),
+        )
+        scoped_id = str(
+            svc.create_agent(
+                slug="scoped-agent",
+                name="Scoped",
+                harness="scripted",
+                model="test-model",
+                allowed_connectors=("public-feed",),
+            )["agent_id"]
+        )
+        zero_id = str(
+            svc.create_agent(
+                slug="zero-conn",
+                name="Zero",
+                harness="scripted",
+                model="test-model",
+                allowed_connectors=(),
+            )["agent_id"]
+        )
+        for aid, tid, sid, expected in (
+            (scoped_id, "tsk_sc_vis", "ses_sc_vis", ["public-feed"]),
+            (zero_id, "tsk_zr_vis", "ses_zr_vis", []),
+        ):
+            _seed_running_session(
+                db,
+                task_id=tid,
+                session_id=sid,
+                agent_id=aid,
+                mode="standard",
+                base_sha=base_sha,
+                now=now,
+            )
+            tok_v = mcp.issue_session_token(
+                session_id=sid, task_id=tid, agent_id=aid, mode="standard", clone_dir=tmp_path
+            )
+            _, st_res = await _rpc(
+                mcp,
+                tok_v,
+                {
+                    "jsonrpc": "2.0",
+                    "id": 22,
+                    "method": "tools/call",
+                    "params": {"name": "sourdough_company_state", "arguments": {}},
+                },
+            )
+            assert st_res is not None
+            sc = _as_dict(_as_dict(st_res["result"])["structuredContent"])
+            conns_val = sc["connectors"]
+            assert isinstance(conns_val, list)
+            assert [c["slug"] for c in conns_val] == expected
     finally:
         srv.shutdown()
         srv.server_close()

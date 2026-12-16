@@ -10,7 +10,9 @@ from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, Literal
 
 from sourdough.company.validators import (
+    assert_agent_connector_allowed_tx,
     parse_operation_rules,
+    parse_stored_rate_limit_policy,
     require_running_worker_tx,
     scrub_json_value,
 )
@@ -28,8 +30,10 @@ from sourdough.domain.ids import canonical_json_sha256
 from sourdough.domain.policy import (
     classify_connector_operation,
     compute_task_idempotency_key,
+    evaluate_commons_quota,
     evaluate_external_action_policy,
     has_ascii_ctl,
+    rate_limit_bucket_key,
     validate_http_allowlist,
 )
 
@@ -134,6 +138,77 @@ def release_financial_window(
         "MAX(0, financial_committed_micros - ?), updated_at = ? "
         "WHERE window_kind = 'company_monthly' AND scope_ref = ? AND window_key = ?",
         (amount_micros, now, company_id, month_key),
+    )
+
+
+def current_commons_window_calls(
+    tx: SqlTx, *, connector_id: str, agent_id: str, bucket_key: str
+) -> tuple[int, int]:
+    """Read `(connector_window_calls, agent_window_calls)` for one exact integer quota bucket."""
+    win_row = tx.fetchone(
+        "SELECT call_count FROM budget_windows "
+        "WHERE window_kind = 'connector_window' AND scope_ref = ? AND window_key = ?",
+        (connector_id, bucket_key),
+    )
+    ag_row = tx.fetchone(
+        "SELECT call_count FROM budget_windows "
+        "WHERE window_kind = 'connector_agent_window' AND scope_ref = ? AND window_key = ?",
+        (f"{connector_id}:{agent_id}", bucket_key),
+    )
+    return (
+        int(str(win_row["call_count"])) if win_row is not None else 0,
+        int(str(ag_row["call_count"])) if ag_row is not None else 0,
+    )
+
+
+def debit_commons_quota_window(
+    tx: SqlTx, *, connector_id: str, agent_id: str, bucket_key: str, now: str
+) -> None:
+    """Atomically increment connector and per-agent commons call counts for one bucket."""
+    for kind, scope_ref in (
+        ("connector_window", connector_id),
+        ("connector_agent_window", f"{connector_id}:{agent_id}"),
+    ):
+        tx.execute(
+            "INSERT INTO budget_windows (window_kind, scope_ref, window_key, spent_micros, "
+            "financial_committed_micros, call_count, updated_at) "
+            "VALUES (?, ?, ?, 0, 0, 1, ?) "
+            "ON CONFLICT(window_kind, scope_ref, window_key) DO UPDATE SET "
+            "call_count = call_count + 1, updated_at = excluded.updated_at",
+            (kind, scope_ref, bucket_key, now),
+        )
+
+
+def enforce_and_debit_commons_quota_tx(
+    tx: SqlTx,
+    *,
+    connector: Mapping[str, object],
+    agent_id: str,
+    task_priority: int,
+    epoch_seconds: int,
+    now: str,
+    allow_override: bool = False,
+) -> None:
+    """Enforce (unless founder override) and atomically debit connector commons quota."""
+    rate_limit = parse_stored_rate_limit_policy(str(connector.get("rate_limit_policy_json", "{}")))
+    if rate_limit is None:
+        return
+    connector_id = str(connector["connector_id"])
+    bucket_key = rate_limit_bucket_key(epoch_seconds, rate_limit.window_seconds)
+    if not allow_override:
+        win_calls, ag_calls = current_commons_window_calls(
+            tx, connector_id=connector_id, agent_id=agent_id, bucket_key=bucket_key
+        )
+        quota_ev = evaluate_commons_quota(
+            priority=task_priority,
+            window_calls=win_calls,
+            agent_window_calls=ag_calls,
+            rate_limit=rate_limit,
+        )
+        if not quota_ev.allowed:
+            raise PolicyDeniedError(quota_ev.code, quota_ev.reason)
+    debit_commons_quota_window(
+        tx, connector_id=connector_id, agent_id=agent_id, bucket_key=bucket_key, now=now
     )
 
 
@@ -451,8 +526,8 @@ class OutboundExecutor:
         clean_tool: str | None,
         method: str,
         path: str,
-    ) -> tuple[dict[str, object], str, str]:
-        require_running_worker_tx(
+    ) -> tuple[dict[str, object], str, str, int]:
+        task = require_running_worker_tx(
             tx,
             session_id=session_id,
             task_id=task_id,
@@ -460,9 +535,10 @@ class OutboundExecutor:
             forbid_review=True,
             missing_as_not_found=True,
         )
-        conn = tx.fetchone(
-            "SELECT * FROM connectors WHERE slug = ? AND enabled = 1", (connector_slug.strip(),)
-        )
+        task_priority = int(str(task["priority"]))
+        clean_slug = connector_slug.strip()
+        assert_agent_connector_allowed_tx(tx, agent_id=agent_id, connector_slug=clean_slug)
+        conn = tx.fetchone("SELECT * FROM connectors WHERE slug = ? AND enabled = 1", (clean_slug,))
         if conn is None:
             raise NotFoundError(
                 "connector_not_found", f"Enabled connector not found: {connector_slug!r}"
@@ -473,13 +549,13 @@ class OutboundExecutor:
             allowed_tools = {str(t).strip() for t in json.loads(str(conn["allowed_tools_json"]))}
             if clean_tool not in allowed_tools:
                 raise PolicyDeniedError("tool_not_allowlisted", f"MCP tool {clean_tool!r} denied.")
-            return dict(conn), "POST", f"/mcp/{clean_tool}"
+            return dict(conn), "POST", f"/mcp/{clean_tool}", task_priority
         if clean_tool is not None:
             raise ValidationError("invalid_http_call", "HTTP connector forbids tool_name.")
         eff_method, eff_path = _validate_http_connector_allowlist(
             conn=conn, method=method, path=path
         )
-        return dict(conn), eff_method, eff_path
+        return dict(conn), eff_method, eff_path, task_priority
 
     def _persist_held_action_tx(
         self,
@@ -619,7 +695,7 @@ class OutboundExecutor:
         with self._company.db.write_tx() as tx:
             comp, policy = self._company.require_active_company(tx)
             company_id = str(comp["company_id"])
-            conn, eff_method, eff_path = self._validate_caller_and_connector(
+            conn, eff_method, eff_path, task_priority = self._validate_caller_and_connector(
                 tx,
                 session_id=session_id,
                 task_id=task_id,
@@ -688,6 +764,14 @@ class OutboundExecutor:
                 )
                 return held, company_id, ext_id, conn, eff_method, eff_path, None
             secret_value = self.load_active_connector_secret(tx, conn["secret_id"])
+            enforce_and_debit_commons_quota_tx(
+                tx,
+                connector=conn,
+                agent_id=agent_id,
+                task_priority=task_priority,
+                epoch_seconds=int(now_dt.timestamp()),
+                now=now,
+            )
             budget_res, win_key = (0, None)
             if risk == "financial" and amount is not None:
                 debit_financial_window(

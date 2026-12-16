@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from sourdough.domain.errors import ValidationError
 
@@ -96,6 +96,25 @@ class ConnectorOperationRule:
     path_globs: tuple[str, ...] = ()
     tool_names: tuple[str, ...] = ()
     amount_field: str | None = None
+
+
+class ConnectorRateLimitPolicy(BaseModel):
+    """Per-connector commons quota and P1 emergency capacity reservation policy."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", strict=True, allow_inf_nan=False)
+
+    window_seconds: int = Field(ge=1, le=86_400)
+    max_calls_total: int = Field(ge=1, le=1_000_000)
+    per_agent_max_calls: int = Field(ge=1, le=1_000_000)
+    p1_reserved_calls: int = Field(default=0, ge=0, le=1_000_000)
+
+    @model_validator(mode="after")
+    def _validate_bounds(self) -> ConnectorRateLimitPolicy:
+        if self.per_agent_max_calls > self.max_calls_total:
+            raise ValueError("per_agent_max_calls cannot exceed max_calls_total.")
+        if self.p1_reserved_calls > self.max_calls_total:
+            raise ValueError("p1_reserved_calls cannot exceed max_calls_total.")
+        return self
 
 
 @dataclass(frozen=True, slots=True)
