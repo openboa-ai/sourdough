@@ -436,7 +436,8 @@ async def test_container_sandbox_provider_production_gate_readonly_and_hardening
                 )
             assert exc_root.value.code == "container_worker_user_requires_root"
 
-    # 3. Root server + distinct unprivileged worker enforces hardening, RO review + safe.directory.
+    # 3. Root server + distinct unprivileged worker enforces ownership check, hardening, RO review
+    #    + safe.directory, and 1-session serialization.
     chowned: list[tuple[int, int]] = []
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(os, "geteuid", lambda: 0)
@@ -449,6 +450,13 @@ async def test_container_sandbox_provider_production_gate_readonly_and_hardening
         sb = ContainerSandboxProvider(company_dir=cdir, is_production=False, worker_user="worker")
         assert sb.is_oci is False
         assert sb.subprocess_user_group == (distinct_uid, distinct_gid)
+
+        # Non-server-owned company_dir fails closed with company_dir_ownership_mismatch.
+        if os.getuid() != 0:
+            with pytest.raises(ForbiddenError) as exc_own:
+                sb._harden_company_dir()
+            assert exc_own.value.code == "company_dir_ownership_mismatch"
+            mp.setattr(os, "geteuid", os.getuid)
 
         with pytest.raises(ForbiddenError):
             sb.prepare_worker_launch(
@@ -527,8 +535,25 @@ async def test_container_sandbox_provider_production_gate_readonly_and_hardening
     assert outside.read_text(encoding="utf-8") == "keep"
     assert stat.S_IMODE(outside.lstat().st_mode) == 0o600
 
-    # Verify _exec_bounded and run_airgapped_command drop UID/GID with extra_groups=[].
+    # Verify iterative remove_path_sync cleans deeply nested trees without RecursionError.
+    deep_root = cdir / "clones" / "ses_deep"
+    cur_d = deep_root
+    for idx in range(150):
+        cur_d = cur_d / f"d{idx}"
+    cur_d.mkdir(parents=True)
+    (cur_d / "leaf.txt").write_text("ok", encoding="utf-8")
+    old_limit = sys.getrecursionlimit()
+    try:
+        sys.setrecursionlimit(120)
+        remove_path_sync(deep_root)
+    finally:
+        sys.setrecursionlimit(old_limit)
+    assert not deep_root.exists()
+
+    # Verify _exec_bounded and run_airgapped_command drop UID/GID with extra_groups=[] and reap
+    # the check process group even on normal completion.
     captured_kwargs: list[dict[str, object]] = []
+    killed_pgids: list[int] = []
 
     class _FakeProc:
         pid = 51001
@@ -551,6 +576,7 @@ async def test_container_sandbox_provider_production_gate_readonly_and_hardening
     with pytest.MonkeyPatch.context() as mp:
         mp.setattr(os, "fchown", lambda _fd, _u, _g: None)
         mp.setattr(os, "chown", lambda *_a, **_kw: None)
+        mp.setattr(os, "killpg", lambda pg, _sig: killed_pgids.append(pg))
         mp.setattr(asyncio, "create_subprocess_exec", _fake_exec)
         res_chk = await sb.run_airgapped_command(
             work_dir=chk_dir,
@@ -558,24 +584,36 @@ async def test_container_sandbox_provider_production_gate_readonly_and_hardening
             timeout_seconds=10,
         )
     assert res_chk.exit_code == 0
+    assert 51001 in killed_pgids
     assert stat.S_IMODE(chk_dir.lstat().st_mode) == 0o700
     assert captured_kwargs[-1]["user"] == check_uid
     assert captured_kwargs[-1]["group"] == check_gid
     assert captured_kwargs[-1]["extra_groups"] == []
 
-    # Verify startup reap_orphans kills both tracked PIDs and marked /proc orphans while ignoring
-    # unrelated UIDs.
+    # Verify startup reap_orphans verifies (pid, starttime) against PID reuse while killing marked
+    # /proc orphans and ignoring unrelated UIDs.
     fake_proc = tmp_path / "fake_proc"
-    for pid_str, uid_val, env_bytes in (
-        ("42001", distinct_uid, b"PATH=/usr/bin\x00"),
-        ("42002", check_uid, f"SOURDOUGH_CONTAINER_COMPANY_ID={sb._company_marker}\x00".encode()),
-        ("42003", 99999, f"SOURDOUGH_CONTAINER_COMPANY_ID={sb._company_marker}\x00".encode()),
+
+    def stat_line(pid_i: int, st_i: int) -> str:
+        return f"{pid_i} (worker) S " + " ".join(["0"] * 18) + f" {st_i} 0\n"
+
+    for pid_str, uid_val, st_val, env_bytes in (
+        ("42001", distinct_uid, 7777, b"PATH=/usr/bin\x00"),
+        (
+            "42002",
+            check_uid,
+            8888,
+            f"SOURDOUGH_CONTAINER_COMPANY_ID={sb._company_marker}\x00".encode(),
+        ),
+        ("42003", 99999, 9999, f"SOURDOUGH_CONTAINER_COMPANY_ID={sb._company_marker}\x00".encode()),
+        ("42004", distinct_uid, 5555, b"PATH=/usr/bin\x00"),
     ):
         pdir = fake_proc / pid_str
         pdir.mkdir(parents=True)
         (pdir / "status").write_text(f"Uid:\t{uid_val}\t{uid_val}\t{uid_val}\t{uid_val}\n")
+        (pdir / "stat").write_text(stat_line(int(pid_str), st_val))
         (pdir / "environ").write_bytes(env_bytes)
-    sb.register_worker_pid(42001)
+    sb._pids_file().write_text("42001 7777\n42004 1111\n", encoding="ascii")
     killed_pids: list[int] = []
 
     def _record_kill(pid: int) -> bool:

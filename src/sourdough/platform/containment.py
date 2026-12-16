@@ -386,6 +386,8 @@ async def _exec_bounded(
         raise
     finally:
         if on_pid is not None:
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
             on_pid[1](proc.pid)
     elapsed_ms = max(0, int((time.monotonic() - started) * 1000))
     return SandboxCommandResult(
@@ -878,6 +880,28 @@ _FILE_OPEN_FLAGS: Final[int] = (
 )
 
 
+def _open_rel_dir_nofollow(
+    root_fd: int, rel_parts: tuple[str, ...], *, unlock_on_eacces: bool
+) -> int:
+    cur = os.dup(root_fd)
+    try:
+        for part in rel_parts:
+            try:
+                nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur)
+            except PermissionError:
+                if not unlock_on_eacces:
+                    raise
+                os.chmod(part, 0o700, dir_fd=cur)
+                nxt = os.open(part, _DIR_OPEN_FLAGS, dir_fd=cur)
+            os.close(cur)
+            cur = nxt
+    except BaseException:
+        os.close(cur)
+        raise
+    else:
+        return cur
+
+
 def _walk_dirfd_nofollow(
     dfd: int,
     *,
@@ -886,34 +910,33 @@ def _walk_dirfd_nofollow(
     top_down: bool = False,
     unlock_on_eacces: bool = False,
 ) -> None:
-    if top_down:
-        on_dir(dfd)
-    for name in os.listdir(dfd):
-        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
-        if stat.S_ISLNK(st.st_mode):
-            continue
-        if stat.S_ISDIR(st.st_mode):
-            try:
-                child_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=dfd)
-            except PermissionError:
-                if not unlock_on_eacces:
-                    raise
-                os.chmod(name, 0o700, dir_fd=dfd)
-                child_fd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=dfd)
-            try:
-                _walk_dirfd_nofollow(
-                    child_fd,
-                    on_dir=on_dir,
-                    on_entry=on_entry,
-                    top_down=top_down,
-                    unlock_on_eacces=unlock_on_eacces,
-                )
-            finally:
-                os.close(child_fd)
-        elif on_entry is not None:
-            on_entry(dfd, name, st)
-    if not top_down:
-        on_dir(dfd)
+    """Iteratively walk a directory tree with O(1) open fds and O_NOFOLLOW at every step."""
+    stack: list[tuple[tuple[str, ...], bool]] = [((), False)]
+    while stack:
+        rel_parts, post_visit = stack.pop()
+        cur_fd = _open_rel_dir_nofollow(dfd, rel_parts, unlock_on_eacces=unlock_on_eacces)
+        try:
+            if post_visit:
+                on_dir(cur_fd)
+                continue
+            if top_down:
+                on_dir(cur_fd)
+            else:
+                stack.append((rel_parts, True))
+            subdirs: list[tuple[str, ...]] = []
+            with os.scandir(cur_fd) as it:
+                names = [entry.name for entry in it]
+            for name in names:
+                st = os.stat(name, dir_fd=cur_fd, follow_symlinks=False)
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    subdirs.append((*rel_parts, name))
+                elif on_entry is not None:
+                    on_entry(cur_fd, name, st)
+            stack.extend((child_parts, False) for child_parts in reversed(subdirs))
+        finally:
+            os.close(cur_fd)
 
 
 def make_tree_writable_nofollow(root: pathlib.Path) -> None:
@@ -943,7 +966,7 @@ def _chown_tree_nofollow(
         dfd = os.open(str(root), _DIR_OPEN_FLAGS)
 
         def _chown_dir(fd: int) -> None:
-            if fd == dfd and root_mode is not None:
+            if root_mode is not None and os.path.samestat(os.fstat(fd), root_st):
                 os.fchmod(fd, root_mode)
             os.fchown(fd, uid, gid)
 
@@ -951,6 +974,7 @@ def _chown_tree_nofollow(
             os.chown(name, uid, gid, dir_fd=pfd, follow_symlinks=False)
 
         try:
+            root_st = os.fstat(dfd)
             _walk_dirfd_nofollow(dfd, on_dir=_chown_dir, on_entry=_chown_entry)
         finally:
             os.close(dfd)
@@ -1030,6 +1054,21 @@ def _read_proc_uids(proc_dir: pathlib.Path) -> set[int] | None:
             parts = line.split()[1:]
             return {int(tok) for tok in parts if tok.isdigit()}
     return None
+
+
+def _read_proc_starttime(proc_dir: pathlib.Path) -> int | None:
+    try:
+        raw = (proc_dir / "stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    rparen = raw.rfind(")")
+    if rparen < 0:
+        return None
+    fields = raw[rparen + 1 :].split()
+    # Field 22 (starttime) is index 19 after the closing ')' of comm (field 2).
+    if len(fields) <= 19 or not fields[19].isdigit():
+        return None
+    return int(fields[19])
 
 
 def _kill_pid_or_pgid(pid: int) -> bool:
@@ -1113,7 +1152,7 @@ class ContainerSandboxProvider:
         ]
         self._session_lock = threading.Lock()
         self._active_session_id: str | None = None
-        self._tracked_pids: set[int] = set()
+        self._tracked_pids: dict[int, int] = {}
 
     @property
     def is_oci(self) -> bool:
@@ -1148,7 +1187,7 @@ class ContainerSandboxProvider:
         if not self._company_dir.is_dir():
             return
         pfile = self._pids_file()
-        payload = "".join(f"{pid}\n" for pid in sorted(self._tracked_pids))
+        payload = "".join(f"{pid} {st}\n" for pid, st in sorted(self._tracked_pids.items()))
         flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
         with contextlib.suppress(OSError):
             fd = os.open(str(pfile), flags, 0o600)
@@ -1159,30 +1198,58 @@ class ContainerSandboxProvider:
                 os.close(fd)
 
     def register_worker_pid(self, pid: int) -> None:
-        """Record an active worker/check PID in `0600` server state for crash orphan reaping."""
+        """Record active worker/check `(pid, starttime)` in `0600` server state for crash reap."""
         if pid > 1:
-            self._tracked_pids.add(pid)
+            start = _read_proc_starttime(_PROC_ROOT / str(pid)) if _PROC_ROOT.is_dir() else None
+            self._tracked_pids[pid] = start if start is not None else 0
             self._persist_tracked_pids()
 
     def unregister_worker_pid(self, pid: int) -> None:
         """Remove a terminated worker/check PID from persisted crash-reap tracking."""
         if pid in self._tracked_pids:
-            self._tracked_pids.discard(pid)
+            self._tracked_pids.pop(pid, None)
             self._persist_tracked_pids()
 
     def _harden_company_dir(self) -> None:
         if not self._company_dir.is_dir():
             return
-        self._company_dir.chmod(0o711)
-        for child in self._company_dir.iterdir():
-            if child.is_symlink():
-                continue
-            if child.name in {"clones", "staging"} and child.is_dir():
-                child.chmod(0o711)
-            elif child.is_dir():
-                child.chmod(0o700)
-            elif child.is_file():
-                child.chmod(0o600)
+        server_uid = os.geteuid()
+        dfd = os.open(str(self._company_dir), _DIR_OPEN_FLAGS)
+        try:
+            root_st = os.fstat(dfd)
+            if root_st.st_uid != server_uid:
+                raise ForbiddenError(
+                    "company_dir_ownership_mismatch",
+                    f"Company directory {self._company_dir} must be owned by server UID "
+                    f"{server_uid}, found UID {root_st.st_uid}.",
+                )
+            os.fchmod(dfd, 0o711)
+            with os.scandir(dfd) as it:
+                child_names = [entry.name for entry in it]
+            for name in child_names:
+                st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+                if stat.S_ISLNK(st.st_mode):
+                    continue
+                if st.st_uid != server_uid:
+                    raise ForbiddenError(
+                        "company_dir_ownership_mismatch",
+                        f"Company entry {name!r} must be owned by server UID {server_uid}, "
+                        f"found UID {st.st_uid}.",
+                    )
+                if stat.S_ISDIR(st.st_mode):
+                    cfd = os.open(name, _DIR_OPEN_FLAGS, dir_fd=dfd)
+                    try:
+                        os.fchmod(cfd, 0o711 if name in {"clones", "staging"} else 0o700)
+                    finally:
+                        os.close(cfd)
+                elif stat.S_ISREG(st.st_mode):
+                    ffd = os.open(name, _FILE_OPEN_FLAGS, dir_fd=dfd)
+                    try:
+                        os.fchmod(ffd, 0o600)
+                    finally:
+                        os.close(ffd)
+        finally:
+            os.close(dfd)
 
     def _apply_worker_permissions(
         self,
@@ -1295,17 +1362,28 @@ class ContainerSandboxProvider:
         pfile = self._pids_file()
         if not (pfile.is_file() and not pfile.is_symlink()):
             return out
+        marker = f"{_CONTAINER_MARKER_ENV}={self._company_marker}\x00".encode("ascii")
         with contextlib.suppress(OSError):
             for line in pfile.read_text(encoding="ascii", errors="ignore").splitlines():
-                raw = line.strip()
-                if not raw.isdigit():
+                parts = line.split()
+                if not parts or not parts[0].isdigit():
                     continue
-                pid = int(raw)
-                if proc_root.is_dir():
-                    uids = _read_proc_uids(proc_root / str(pid))
-                    if uids is None or not (uids & allowed_uids):
-                        continue
-                out.add(pid)
+                pid = int(parts[0])
+                recorded_start = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 0
+                if not proc_root.is_dir():
+                    out.add(pid)
+                    continue
+                entry = proc_root / str(pid)
+                uids = _read_proc_uids(entry)
+                if uids is None or not (uids & allowed_uids):
+                    continue
+                cur_start = _read_proc_starttime(entry)
+                if recorded_start > 0 and cur_start == recorded_start:
+                    out.add(pid)
+                    continue
+                with contextlib.suppress(OSError):
+                    if marker in (entry / "environ").read_bytes():
+                        out.add(pid)
         return out
 
     def _scan_proc_marked_pids(self, proc_root: pathlib.Path, allowed_uids: set[int]) -> set[int]:

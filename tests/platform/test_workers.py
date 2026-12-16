@@ -1064,6 +1064,7 @@ async def test_subprocess_worker_codex_overrides_and_claude_gemini_ext_mcp(
             csb = ContainerSandboxProvider(
                 company_dir=company_dir, is_production=False, worker_user="worker"
             )
+            mp.setattr(os, "geteuid", os.getuid)
             c_worker = SubprocessHarnessWorker(scrubber=SecretScrubber(), sandbox=csb)
             assert csb.is_oci is False
             assert csb.subprocess_user_group == (1001, 1001)
