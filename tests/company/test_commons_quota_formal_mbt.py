@@ -34,7 +34,7 @@ from sourdough.platform.secrets import LocalAesGcmSecretStore, SecretScrubber
 from tests.sandbox_helpers import LocalSubprocessSandbox
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
     from scripts.verify_formal import QuintTarget
 
@@ -85,11 +85,18 @@ def _itf_status(raw: object) -> str:
 class _ControllableGateway(OutboundGateway):
     """Deterministic OutboundGateway pausing each call on a controllable asyncio Future."""
 
-    def __init__(self, *, scrubber: SecretScrubber, dispatched_by_window: dict[str, int]) -> None:
+    def __init__(
+        self,
+        *,
+        scrubber: SecretScrubber,
+        dispatched_by_window: dict[str, int],
+        current_window_fn: Callable[[], str],
+    ) -> None:
         super().__init__(scrubber=scrubber, is_production=False, allow_dev_loopback=True)
         self.entered: dict[str, asyncio.Event] = {}
         self.futures: dict[str, asyncio.Future[OutboundResponse]] = {}
         self.dispatched_by_window = dispatched_by_window
+        self._current_window_fn = current_window_fn
 
     async def dispatch_http(
         self,
@@ -118,7 +125,7 @@ class _ControllableGateway(OutboundGateway):
         )
         assert isinstance(body, dict)
         call_key = str(body["call_key"])
-        win_alias = str(body["win_alias"])
+        win_alias = self._current_window_fn()
         self.dispatched_by_window[win_alias] = self.dispatched_by_window.get(win_alias, 0) + 1
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[OutboundResponse] = loop.create_future()
@@ -148,7 +155,9 @@ class _CommonsQuotaMbtHarness:
         self.vault = LocalAesGcmSecretStore(tmp_path)
         self.upstream_dispatched: dict[str, int] = {}
         self.gw = _ControllableGateway(
-            scrubber=self.scrubber, dispatched_by_window=self.upstream_dispatched
+            scrubber=self.scrubber,
+            dispatched_by_window=self.upstream_dispatched,
+            current_window_fn=lambda: self.current_win_alias,
         )
         self.company, self.outbound, self.proposals = self._build_services(self.gw)
         self.connector_id = ""
@@ -363,7 +372,9 @@ class _CommonsQuotaMbtHarness:
             self._orphans.extend(self.inflight.values())
             self.inflight.clear()
             self.gw = _ControllableGateway(
-                scrubber=self.scrubber, dispatched_by_window=self.upstream_dispatched
+                scrubber=self.scrubber,
+                dispatched_by_window=self.upstream_dispatched,
+                current_window_fn=lambda: self.current_win_alias,
             )
             self.company, self.outbound, self.proposals = self._build_services(self.gw)
             assert self.proposals.reconcile_executing_actions_on_startup() >= 1
@@ -504,5 +515,26 @@ async def test_commons_quota_itf_trace_conformance(
         for idx, state in enumerate(states[1:], start=1):
             await harness.apply_step(state["lastOp"])
             harness.assert_matches_state(state, step_idx=idx)
+    finally:
+        await harness.close()
+
+
+async def test_cross_window_held_approval_attributes_dispatch_to_approval_window(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Submitting held call in w1 and approving after rollover to w2 credits w2, not w1."""
+    harness = _CommonsQuotaMbtHarness(tmp_path)
+    try:
+        await harness.bootstrap()
+        await harness.apply_step({"kind": "submit_held", "target": "h1", "outcome": "held"})
+        await harness.apply_step({"kind": "window_rollover", "target": "w2", "outcome": "ok"})
+        await harness.apply_step(
+            {"kind": "founder_approve_held", "target": "h1", "outcome": "approved"}
+        )
+        assert harness.upstream_dispatched.get("w1", 0) == 0
+        assert harness.upstream_dispatched.get("w2", 0) == 1
+        await harness.apply_step(
+            {"kind": "complete_success", "target": "h1", "outcome": "succeeded"}
+        )
     finally:
         await harness.close()
