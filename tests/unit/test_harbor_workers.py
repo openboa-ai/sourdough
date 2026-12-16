@@ -443,7 +443,9 @@ async def test_harbor_bridge_worker_enforces_merge_gate_provenance_for_host_revi
         # 3. Trusted MergeGate-spawned review task routes cleanly to host with inlined evidence.
         clone = tmp_path / "clone"
         clone.mkdir()
-        (clone / "deliverable.md").write_text("Builder draft.", encoding="utf-8")
+        (clone / "deliverable.md").write_text(
+            "Builder draft.\n" + ("y" * 200_000), encoding="utf-8"
+        )
         (clone / "container_snapshot.txt").write_text("=== PWD ===\n/app\n", encoding="utf-8")
         with db.write_tx() as tx:
             company.record_audit(
@@ -462,6 +464,8 @@ async def test_harbor_bridge_worker_enforces_merge_gate_provenance_for_host_revi
         assert seen[0].mcp_url == "http://127.0.0.1:43210/mcp"
         assert "<untrusted_deliverable>" in seen[0].prompt
         assert "Builder draft." in seen[0].prompt
+        assert "...[truncated]" in seen[0].prompt
+        assert len(seen[0].prompt) < 40_000
         assert "<untrusted_container_snapshot>" in seen[0].prompt
 
         # 4. Exhausted wall-clock budget must return timed_out without launching any worker.

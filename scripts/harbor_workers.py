@@ -92,10 +92,16 @@ def as_str(value: object) -> str:
     return value if isinstance(value, str) else ""
 
 
+_SCRUB_OVERLAP_CHARS: Final[int] = 1024
+
+
 def sanitize_untrusted_text(raw: str, scrubber: SecretScrubber) -> str:
-    """Strip NUL bytes, scrub secrets, and cap untrusted container text to a bounded UTF-8 block."""
-    clean = scrubber.scrub_text(raw.replace("\x00", ""))
-    if len(clean) > MAX_SNAPSHOT_CHARS:
+    """Strip NUL bytes, bound scrub window, scrub secrets, and cap untrusted text to 16 KiB."""
+    window = MAX_SNAPSHOT_CHARS + _SCRUB_OVERLAP_CHARS
+    truncated = len(raw) > window
+    no_nul = raw[:window].replace("\x00", "")
+    clean = scrubber.scrub_text(no_nul)
+    if truncated or len(clean) > MAX_SNAPSHOT_CHARS:
         return clean[:MAX_SNAPSHOT_CHARS] + "\n...[truncated]\n"
     return clean if clean.endswith("\n") else clean + "\n"
 
@@ -345,7 +351,15 @@ def _read_bounded_clone_file(clone_dir: str, name: str, scrubber: SecretScrubber
     path = pathlib.Path(clone_dir) / name
     if path.is_symlink() or not path.is_file():
         return "(absent)\n"
-    return sanitize_untrusted_text(path.read_text(encoding="utf-8", errors="replace"), scrubber)
+    byte_cap = (MAX_SNAPSHOT_CHARS + _SCRUB_OVERLAP_CHARS) * 4
+    with path.open("rb") as fh:
+        raw_bytes = fh.read(byte_cap + 1)
+    truncated = len(raw_bytes) > byte_cap
+    text = raw_bytes[:byte_cap].decode("utf-8", errors="replace")
+    clean = sanitize_untrusted_text(text, scrubber)
+    if truncated and not clean.endswith("...[truncated]\n"):
+        return clean.rstrip("\n") + "\n...[truncated]\n"
+    return clean
 
 
 def compose_session_prompt(
