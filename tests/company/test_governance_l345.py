@@ -1035,6 +1035,7 @@ async def test_governance_security_boundaries_and_recovery_provenance(
         # 9. Upgraded v3 state (older open/acknowledged approval + newer rejection on S1) cannot
         # have its older approval resurrected when a newer review on S2 triggers stale cleanup!
         with db.write_tx() as tx:
+            tx.execute("DELETE FROM findings WHERE task_id = ?", (str(r_old["task_id"]),))
             tx.execute(
                 "UPDATE tasks SET status = 'done' WHERE task_id = ?", (str(r_old["task_id"]),)
             )
@@ -1084,6 +1085,55 @@ async def test_governance_security_boundaries_and_recovery_provenance(
             )
             assert open_app_row == {"status": "dismissed"}
             assert gate._load_peer_approvals_tx(tx, parent_id, a_id, base_sha) == ()
+
+        # 10. Updating an older deduplicated finding to `approved` (even at identical FixedClock
+        # timestamp!) ranks above a later-created dismissed `changes_requested` finding, and
+        # client-supplied verdict_seq spoofing is stripped server-side.
+        f_d1 = svc.record_finding(
+            severity="critical",
+            title="Issue 1",
+            summary="Needs fix",
+            evidence={
+                "reviewed_sha": checked,
+                "outcome": "changes_requested",
+                "observations": _OBS,
+                "verdict_seq": 999999,
+            },
+            task_id=str(r_new["task_id"]),
+            agent_id=c_id,
+            dedup_key="rev-issue-1",
+        )
+        svc.record_finding(
+            severity="warning",
+            title="Issue 2",
+            summary="Another defect",
+            evidence={
+                "reviewed_sha": checked,
+                "outcome": "changes_requested",
+                "observations": _OBS,
+            },
+            task_id=str(r_new["task_id"]),
+            agent_id=c_id,
+        )
+        f_d1_upd = svc.record_finding(
+            severity="info",
+            title="Issue 1 resolved",
+            summary="All fixed now",
+            evidence={
+                "reviewed_sha": checked,
+                "outcome": "approved",
+                "observations": _OBS,
+            },
+            task_id=str(r_new["task_id"]),
+            agent_id=c_id,
+            dedup_key="rev-issue-1",
+        )
+        assert f_d1_upd["finding_id"] == f_d1["finding_id"]
+        upd_ev = json.loads(str(f_d1_upd["evidence_json"]))
+        assert upd_ev["verdict_seq"] < 999999
+        with db.read_tx() as tx:
+            approvals_after = gate._load_peer_approvals_tx(tx, parent_id, a_id, checked)
+        assert approvals_after == (f"{c_id}:{f_d1['finding_id']}",)
     finally:
         await egress.aclose()
         db.close()

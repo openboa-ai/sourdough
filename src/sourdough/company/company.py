@@ -854,6 +854,41 @@ class CompanyService:
             (now, new_finding_id, agent_id, caller_parent_id, eff_sha),
         )
 
+    def _normalize_finding_evidence(
+        self,
+        evidence: Mapping[str, object] | None,
+        *,
+        require_observations: bool,
+        verdict_recorded_at: str | None,
+        verdict_seq: int | None,
+    ) -> tuple[str | None, str | None, str]:
+        ev_dict: dict[str, object] = dict(evidence or {})
+        ev_dict.pop("verdict_recorded_at", None)
+        ev_dict.pop("verdict_seq", None)
+        raw_out = ev_dict.get("outcome")
+        clean_out: str | None = None
+        if raw_out is not None:
+            if not isinstance(raw_out, str):
+                raise err.ValidationError("invalid_finding", "evidence.outcome must be a string.")
+            clean_out = raw_out.strip().lower()
+            if clean_out not in {"approved", "changes_requested"}:
+                raise err.ValidationError(
+                    "invalid_finding",
+                    f"evidence.outcome must be 'approved' or 'changes_requested', got {raw_out!r}.",
+                )
+            ev_dict["outcome"] = clean_out
+        if clean_out is not None or require_observations:
+            ev_dict["observations"] = list(kp.validate_review_observations(ev_dict))
+        if clean_out is not None:
+            if verdict_recorded_at is not None:
+                ev_dict["verdict_recorded_at"] = verdict_recorded_at
+            if verdict_seq is not None:
+                ev_dict["verdict_seq"] = verdict_seq
+        raw_sha = ev_dict.get("reviewed_sha")
+        rev_sha = raw_sha.strip().lower() if isinstance(raw_sha, str) and raw_sha.strip() else None
+        ev_json = json.dumps(v.scrub_json_value(self.scrubber, ev_dict), sort_keys=True)
+        return clean_out, rev_sha, ev_json
+
     def _prepare_finding_inputs(
         self,
         *,
@@ -866,6 +901,8 @@ class CompanyService:
         supersedes_finding_id: str | None,
         update_if_exists: bool,
         require_observations: bool,
+        verdict_recorded_at: str | None = None,
+        verdict_seq: int | None = None,
     ) -> tuple[str, str, str | None, str | None, str | None, str | None, str]:
         if severity not in v.VALID_FINDING_SEVERITIES:
             raise err.ValidationError("invalid_finding", f"Invalid severity: {severity!r}")
@@ -885,25 +922,29 @@ class CompanyService:
             raise err.ValidationError(
                 "secret_leak_detected", "Finding dedup_key cannot contain secret."
             )
-        ev_dict: dict[str, object] = dict(evidence or {})
-        raw_out = ev_dict.get("outcome")
-        clean_out: str | None = None
-        if raw_out is not None:
-            if not isinstance(raw_out, str):
-                raise err.ValidationError("invalid_finding", "evidence.outcome must be a string.")
-            clean_out = raw_out.strip().lower()
-            if clean_out not in {"approved", "changes_requested"}:
-                raise err.ValidationError(
-                    "invalid_finding",
-                    f"evidence.outcome must be 'approved' or 'changes_requested', got {raw_out!r}.",
-                )
-            ev_dict["outcome"] = clean_out
-        if clean_out is not None or require_observations:
-            ev_dict["observations"] = list(kp.validate_review_observations(ev_dict))
-        raw_sha = ev_dict.get("reviewed_sha")
-        rev_sha = raw_sha.strip().lower() if isinstance(raw_sha, str) and raw_sha.strip() else None
-        ev_json = json.dumps(v.scrub_json_value(self.scrubber, ev_dict), sort_keys=True)
+        clean_out, rev_sha, ev_json = self._normalize_finding_evidence(
+            evidence,
+            require_observations=require_observations,
+            verdict_recorded_at=verdict_recorded_at,
+            verdict_seq=verdict_seq,
+        )
         return clean_title, clean_summary, clean_dedup, clean_sup, clean_out, rev_sha, ev_json
+
+    def _next_review_verdict_seq_tx(
+        self, tx: SqlTx, *, caller_parent_id: str | None, agent_id: str | None
+    ) -> int | None:
+        if caller_parent_id is None or agent_id is None:
+            return None
+        cur_max = tx.fetch_int(
+            "SELECT COALESCE(MAX(CASE "
+            "  WHEN json_type(f.evidence_json) = 'object' "
+            "  AND json_type(f.evidence_json, '$.verdict_seq') = 'integer' "
+            "  THEN CAST(json_extract(f.evidence_json, '$.verdict_seq') AS INTEGER) ELSE 0 "
+            "END), 0) FROM findings f JOIN tasks rt ON rt.task_id = f.task_id "
+            "WHERE rt.parent_task_id = ? AND rt.mode = 'review' AND f.agent_id = ?",
+            (caller_parent_id, agent_id),
+        )
+        return cur_max + 1
 
     def record_finding_tx(
         self,
@@ -945,6 +986,14 @@ class CompanyService:
             if caller_task is not None and caller_task["created_at"] is not None
             else None
         )
+        now = now_utc_str(self.clock)
+        verdict_seq = (
+            self._next_review_verdict_seq_tx(
+                tx, caller_parent_id=caller_parent_id, agent_id=agent_id
+            )
+            if caller_mode == "review"
+            else None
+        )
         clean_title, clean_summary, clean_dedup, clean_sup, outcome, rev_sha, ev_json = (
             self._prepare_finding_inputs(
                 severity=severity,
@@ -956,9 +1005,10 @@ class CompanyService:
                 supersedes_finding_id=supersedes_finding_id,
                 update_if_exists=update_if_exists,
                 require_observations=(caller_mode == "review"),
+                verdict_recorded_at=now,
+                verdict_seq=verdict_seq,
             )
         )
-        now = now_utc_str(self.clock)
         sup_target = self._validate_supersedes_tx(
             tx,
             clean_sup=clean_sup,
