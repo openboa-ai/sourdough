@@ -384,3 +384,246 @@ async def test_oci_verify_network_enforces_docker_internal_flag(tmp_path: pathli
     with pytest.raises(InvariantError) as exc_miss:
         await oci.verify_network("missing-net")
     assert exc_miss.value.code == "oci_network_inspect_failed"
+
+
+async def test_container_sandbox_provider_production_gate_readonly_and_hardening(
+    tmp_path: pathlib.Path,
+) -> None:
+    import pwd
+    import stat
+
+    from sourdough.company.session_ops import remove_path_sync
+    from sourdough.platform.containment import ContainerSandboxProvider
+
+    cdir = tmp_path / "company"
+    cdir.mkdir()
+    (cdir / "host.token").write_text("x" * 64, encoding="ascii")
+    (cdir / "clones").mkdir()
+    (cdir / "staging").mkdir()
+    work_dir = cdir / "clones" / "ses_1"
+    work_dir.mkdir()
+    (work_dir / "note.txt").write_text("hello", encoding="utf-8")
+
+    # 1. Production hard-rejects ContainerSandboxProvider.
+    with pytest.raises(ForbiddenError) as exc_prod:
+        ContainerSandboxProvider(company_dir=cdir, is_production=True, worker_user="1000:1000")
+    assert exc_prod.value.code == "container_sandbox_forbidden_in_production"
+
+    # 2. Missing, root, malformed, unknown, same-UID, or non-root-server worker_user fails closed.
+    for bad_user in (None, "", "  ", "root", "0", "0:0", "1000:0", "nonexistent-user-xyz-999"):
+        with pytest.raises((ForbiddenError, ValidationError)):
+            ContainerSandboxProvider(company_dir=cdir, is_production=False, worker_user=bad_user)
+
+    cur_pw = pwd.getpwuid(os.getuid())
+    distinct_uid = cur_pw.pw_uid if cur_pw.pw_uid != 0 else 65534
+    distinct_gid = cur_pw.pw_gid if cur_pw.pw_gid != 0 else 65534
+    if os.geteuid() != 0:
+        with pytest.raises(ForbiddenError) as exc_same:
+            ContainerSandboxProvider(
+                company_dir=cdir,
+                is_production=False,
+                worker_user=f"{cur_pw.pw_uid}:{cur_pw.pw_gid}",
+            )
+        assert exc_same.value.code == "container_distinct_worker_uid_required"
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(
+                "sourdough.platform.containment._resolve_worker_identity",
+                lambda _u: (distinct_uid + 1, distinct_gid, "worker", "/tmp"),
+            )
+            with pytest.raises(ForbiddenError) as exc_root:
+                ContainerSandboxProvider(
+                    company_dir=cdir, is_production=False, worker_user="worker"
+                )
+            assert exc_root.value.code == "container_worker_user_requires_root"
+
+    # 3. Root server + distinct unprivileged worker enforces ownership check, hardening, RO review
+    #    + safe.directory, and 1-session serialization.
+    chowned: list[tuple[int, int]] = []
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(os, "geteuid", lambda: 0)
+        mp.setattr(
+            "sourdough.platform.containment._resolve_worker_identity",
+            lambda _u: (distinct_uid, distinct_gid, "worker", "/home/worker"),
+        )
+        mp.setattr(os, "fchown", lambda _fd, u, g: chowned.append((u, g)))
+        mp.setattr(os, "chown", lambda *_a, **_kw: chowned.append((distinct_uid, distinct_gid)))
+        sb = ContainerSandboxProvider(company_dir=cdir, is_production=False, worker_user="worker")
+        assert sb.is_oci is False
+        assert sb.subprocess_user_group == (distinct_uid, distinct_gid)
+
+        # Non-server-owned company_dir fails closed with company_dir_ownership_mismatch.
+        if os.getuid() != 0:
+            with pytest.raises(ForbiddenError) as exc_own:
+                sb._harden_company_dir()
+            assert exc_own.value.code == "company_dir_ownership_mismatch"
+            mp.setattr(os, "geteuid", os.getuid)
+
+        with pytest.raises(ForbiddenError):
+            sb.prepare_worker_launch(
+                session_id="ses_bad",
+                work_dir=cdir,
+                command=[sys.executable, "-c", "pass"],
+                worker_env={},
+                writable=True,
+            )
+
+        argv, env, sid = sb.prepare_worker_launch(
+            session_id="ses_1",
+            work_dir=work_dir,
+            command=[sys.executable, "-c", "print('ok')"],
+            worker_env={"SOURDOUGH_MCP_TOKEN": "t"},
+            writable=False,
+        )
+        assert sid is None
+        assert argv[0] == sys.executable
+        assert env["SOURDOUGH_MCP_TOKEN"] == "t"
+        assert env["USER"] == "worker"
+        assert env["HOME"] == "/home/worker"
+        assert env["GIT_CONFIG_COUNT"] == "1"
+        assert env["GIT_CONFIG_KEY_0"] == "safe.directory"
+        assert env["GIT_CONFIG_VALUE_0"] == str(work_dir.resolve())
+        assert chowned == []
+        assert stat.S_IMODE(cdir.lstat().st_mode) == 0o711
+        assert stat.S_IMODE((cdir / "clones").lstat().st_mode) == 0o711
+        assert stat.S_IMODE((cdir / "host.token").lstat().st_mode) == 0o600
+        assert (stat.S_IMODE((work_dir / "note.txt").lstat().st_mode) & 0o222) == 0
+        assert (stat.S_IMODE(work_dir.lstat().st_mode) & 0o222) == 0
+
+        # Concurrent second session is rejected fail-closed until ses_1 is released!
+        rw_dir = cdir / "clones" / "ses_rw"
+        rw_dir.mkdir()
+        (rw_dir / "a.txt").write_text("hi", encoding="utf-8")
+        assert sb.max_concurrent_sessions == 1
+        with pytest.raises(ForbiddenError) as exc_conc:
+            sb.prepare_worker_launch(
+                session_id="ses_rw",
+                work_dir=rw_dir,
+                command=[sys.executable, "-c", "pass"],
+                worker_env={},
+                writable=True,
+            )
+        assert exc_conc.value.code == "container_concurrent_session_forbidden"
+        sb.release_session("ses_1")
+
+        # Writable standard launch succeeds after ses_1 release, chowns bottom-up, no safe.dir.
+        _, rw_env, _ = sb.prepare_worker_launch(
+            session_id="ses_rw",
+            work_dir=rw_dir,
+            command=[sys.executable, "-c", "pass"],
+            worker_env={},
+            writable=True,
+        )
+        sb.release_session("ses_rw")
+        assert "GIT_CONFIG_COUNT" not in rw_env
+        assert stat.S_IMODE(rw_dir.lstat().st_mode) == 0o700
+        assert (distinct_uid, distinct_gid) in chowned
+
+    # remove_path_sync cleanly removes read-only review clone trees (and 0000 subdirs) without
+    # following external symlinks!
+    outside = tmp_path / "outside_secret.txt"
+    outside.write_text("keep", encoding="utf-8")
+    outside.chmod(0o600)
+    remove_path_sync(work_dir)
+    assert not work_dir.exists()
+    locked_dir = cdir / "clones" / "ses_locked"
+    (locked_dir / "nested").mkdir(parents=True)
+    (locked_dir / "nested" / "f.txt").write_text("x", encoding="utf-8")
+    (locked_dir / "escape").symlink_to(outside)
+    (locked_dir / "nested").chmod(0o000)
+    remove_path_sync(locked_dir)
+    assert not locked_dir.exists()
+    assert outside.read_text(encoding="utf-8") == "keep"
+    assert stat.S_IMODE(outside.lstat().st_mode) == 0o600
+
+    # Verify iterative remove_path_sync cleans deeply nested trees without RecursionError.
+    deep_root = cdir / "clones" / "ses_deep"
+    cur_d = deep_root
+    for idx in range(150):
+        cur_d = cur_d / f"d{idx}"
+    cur_d.mkdir(parents=True)
+    (cur_d / "leaf.txt").write_text("ok", encoding="utf-8")
+    old_limit = sys.getrecursionlimit()
+    try:
+        sys.setrecursionlimit(120)
+        remove_path_sync(deep_root)
+    finally:
+        sys.setrecursionlimit(old_limit)
+    assert not deep_root.exists()
+
+    # Verify _exec_bounded and run_airgapped_command drop UID/GID with extra_groups=[] and reap
+    # the check process group even on normal completion.
+    captured_kwargs: list[dict[str, object]] = []
+    killed_pgids: list[int] = []
+
+    class _FakeProc:
+        pid = 51001
+        returncode = 0
+        stdout = None
+        stderr = None
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _fake_exec(*_args: object, **kwargs: object) -> _FakeProc:
+        captured_kwargs.append(dict(kwargs))
+        return _FakeProc()
+
+    chk_dir = cdir / "staging" / "chk_1"
+    chk_dir.mkdir()
+    check_uid, check_gid = sb.check_user_group
+    assert check_uid not in {0, distinct_uid}
+    assert check_gid not in {0, distinct_gid}
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(os, "fchown", lambda _fd, _u, _g: None)
+        mp.setattr(os, "chown", lambda *_a, **_kw: None)
+        mp.setattr(os, "killpg", lambda pg, _sig: killed_pgids.append(pg))
+        mp.setattr(asyncio, "create_subprocess_exec", _fake_exec)
+        res_chk = await sb.run_airgapped_command(
+            work_dir=chk_dir,
+            command=[sys.executable, "-c", "print('checked')"],
+            timeout_seconds=10,
+        )
+    assert res_chk.exit_code == 0
+    assert 51001 in killed_pgids
+    assert stat.S_IMODE(chk_dir.lstat().st_mode) == 0o700
+    assert captured_kwargs[-1]["user"] == check_uid
+    assert captured_kwargs[-1]["group"] == check_gid
+    assert captured_kwargs[-1]["extra_groups"] == []
+
+    # Verify startup reap_orphans verifies (pid, starttime) against PID reuse while killing marked
+    # /proc orphans and ignoring unrelated UIDs.
+    fake_proc = tmp_path / "fake_proc"
+
+    def stat_line(pid_i: int, st_i: int) -> str:
+        return f"{pid_i} (worker) S " + " ".join(["0"] * 18) + f" {st_i} 0\n"
+
+    for pid_str, uid_val, st_val, env_bytes in (
+        ("42001", distinct_uid, 7777, b"PATH=/usr/bin\x00"),
+        (
+            "42002",
+            check_uid,
+            8888,
+            f"SOURDOUGH_CONTAINER_COMPANY_ID={sb._company_marker}\x00".encode(),
+        ),
+        ("42003", 99999, 9999, f"SOURDOUGH_CONTAINER_COMPANY_ID={sb._company_marker}\x00".encode()),
+        ("42004", distinct_uid, 5555, b"PATH=/usr/bin\x00"),
+    ):
+        pdir = fake_proc / pid_str
+        pdir.mkdir(parents=True)
+        (pdir / "status").write_text(f"Uid:\t{uid_val}\t{uid_val}\t{uid_val}\t{uid_val}\n")
+        (pdir / "stat").write_text(stat_line(int(pid_str), st_val))
+        (pdir / "environ").write_bytes(env_bytes)
+    sb._pids_file().write_text("42001 7777\n42004 1111\n", encoding="ascii")
+    killed_pids: list[int] = []
+
+    def _record_kill(pid: int) -> bool:
+        killed_pids.append(pid)
+        return True
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("sourdough.platform.containment._PROC_ROOT", fake_proc)
+        mp.setattr("sourdough.platform.containment._kill_pid_or_pgid", _record_kill)
+        reaped = await sb.reap_orphans()
+    assert reaped == 2
+    assert set(killed_pids) == {42001, 42002}
+    assert not sb._pids_file().exists()

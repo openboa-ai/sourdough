@@ -501,8 +501,9 @@ async def test_live_dual_listener_server_signal_cleanup_and_full_cli_roundtrip(
     assert set(added_sigs) == set(removed_sigs)
 
 
-def test_cli_up_parser_matches_server_flags() -> None:
+def test_cli_up_parser_matches_server_flags(tmp_path: pathlib.Path) -> None:
     from sourdough.cli import _build_parser
+    from sourdough.server import build_runtime, parse_codex_config_flags
 
     ns = _build_parser().parse_args(
         [
@@ -512,7 +513,11 @@ def test_cli_up_parser_matches_server_flags() -> None:
             "--worker-port",
             "4312",
             "--sandbox",
-            "oci",
+            "container",
+            "--worker-user",
+            "agent",
+            "--codex-config",
+            'model_reasoning_effort="low"',
             "--oci-image",
             "sourdough-agent:local",
             "--oci-network",
@@ -521,6 +526,52 @@ def test_cli_up_parser_matches_server_flags() -> None:
             "info",
         ]
     )
+    assert ns.sandbox == "container"
+    assert ns.worker_user == "agent"
+    assert parse_codex_config_flags(ns.codex_config) == (("model_reasoning_effort", '"low"'),)
     assert ns.oci_image == "sourdough-agent:local"
     assert ns.oci_network == "custom-net"
     assert ns.log_level == "info"
+
+    # --worker-user rejected when sandbox_mode != container; container rejected in production.
+    with pytest.raises(ValidationError):
+        build_runtime(
+            tmp_path / "bad_wu",
+            control_url="http://127.0.0.1:4310",
+            worker_url="http://127.0.0.1:4311",
+            sandbox_mode="host",
+            worker_user="agent",
+        )
+    with pytest.raises(ForbiddenError):
+        build_runtime(
+            tmp_path / "bad_prod",
+            control_url="http://127.0.0.1:4310",
+            worker_url="http://127.0.0.1:4311",
+            sandbox_mode="container",
+            production=True,
+        )
+
+    # New CLI subcommands parse cleanly: policy set, connector --allow-tool & --operation-rules.
+    p_ns = _build_parser().parse_args(["policy", "set", str(tmp_path / "policy.json")])
+    assert p_ns.cmd == "policy"
+    assert p_ns.subcmd == "set"
+    c_ns = _build_parser().parse_args(
+        [
+            "connector",
+            "add",
+            "--slug",
+            "world",
+            "--kind",
+            "mcp",
+            "--base-url",
+            "http://world:8000/mcp",
+            "--allow-host",
+            "world",
+            "--allow-tool",
+            "*",
+            "--operation-rules",
+            str(tmp_path / "rules.json"),
+        ]
+    )
+    assert c_ns.allow_tool == ["*"]
+    assert c_ns.operation_rules == tmp_path / "rules.json"

@@ -845,13 +845,10 @@ async def test_worker_oci_staging_path_proxy_url_validation_and_multiline_pem_sc
 
 
 @pytest.mark.asyncio
-async def test_subprocess_worker_codex_overrides_host_api_keys_and_force_read_only(
+async def test_subprocess_worker_codex_overrides_and_claude_gemini_ext_mcp(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from sourdough.platform.harness_cli import (
-        collect_host_codex_auth_env,
-        validate_codex_config_overrides,
-    )
+    from sourdough.platform.harness_cli import validate_codex_config_overrides
 
     overrides = validate_codex_config_overrides(
         (
@@ -872,26 +869,6 @@ async def test_subprocess_worker_codex_overrides_host_api_keys_and_force_read_on
     ):
         with pytest.raises(ValidationError):
             validate_codex_config_overrides(((bad_key, bad_val),))
-
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-platform-test-key")
-    monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example/v1")
-    monkeypatch.delenv("CODEX_API_KEY", raising=False)
-    auth_env, auth_secrets = collect_host_codex_auth_env()
-    assert auth_env["OPENAI_API_KEY"] == "sk-platform-test-key"
-    assert auth_env["OPENAI_BASE_URL"] == "https://proxy.example/v1"
-    assert "sk-platform-test-key" in auth_secrets
-    cleared_env, cleared_secrets = collect_host_codex_auth_env(
-        clear_auth_env_vars=("OPENAI_API_KEY",)
-    )
-    assert "OPENAI_API_KEY" not in cleared_env
-    assert cleared_env["OPENAI_BASE_URL"] == "https://proxy.example/v1"
-    assert cleared_secrets == []
-    cleared_url_env, cleared_url_secrets = collect_host_codex_auth_env(
-        clear_auth_env_vars=("OPENAI_BASE_URL",)
-    )
-    assert cleared_url_env["OPENAI_API_KEY"] == "sk-platform-test-key"
-    assert "OPENAI_BASE_URL" not in cleared_url_env
-    assert cleared_url_secrets == ["sk-platform-test-key"]
 
     company_dir = tmp_path / "company"
     company_dir.mkdir()
@@ -923,7 +900,6 @@ async def test_subprocess_worker_codex_overrides_host_api_keys_and_force_read_on
         captured["has_auth_json"] = (pathlib.Path(worker_env["CODEX_HOME"]) / "auth.json").exists()
         script = (
             "import json, sys; _ = sys.stdin.read(); "
-            "print('leak sk-platform-test-key'); "
             "print(json.dumps({'type': 'turn.completed', 'usage': "
             "{'input_tokens': 50, 'cached_input_tokens': 10, 'output_tokens': 5}}))"
         )
@@ -934,18 +910,16 @@ async def test_subprocess_worker_codex_overrides_host_api_keys_and_force_read_on
         scrubber=SecretScrubber(),
         sandbox=sandbox,
         codex_config_overrides=overrides,
-        allow_host_api_keys=True,
-        force_read_only=True,
     )
     req = WorkerSessionRequest(
-        session_id="ses_host_ro",
+        session_id="ses_host_cfg",
         task_id="tsk_1",
         agent_id="agt_1",
         harness="codex",
         model="gpt-5.6-luna",
-        mode="standard",
+        mode="review",
         clone_dir=str(clone_dir),
-        log_path=str(tmp_path / "host_ro.jsonl"),
+        log_path=str(tmp_path / "host_cfg.jsonl"),
         prompt="audit",
         mcp_url="http://127.0.0.1:4311/mcp",
         mcp_token="a" * 64,
@@ -956,11 +930,169 @@ async def test_subprocess_worker_codex_overrides_host_api_keys_and_force_read_on
     assert res.exit_code == 0
     assert res.input_tokens == 50
     assert captured["writable"] is False
-    assert captured["has_auth_json"] is False
+    assert captured["has_auth_json"] is True
     cmd_list = captured["command"]
     assert isinstance(cmd_list, list)
     joined = " ".join(str(x) for x in cmd_list)
     assert "features.shell_tool=false" in joined
     assert 'model_reasoning_effort="low"' in joined
-    log_text = (tmp_path / "host_ro.jsonl").read_text(encoding="utf-8")
-    assert "sk-platform-test-key" not in log_text
+
+    tfiles: list[pathlib.Path] = []
+    tdirs: list[pathlib.Path] = []
+    try:
+        claude_std = build_harness_argv(
+            WorkerSessionRequest(
+                session_id="ses_cl_std",
+                task_id="tsk_1",
+                agent_id="agt_1",
+                harness="claude",
+                model="claude-sonnet-4-6",
+                mode="standard",
+                clone_dir=str(clone_dir),
+                log_path=str(tmp_path / "cl.jsonl"),
+                prompt="hi",
+                mcp_url="http://127.0.0.1:4311/mcp",
+                mcp_token="b" * 64,
+                allowed_mcp_tools=("sourdough_submit", "sourdough_external_call"),
+                timeout_seconds=15,
+            ),
+            for_oci=False,
+            temp_files=tfiles,
+            extra_env_out={},
+            temp_dirs=tdirs,
+        )
+        assert "mcp__sourdough__ext__*" in claude_std[claude_std.index("--allowedTools") + 1]
+        claude_rev = build_harness_argv(
+            WorkerSessionRequest(
+                session_id="ses_cl_rev",
+                task_id="tsk_1",
+                agent_id="agt_1",
+                harness="claude",
+                model="claude-sonnet-4-6",
+                mode="review",
+                clone_dir=str(clone_dir),
+                log_path=str(tmp_path / "cl2.jsonl"),
+                prompt="hi",
+                mcp_url="http://127.0.0.1:4311/mcp",
+                mcp_token="c" * 64,
+                allowed_mcp_tools=("sourdough_record_finding", "sourdough_company_state"),
+                timeout_seconds=15,
+            ),
+            for_oci=False,
+            temp_files=tfiles,
+            extra_env_out={},
+            temp_dirs=tdirs,
+        )
+        assert "mcp__sourdough__ext__*" not in claude_rev[claude_rev.index("--allowedTools") + 1]
+
+        # Gemini standard mode defers tool filtering to server (enabling ext__*); review locks list.
+        gem_std_env: dict[str, str] = {}
+        build_harness_argv(
+            WorkerSessionRequest(
+                session_id="ses_gm_std",
+                task_id="tsk_1",
+                agent_id="agt_1",
+                harness="gemini",
+                model="gemini-2.5-pro",
+                mode="standard",
+                clone_dir=str(clone_dir),
+                log_path=str(tmp_path / "gm1.jsonl"),
+                prompt="hi",
+                mcp_url="http://127.0.0.1:4311/mcp",
+                mcp_token="d" * 64,
+                allowed_mcp_tools=("sourdough_submit", "sourdough_external_call"),
+                timeout_seconds=15,
+            ),
+            for_oci=False,
+            temp_files=tfiles,
+            extra_env_out=gem_std_env,
+            temp_dirs=tdirs,
+        )
+        gem_std_cfg = json.loads(
+            pathlib.Path(gem_std_env["GEMINI_CLI_SYSTEM_SETTINGS_PATH"]).read_text(encoding="utf-8")
+        )
+        assert "includeTools" not in gem_std_cfg["mcpServers"]["sourdough"]
+
+        gem_rev_env: dict[str, str] = {}
+        build_harness_argv(
+            WorkerSessionRequest(
+                session_id="ses_gm_rev",
+                task_id="tsk_1",
+                agent_id="agt_1",
+                harness="gemini",
+                model="gemini-2.5-pro",
+                mode="review",
+                clone_dir=str(clone_dir),
+                log_path=str(tmp_path / "gm2.jsonl"),
+                prompt="hi",
+                mcp_url="http://127.0.0.1:4311/mcp",
+                mcp_token="e" * 64,
+                allowed_mcp_tools=("sourdough_record_finding", "sourdough_company_state"),
+                timeout_seconds=15,
+            ),
+            for_oci=False,
+            temp_files=tfiles,
+            extra_env_out=gem_rev_env,
+            temp_dirs=tdirs,
+        )
+        gem_rev_cfg = json.loads(
+            pathlib.Path(gem_rev_env["GEMINI_CLI_SYSTEM_SETTINGS_PATH"]).read_text(encoding="utf-8")
+        )
+        assert gem_rev_cfg["mcpServers"]["sourdough"]["includeTools"] == [
+            "sourdough_record_finding",
+            "sourdough_company_state",
+        ]
+
+        # ContainerSandboxProvider executes end-to-end through SubprocessHarnessWorker cleanly
+        # with required distinct worker UID/GID and cleared supplementary groups.
+        from sourdough.platform.containment import ContainerSandboxProvider
+
+        spawn_kwargs: list[dict[str, object]] = []
+
+        async def _fake_spawn(*_a: object, **kw: object) -> object:
+            spawn_kwargs.append(dict(kw))
+            return object()
+
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(os, "geteuid", lambda: 0)
+            mp.setattr(
+                "sourdough.platform.containment._resolve_worker_identity",
+                lambda _u: (1001, 1001, "worker", "/home/worker"),
+            )
+            mp.setattr(os, "fchown", lambda _fd, _u, _g: None)
+            mp.setattr(os, "chown", lambda *_a, **_kw: None)
+            csb = ContainerSandboxProvider(
+                company_dir=company_dir, is_production=False, worker_user="worker"
+            )
+            mp.setattr(os, "geteuid", os.getuid)
+            c_worker = SubprocessHarnessWorker(scrubber=SecretScrubber(), sandbox=csb)
+            assert csb.is_oci is False
+            assert csb.subprocess_user_group == (1001, 1001)
+            c_argv, c_env, c_sid = csb.prepare_worker_launch(
+                session_id="ses_csb",
+                work_dir=clone_dir,
+                command=[sys.executable, "-c", "print('ok')"],
+                worker_env={"SOURDOUGH_MCP_TOKEN": "tok"},
+                writable=True,
+            )
+            assert c_sid is None
+            assert c_argv[0] == sys.executable
+            assert c_env["SOURDOUGH_MCP_TOKEN"] == "tok"
+            mp.setattr(asyncio, "create_subprocess_exec", _fake_spawn)
+            await c_worker._spawn_worker_process(c_argv, cwd=str(clone_dir), env=c_env)
+        assert spawn_kwargs[-1]["user"] == 1001
+        assert spawn_kwargs[-1]["group"] == 1001
+        assert spawn_kwargs[-1]["extra_groups"] == []
+        # Host API keys are never auto-forwarded into worker env without LlmBudgetProxy.
+        from sourdough.platform.harness_cli import build_worker_env
+
+        monkeypatch.setenv("OPENAI_API_KEY", "sk-never-forward-raw-host-key")
+        c_worker_env = build_worker_env(req, for_oci=False)
+        assert "OPENAI_API_KEY" not in c_worker_env
+        assert "CODEX_API_KEY" not in c_worker_env
+        assert c_worker_env["SOURDOUGH_MCP_TOKEN"] == "a" * 64
+    finally:
+        for f in tfiles:
+            f.unlink(missing_ok=True)
+        for d in tdirs:
+            shutil.rmtree(d, ignore_errors=True)

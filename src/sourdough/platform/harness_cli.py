@@ -553,9 +553,10 @@ def _build_claude_argv(
         cfg_in_sandbox,
     ]
     if request.allowed_mcp_tools:
-        argv.extend(
-            ["--allowedTools", ",".join(f"mcp__sourdough__{t}" for t in request.allowed_mcp_tools)]
-        )
+        allowed = [f"mcp__sourdough__{t}" for t in request.allowed_mcp_tools]
+        if "sourdough_external_call" in request.allowed_mcp_tools:
+            allowed.append("mcp__sourdough__ext__*")
+        argv.extend(["--allowedTools", ",".join(allowed)])
     return argv
 
 
@@ -587,7 +588,7 @@ def _build_gemini_argv(
         "headers": {"Authorization": f"Bearer {request.mcp_token}"},
         "trust": True,
     }
-    if request.allowed_mcp_tools:
+    if request.allowed_mcp_tools and "sourdough_external_call" not in request.allowed_mcp_tools:
         server_cfg["includeTools"] = list(request.allowed_mcp_tools)
     cfg = _write_sandbox_json(
         {
@@ -632,29 +633,6 @@ def validate_codex_config_overrides(
     return tuple(clean)
 
 
-def collect_host_codex_auth_env(
-    *, clear_auth_env_vars: Sequence[str] = ()
-) -> tuple[dict[str, str], list[str]]:
-    """Collect active host OpenAI/Codex API keys (excluding cleared vars) plus secret values."""
-    cleared = frozenset(clear_auth_env_vars)
-    auth_env: dict[str, str] = {}
-    secrets_out: list[str] = []
-    for key in ("OPENAI_API_KEY", "CODEX_API_KEY"):
-        val = os.environ.get(key, "")
-        if not val.strip() or key in cleared:
-            continue
-        if any(c in val for c in ("\x00", "\r", "\n")):
-            raise ValidationError("invalid_env", f"Invalid control char in {key}.")
-        auth_env[key] = val
-        secrets_out.append(val)
-    if "OPENAI_BASE_URL" not in cleared and (
-        base_url := os.environ.get("OPENAI_BASE_URL", "").strip()
-    ):
-        _validate_http_url(base_url, code="invalid_env", label="OPENAI_BASE_URL")
-        auth_env["OPENAI_BASE_URL"] = base_url
-    return auth_env, secrets_out
-
-
 def build_harness_argv(
     request: WorkerSessionRequest,
     *,
@@ -664,21 +642,17 @@ def build_harness_argv(
     temp_dirs: list[pathlib.Path] | None = None,
     ro_mounts_out: list[tuple[pathlib.Path, str]] | None = None,
     codex_config_overrides: Sequence[tuple[str, str]] = (),
-    allow_host_auth_override: bool | None = None,
 ) -> list[str]:
     """Construct validated native CLI argv (prompt always fed via stdin)."""
     validate_request_fields(request)
     if request.harness == "codex":
         binary = "codex" if for_oci else (shutil.which("codex") or "codex")
-        allow_auth = (
-            (request.llm_proxy_url is None)
-            if allow_host_auth_override is None
-            else (allow_host_auth_override and request.llm_proxy_url is None)
-        )
         if for_oci:
             extra_env_out["CODEX_HOME"] = "/tmp/sd-codex-home"
         elif temp_dirs is not None:
-            extra_env_out["CODEX_HOME"] = _prepare_codex_home(temp_dirs, allow_host_auth=allow_auth)
+            extra_env_out["CODEX_HOME"] = _prepare_codex_home(
+                temp_dirs, allow_host_auth=(request.llm_proxy_url is None)
+            )
         # Sourdough enforces outer OS/OCI containment (read-only mount in review, denied
         # <company_dir>, zero secrets). Nested inner Seatbelt/bwrap fails with EPERM.
         argv = [
