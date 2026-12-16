@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import sys
+import time
 from typing import TYPE_CHECKING, Literal
 
 import pytest
@@ -420,13 +421,31 @@ async def test_harbor_bridge_worker_routes_reviewer_agent_to_host_even_in_standa
             "agt_reviewer",
             SecretScrubber([]),
             "http://127.0.0.1:43210/mcp",
-            0.0,
+            time.monotonic(),
         )
         req = _make_req(tmp_path, mode="standard", agent_id="agt_reviewer")
         res = await worker.run_session(req)
         assert res.exit_code == 0
         assert len(seen) == 1
         assert seen[0].mcp_url == "http://127.0.0.1:43210/mcp"
+
+        # Exhausted wall-clock budget must return timed_out without launching any worker.
+        expired_worker = HarborBridgeWorker(
+            _make_cfg(tmp_path, max_wall_seconds=30),
+            company,
+            _NoApproval(),
+            _NoTouchBridge(),
+            _HostRecorder(),
+            "agt_reviewer",
+            SecretScrubber([]),
+            "http://127.0.0.1:43210/mcp",
+            time.monotonic() - 31.0,
+        )
+        res_exp = await expired_worker.run_session(req)
+        assert res_exp.timed_out is True
+        assert res_exp.exit_code == 124
+        assert res_exp.cost_micros is None
+        assert len(seen) == 1
     finally:
         db.close()
 
@@ -503,7 +522,7 @@ async def test_harbor_bridge_worker_kill_during_staging_skips_launch_and_timeout
             "agt_reviewer",
             SecretScrubber([]),
             "http://127.0.0.1:43210/mcp",
-            0.0,
+            time.monotonic(),
         )
         req1 = _make_req(
             tmp_path, session_id="ses_stage_kill", mode="standard", agent_id="agt_builder"
@@ -526,7 +545,7 @@ async def test_harbor_bridge_worker_kill_during_staging_skips_launch_and_timeout
             "agt_reviewer",
             SecretScrubber([]),
             "http://127.0.0.1:43210/mcp",
-            0.0,
+            time.monotonic(),
         )
         req2 = _make_req(
             tmp_path, session_id="ses_timeout_reap", mode="standard", agent_id="agt_builder"
@@ -534,6 +553,6 @@ async def test_harbor_bridge_worker_kill_during_staging_skips_launch_and_timeout
         res2 = await worker2.run_session(req2)
         assert res2.timed_out is True
         assert res2.cost_micros is None
-        assert any('kill -"$sig" -"$p"' in c for c in commands)
+        assert any('kill -"$sig" -"$p"' in c and 'kill -0 -"$p"' in c for c in commands)
     finally:
         db.close()

@@ -499,15 +499,16 @@ class HarborBridgeWorker:
     async def _reap_remote_pid(self, session_id: str) -> None:
         q_pf = shlex.quote(f"/tmp/sourdough-pid-{session_id}.pid")
         q_pr = shlex.quote(f"/tmp/sourdough-prompt-{session_id}.txt")
+        alive = '(kill -0 -"$p" 2>/dev/null || kill -0 "$p" 2>/dev/null)'
         kill_cmd = (
             f"pf={q_pf}; i=0; "
             'while [ ! -s "$pf" ] && [ "$i" -lt 10 ]; do sleep 0.05; i=$((i+1)); done; '
             'if [ -s "$pf" ]; then p=$(cat "$pf"); '
             "for sig in TERM KILL; do "
             'kill -"$sig" -"$p" 2>/dev/null || true; kill -"$sig" "$p" 2>/dev/null || true; '
-            'j=0; while kill -0 "$p" 2>/dev/null && [ "$j" -lt 10 ]; do '
+            f'j=0; while {alive} && [ "$j" -lt 10 ]; do '
             "sleep 0.1; j=$((j+1)); done; "
-            f'kill -0 "$p" 2>/dev/null || break; done; fi; rm -f "$pf" {q_pr}'
+            f'{alive} || break; done; fi; rm -f "$pf" {q_pr}'
         )
         with contextlib.suppress(OSError, RuntimeError, TimeoutError):
             await self._bridge.exec_command(command=kill_cmd, timeout_sec=5)
@@ -550,7 +551,14 @@ class HarborBridgeWorker:
             findings_truncated=truncated,
         )
         rem = int(self._cfg.max_wall_seconds - (time.monotonic() - self._started_mono))
-        to_sec = max(10, min(request.timeout_seconds, rem))
+        if rem <= 0:
+            return WorkerSessionResult(
+                exit_code=124,
+                summary="Trial wall-clock budget exhausted before launch.",
+                cost_basis="unknown_killed",
+                timed_out=True,
+            )
+        to_sec = min(request.timeout_seconds, rem)
         if request.mode == "review" or request.agent_id == self._reviewer_agent_id:
             return await self._run_host_review(request, prompt=prompt, timeout_seconds=to_sec)
         prompt_remote, env = await self._stage_builder_files(request, prompt)
