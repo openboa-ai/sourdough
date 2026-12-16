@@ -842,3 +842,118 @@ async def test_worker_oci_staging_path_proxy_url_validation_and_multiline_pem_sc
     )
     assert "HUGE_SECRET_" not in acc3.last_summary
     assert "[REDACTED:secret]" in acc3.last_summary
+
+
+@pytest.mark.asyncio
+async def test_subprocess_worker_codex_overrides_host_api_keys_and_force_read_only(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from sourdough.platform.harness_cli import (
+        collect_host_codex_auth_env,
+        validate_codex_config_overrides,
+    )
+
+    overrides = validate_codex_config_overrides(
+        (
+            ("features.shell_tool", "false"),
+            ("features.unified_exec", "false"),
+            ("features.code_mode", "false"),
+            ("model_reasoning_effort", '"low"'),
+            ("model_provider", '"custom_openai"'),
+            ("model_providers.custom_openai.base_url", '"https://api.test"'),
+        )
+    )
+    for bad_key, bad_val in (
+        ("mcp_servers.evil.url", '"http://x"'),
+        ("hooks.pre_run", '"echo hi"'),
+        ("sandbox_mode", '"danger-full-access"'),
+        ("model_reasoning_effort", '"bad\\nval"'),
+        ("model_reasoning_effort", '{"nested": 1}'),
+    ):
+        with pytest.raises(ValidationError):
+            validate_codex_config_overrides(((bad_key, bad_val),))
+
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-platform-test-key")
+    monkeypatch.setenv("OPENAI_BASE_URL", "https://proxy.example/v1")
+    monkeypatch.delenv("CODEX_API_KEY", raising=False)
+    auth_env, auth_secrets = collect_host_codex_auth_env()
+    assert auth_env["OPENAI_API_KEY"] == "sk-platform-test-key"
+    assert auth_env["OPENAI_BASE_URL"] == "https://proxy.example/v1"
+    assert "sk-platform-test-key" in auth_secrets
+    cleared_env, cleared_secrets = collect_host_codex_auth_env(
+        clear_auth_env_vars=("OPENAI_API_KEY",)
+    )
+    assert "OPENAI_API_KEY" not in cleared_env
+    assert cleared_secrets == []
+
+    company_dir = tmp_path / "company"
+    company_dir.mkdir()
+    clone_dir = tmp_path / "clone"
+    clone_dir.mkdir()
+    fake_codex = tmp_path / "host_codex"
+    fake_codex.mkdir()
+    (fake_codex / "auth.json").write_text('{"tokens": {"access_token": "oauth"}}', encoding="utf-8")
+    monkeypatch.setenv("CODEX_HOME", str(fake_codex))
+
+    sandbox = HostOsSandboxProvider(company_dir=company_dir, is_production=False)
+    captured: dict[str, object] = {}
+
+    def _fake_prepare(
+        *,
+        session_id: str,
+        work_dir: pathlib.Path,
+        command: list[str],
+        worker_env: dict[str, str],
+        writable: bool,
+        internal_network: str = "none",
+        extra_ro_mounts: tuple[tuple[pathlib.Path, str], ...] = (),
+        extra_rw_paths: tuple[pathlib.Path, ...] = (),
+    ) -> tuple[list[str], dict[str, str], None]:
+        _ = (session_id, work_dir, internal_network, extra_ro_mounts, extra_rw_paths)
+        captured["writable"] = writable
+        captured["command"] = list(command)
+        captured["env"] = dict(worker_env)
+        captured["has_auth_json"] = (pathlib.Path(worker_env["CODEX_HOME"]) / "auth.json").exists()
+        script = (
+            "import json, sys; _ = sys.stdin.read(); "
+            "print('leak sk-platform-test-key'); "
+            "print(json.dumps({'type': 'turn.completed', 'usage': "
+            "{'input_tokens': 50, 'cached_input_tokens': 10, 'output_tokens': 5}}))"
+        )
+        return [sys.executable, "-c", script], dict(worker_env), None
+
+    monkeypatch.setattr(sandbox, "prepare_worker_launch", _fake_prepare)
+    worker = SubprocessHarnessWorker(
+        scrubber=SecretScrubber(),
+        sandbox=sandbox,
+        codex_config_overrides=overrides,
+        allow_host_api_keys=True,
+        force_read_only=True,
+    )
+    req = WorkerSessionRequest(
+        session_id="ses_host_ro",
+        task_id="tsk_1",
+        agent_id="agt_1",
+        harness="codex",
+        model="gpt-5.6-luna",
+        mode="standard",
+        clone_dir=str(clone_dir),
+        log_path=str(tmp_path / "host_ro.jsonl"),
+        prompt="audit",
+        mcp_url="http://127.0.0.1:4311/mcp",
+        mcp_token="a" * 64,
+        allowed_mcp_tools=("sourdough_record_finding",),
+        timeout_seconds=15,
+    )
+    res = await worker.run_session(req)
+    assert res.exit_code == 0
+    assert res.input_tokens == 50
+    assert captured["writable"] is False
+    assert captured["has_auth_json"] is False
+    cmd_list = captured["command"]
+    assert isinstance(cmd_list, list)
+    joined = " ".join(str(x) for x in cmd_list)
+    assert "features.shell_tool=false" in joined
+    assert 'model_reasoning_effort="low"' in joined
+    log_text = (tmp_path / "host_ro.jsonl").read_text(encoding="utf-8")
+    assert "sk-platform-test-key" not in log_text
