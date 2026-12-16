@@ -1250,44 +1250,44 @@ class OutboundGateway:
             return [self._scrub_schema_value(item, _depth=_depth + 1) for item in value]
         return value
 
-    def _filter_discovered_tools(
-        self, raw_tools: Sequence[mcp_types.Tool], *, allowed_set: frozenset[str]
-    ) -> tuple[mcp_types.Tool, ...]:
-        allow_all = "*" in allowed_set
-        out: list[mcp_types.Tool] = []
-        seen: set[str] = set()
-        total_bytes = 0
-        for tool in raw_tools:
-            if len(out) >= _MAX_DISCOVERED_MCP_TOOLS:
-                break
-            tname = tool.name.strip()
-            if not tname or tname in seen or (not allow_all and tname not in allowed_set):
-                continue
-            if self._scrubber.contains_secret(tname) or self._scrubber.scrub_text(tname) != tname:
-                continue
-            try:
-                scrubbed_schema = self._scrub_schema_value(dict(tool.inputSchema))
-                if not isinstance(scrubbed_schema, dict):
-                    continue
-                encoded = json.dumps(
-                    scrubbed_schema, separators=(",", ":"), allow_nan=False
-                ).encode("utf-8")
-            except TypeError, ValueError, RecursionError:
-                continue
-            if (
-                len(encoded) > _MAX_TOOL_SCHEMA_BYTES
-                or total_bytes + len(encoded) > _MAX_TOTAL_DISCOVERED_SCHEMA_BYTES
-            ):
-                continue
-            total_bytes += len(encoded)
-            desc = (
-                self._scrubber.scrub_text(tool.description)[:2048]
-                if isinstance(tool.description, str) and tool.description
-                else None
+    def _retain_discovered_tool(
+        self,
+        tool: mcp_types.Tool,
+        *,
+        allowed_set: frozenset[str],
+        allow_all: bool,
+        seen: set[str],
+        total_bytes: int,
+    ) -> tuple[mcp_types.Tool | None, int]:
+        tname = tool.name.strip()
+        if not tname or tname in seen or (not allow_all and tname not in allowed_set):
+            return None, total_bytes
+        if self._scrubber.contains_secret(tname) or self._scrubber.scrub_text(tname) != tname:
+            return None, total_bytes
+        try:
+            scrubbed_schema = self._scrub_schema_value(dict(tool.inputSchema))
+            if not isinstance(scrubbed_schema, dict):
+                return None, total_bytes
+            encoded = json.dumps(scrubbed_schema, separators=(",", ":"), allow_nan=False).encode(
+                "utf-8"
             )
-            seen.add(tname)
-            out.append(mcp_types.Tool(name=tname, description=desc, inputSchema=scrubbed_schema))
-        return tuple(out)
+        except TypeError, ValueError, RecursionError:
+            return None, total_bytes
+        if (
+            len(encoded) > _MAX_TOOL_SCHEMA_BYTES
+            or total_bytes + len(encoded) > _MAX_TOTAL_DISCOVERED_SCHEMA_BYTES
+        ):
+            return None, total_bytes
+        desc = (
+            self._scrubber.scrub_text(tool.description)[:2048]
+            if isinstance(tool.description, str) and tool.description
+            else None
+        )
+        seen.add(tname)
+        return (
+            mcp_types.Tool(name=tname, description=desc, inputSchema=scrubbed_schema),
+            total_bytes + len(encoded),
+        )
 
     async def list_mcp_tools(
         self,
@@ -1302,20 +1302,42 @@ class OutboundGateway:
         allowed_set = frozenset(t.strip() for t in allowed_tools if t.strip())
         if not allowed_set:
             return McpToolListResult(tools=())
+        allow_all = "*" in allowed_set
         timeout_s = min(_DEFAULT_DISCOVERY_TIMEOUT_SECONDS, self._http_timeout_seconds)
 
-        async def _list_pages(session: ClientSession) -> list[mcp_types.Tool]:
-            discovered: list[mcp_types.Tool] = []
+        async def _list_pages(session: ClientSession) -> tuple[mcp_types.Tool, ...]:
+            retained: list[mcp_types.Tool] = []
+            seen: set[str] = set()
+            seen_cursors: set[str] = set()
+            total_bytes = 0
             cursor: str | None = None
             for _ in range(_MAX_DISCOVERY_PAGES):
                 page = await session.list_tools(cursor=cursor)
-                discovered.extend(page.tools)
-                if len(discovered) >= _MAX_DISCOVERED_MCP_TOOLS or not page.nextCursor:
+                for tool in page.tools:
+                    if len(retained) >= _MAX_DISCOVERED_MCP_TOOLS:
+                        break
+                    sanitized, total_bytes = self._retain_discovered_tool(
+                        tool,
+                        allowed_set=allowed_set,
+                        allow_all=allow_all,
+                        seen=seen,
+                        total_bytes=total_bytes,
+                    )
+                    if sanitized is not None:
+                        retained.append(sanitized)
+                next_cursor = page.nextCursor
+                if (
+                    len(retained) >= _MAX_DISCOVERED_MCP_TOOLS
+                    or (not allow_all and allowed_set.issubset(seen))
+                    or not next_cursor
+                    or next_cursor in seen_cursors
+                ):
                     break
-                cursor = page.nextCursor
-            return discovered
+                seen_cursors.add(next_cursor)
+                cursor = next_cursor
+            return tuple(retained)
 
-        discovered, _, err_resp = await self._run_mcp_session(
+        retained_tools, _, err_resp = await self._run_mcp_session(
             base_url=base_url,
             allowed_hosts=allowed_hosts,
             secret_value=secret_value,
@@ -1324,12 +1346,10 @@ class OutboundGateway:
             max_response_bytes=max(self._max_response_bytes, _MAX_TOTAL_DISCOVERED_SCHEMA_BYTES),
             operation=_list_pages,
         )
-        if err_resp is not None or discovered is None:
+        if err_resp is not None or retained_tools is None:
             return McpToolListResult(
                 tools=(),
                 error_code=(err_resp.error_code if err_resp is not None else None)
                 or "mcp_list_error",
             )
-        return McpToolListResult(
-            tools=self._filter_discovered_tools(discovered, allowed_set=allowed_set)
-        )
+        return McpToolListResult(tools=retained_tools)

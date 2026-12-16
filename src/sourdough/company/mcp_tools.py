@@ -44,7 +44,7 @@ from sourdough.domain.errors import (
     ValidationError,
     format_pydantic_errors,
 )
-from sourdough.domain.ids import SLUG_PATTERN
+from sourdough.domain.ids import SLUG_PATTERN, canonical_json_sha256
 from sourdough.domain.types import FindingSeverity, TaskMode, TriggerKind
 
 if TYPE_CHECKING:
@@ -62,6 +62,7 @@ _MAX_MCP_BODY_BYTES: Final[int] = 4 * 1024 * 1024
 _HEX_64_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{64}\Z")
 _TOOL_FORBIDDEN_CODE: Final[int] = -32003
 _EXT_TOOL_PREFIX: Final[str] = "ext__"
+_EXT_CALL_ID_PARAM: Final[str] = "_sourdough_call_id"
 _UPSTREAM_TOOL_NAME_RE: Final[re.Pattern[str]] = re.compile(r"^[^\x00-\x20\x7f]{1,128}\Z")
 _EXT_TOOL_CACHE_TTL: Final[timedelta] = timedelta(seconds=60)
 _MAX_EXT_TOOL_CACHE_ENTRIES: Final[int] = 64
@@ -429,14 +430,18 @@ class McpToolServer:
                 capabilities=mtypes.ServerCapabilities(tools=mtypes.ToolsCapability()),
                 serverInfo=mtypes.Implementation(name="sourdough-os", version="3.0.0"),
             )
-            return 200, _rpc_ok(req_id, init.model_dump(by_alias=True, exclude_none=True))
+            return 200, _rpc_ok(
+                req_id, init.model_dump(mode="json", by_alias=True, exclude_none=True)
+            )
         if method == "ping":
             return 200, _rpc_ok(req_id, {})
         if method == "tools/list":
             tools = [_TOOL_DEFINITIONS[name] for name in MODE_TOOLS[binding.mode]]
             tools.extend(await self._discover_proxied_tools(tok_hash, binding))
             listed = mtypes.ListToolsResult(tools=tools)
-            return 200, _rpc_ok(req_id, listed.model_dump(by_alias=True, exclude_none=True))
+            return 200, _rpc_ok(
+                req_id, listed.model_dump(mode="json", by_alias=True, exclude_none=True)
+            )
         if method == "tools/call":
             return 200, await self._handle_tool_call(tok_hash, binding, req_id, params)
         safe_method = self._company.scrubber.scrub_text(method)[:64]
@@ -476,11 +481,24 @@ class McpToolServer:
             ):
                 continue
             desc = f"[{slug}] {tool.description}" if tool.description else f"[{slug}] {tool.name}"
+            schema: dict[str, object] = dict(tool.inputSchema)
+            if schema.get("type") == "object" or isinstance(schema.get("properties"), dict):
+                raw_props = schema.get("properties")
+                props: dict[str, object] = dict(raw_props) if isinstance(raw_props, dict) else {}
+                if _EXT_CALL_ID_PARAM not in props:
+                    props[_EXT_CALL_ID_PARAM] = {
+                        "type": "string",
+                        "description": (
+                            "Optional stable idempotency key preserved across task retries and "
+                            "session recovery (stripped before forwarding upstream)."
+                        ),
+                    }
+                    schema["properties"] = props
             out.append(
                 mtypes.Tool(
                     name=f"{_EXT_TOOL_PREFIX}{slug}__{tool.name}",
                     description=desc[:2048],
-                    inputSchema=tool.inputSchema,
+                    inputSchema=schema,
                 )
             )
 
@@ -533,6 +551,7 @@ class McpToolServer:
         *,
         connector_slug: str,
         client_call_id: str,
+        read_client_call_id: str | None = None,
         method: str,
         path: str,
         tool_name: str | None = None,
@@ -547,6 +566,7 @@ class McpToolServer:
                 agent_id=binding.agent_id,
                 connector_slug=connector_slug,
                 client_call_id=client_call_id,
+                read_client_call_id=read_client_call_id,
                 method=method,
                 path=path,
                 tool_name=tool_name,
@@ -576,7 +596,7 @@ class McpToolServer:
                     except PydanticValidationError:
                         parsed = None
                     if parsed is not None:
-                        dumped = parsed.model_dump(by_alias=True, exclude_none=True)
+                        dumped = parsed.model_dump(mode="json", by_alias=True, exclude_none=True)
                         scrubbed = scrub_json_value(self._company.scrubber, dumped)
                         if isinstance(scrubbed, dict):
                             return scrubbed
@@ -594,9 +614,34 @@ class McpToolServer:
         upstream_tool: str,
         raw_args: dict[str, object],
     ) -> dict[str, object]:
-        id_seed = f"{binding.session_id}:{type(req_id).__name__}:{req_id}"
-        call_digest = hashlib.sha256(id_seed.encode()).hexdigest()[:16]
-        client_call_id = f"ext-{binding.session_id}-{call_digest}"
+        forwarded_args = dict(raw_args)
+        explicit_call_id = forwarded_args.pop(_EXT_CALL_ID_PARAM, None)
+        read_client_call_id: str | None = None
+        if explicit_call_id is not None:
+            if not isinstance(explicit_call_id, str):
+                return self._sourdough_error_result(
+                    req_id,
+                    ValidationError(
+                        "invalid_client_call_id", f"{_EXT_CALL_ID_PARAM} must be a string."
+                    ),
+                )
+            client_call_id = explicit_call_id
+        else:
+            try:
+                op_digest = canonical_json_sha256(
+                    {"tool_name": upstream_tool, "arguments": forwarded_args}
+                )[:32]
+            except (TypeError, ValueError) as exc:
+                return self._sourdough_error_result(
+                    req_id,
+                    ValidationError(
+                        "invalid_outbound_payload", f"Outbound payload must be finite JSON: {exc}"
+                    ),
+                )
+            client_call_id = f"ext-op-{op_digest}"
+            req_seed = f"{binding.session_id}:{type(req_id).__name__}:{req_id}"
+            req_digest = hashlib.sha256(req_seed.encode()).hexdigest()[:16]
+            read_client_call_id = f"ext-read-{binding.session_id}-{req_digest}"
         try:
             with self._company.db.read_tx() as tx:
                 self._require_running_session_tx(tx, binding, tok_hash)
@@ -604,10 +649,11 @@ class McpToolServer:
                 binding,
                 connector_slug=slug,
                 client_call_id=client_call_id,
+                read_client_call_id=read_client_call_id,
                 method="POST",
                 path="/",
                 tool_name=upstream_tool,
-                arguments=raw_args,
+                arguments=forwarded_args,
             )
         except AuthError:
             raise

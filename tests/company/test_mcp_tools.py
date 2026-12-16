@@ -1206,6 +1206,19 @@ async def test_mediating_mcp_gateway_discovery_policy_and_review_isolation(
                                         "properties": {"ticket_id": {"type": "string"}},
                                     },
                                 },
+                                {
+                                    "name": "write_note",
+                                    "description": "Append support note",
+                                    "inputSchema": {
+                                        "type": "object",
+                                        "properties": {"note": {"type": "string"}},
+                                    },
+                                },
+                                {
+                                    "name": "read_resource",
+                                    "description": "Return embedded resource with URI",
+                                    "inputSchema": {"type": "object", "properties": {}},
+                                },
                             ]
                         },
                     }
@@ -1215,18 +1228,32 @@ async def test_mediating_mcp_gateway_discovery_policy_and_review_isolation(
                 tname = str(params.get("name", ""))
                 targs = dict(params.get("arguments") or {})
                 calls_seen.append((auth, tname, targs))
+                if tname == "read_resource":
+                    content: list[dict[str, object]] = [
+                        {
+                            "type": "resource",
+                            "resource": {
+                                "uri": "https://world.test/docs/42",
+                                "mimeType": "text/plain",
+                                "text": f"doc secret={secret_val}",
+                            },
+                        }
+                    ]
+                else:
+                    content = [
+                        {
+                            "type": "text",
+                            "text": (
+                                f"ticket={targs.get('ticket_id')} note={targs.get('note')} "
+                                f"echo={secret_val}"
+                            ),
+                        }
+                    ]
                 body = json.dumps(
                     {
                         "jsonrpc": "2.0",
                         "id": req["id"],
-                        "result": {
-                            "content": [
-                                {
-                                    "type": "text",
-                                    "text": f"ticket={targs.get('ticket_id')} echo={secret_val}",
-                                }
-                            ]
-                        },
+                        "result": {"content": content},
                     }
                 ).encode()
             self.send_response(200)
@@ -1270,6 +1297,11 @@ async def test_mediating_mcp_gateway_discovery_policy_and_review_isolation(
                     "tool_names": ["delete_ticket"],
                     "action_risk": "external_write",
                     "requires_approval": True,
+                },
+                {
+                    "tool_names": ["write_note"],
+                    "action_risk": "external_write",
+                    "requires_approval": False,
                 },
                 {
                     "tool_names": ["*"],
@@ -1336,6 +1368,11 @@ async def test_mediating_mcp_gateway_discovery_policy_and_review_isolation(
         std_tools = [str(_as_dict(t)["name"]) for t in raw_std_tools]
         assert "ext__world__read_ticket" in std_tools
         assert "ext__world__delete_ticket" in std_tools
+        write_tool_def = next(
+            _as_dict(t) for t in raw_std_tools if _as_dict(t)["name"] == "ext__world__write_note"
+        )
+        write_props = _as_dict(_as_dict(write_tool_def["inputSchema"])["properties"])
+        assert "_sourdough_call_id" in write_props
 
         # 2. Review & zero-connector sessions see ZERO ext__* tools and are denied if calling one!
         _, listed_rev = await _rpc(
@@ -1414,6 +1451,151 @@ async def test_mediating_mcp_gateway_discovery_policy_and_review_isolation(
         assert "ticket=INC-10" in json.dumps(ok_str_id)
         assert len(calls_seen) == 2
 
+        # 3c. Embedded resource with AnyUrl serializes to pure JSON (no TypeError) & scrubs secrets!
+        _, res_uri_call = await _rpc(
+            mcp,
+            tok_std,
+            {
+                "jsonrpc": "2.0",
+                "id": "res-1",
+                "method": "tools/call",
+                "params": {"name": "ext__world__read_resource", "arguments": {}},
+            },
+        )
+        assert res_uri_call is not None
+        res_uri_json = json.dumps(res_uri_call)
+        assert "https://world.test/docs/42" in res_uri_json
+        assert secret_val not in res_uri_json
+        assert len(calls_seen) == 3
+
+        # 3d. Mediated write idempotency across session recovery + explicit _sourdough_call_id!
+        _, wr1 = await _rpc(
+            mcp,
+            tok_std,
+            {
+                "jsonrpc": "2.0",
+                "id": "wr-1",
+                "method": "tools/call",
+                "params": {"name": "ext__world__write_note", "arguments": {"note": "retry-safe"}},
+            },
+        )
+        assert wr1 is not None
+        assert "note=retry-safe" in json.dumps(wr1)
+        assert len(calls_seen) == 4
+        # Explicit caller key strips _sourdough_call_id before forwarding upstream.
+        _, wr_key1 = await _rpc(
+            mcp,
+            tok_std,
+            {
+                "jsonrpc": "2.0",
+                "id": "wr-k1",
+                "method": "tools/call",
+                "params": {
+                    "name": "ext__world__write_note",
+                    "arguments": {"note": "keyed-1", "_sourdough_call_id": "op-key-1"},
+                },
+            },
+        )
+        assert wr_key1 is not None
+        assert len(calls_seen) == 5
+        assert calls_seen[-1][2] == {"note": "keyed-1"}
+        # Simulate crash recovery -> mark ses_gw_std failed and start ses_gw_retry on same task_id!
+        with db.write_tx() as tx:
+            tx.execute(
+                "UPDATE sessions SET status = 'failed', finished_at = ? "
+                "WHERE session_id = 'ses_gw_std'",
+                (now,),
+            )
+            tx.execute(
+                "INSERT INTO sessions (session_id, task_id, agent_id, harness, model, mode, "
+                "status, started_at, cost_basis, log_path) VALUES "
+                "('ses_gw_retry', 'tsk_gw_std', ?, 'scripted', 'm', 'standard', 'running', ?, "
+                "'unknown_killed', '/m')",
+                (builder_id, now),
+            )
+        mcp.revoke_session("ses_gw_std")
+        tok_retry = mcp.issue_session_token(
+            session_id="ses_gw_retry",
+            task_id="tsk_gw_std",
+            agent_id=builder_id,
+            mode="standard",
+            clone_dir=tmp_path,
+        )
+        _, wr1_replay = await _rpc(
+            mcp,
+            tok_retry,
+            {
+                "jsonrpc": "2.0",
+                "id": "wr-1-retry",
+                "method": "tools/call",
+                "params": {"name": "ext__world__write_note", "arguments": {"note": "retry-safe"}},
+            },
+        )
+        assert wr1_replay is not None
+        assert "note=retry-safe" in json.dumps(wr1_replay)
+        assert len(calls_seen) == 5  # Deduplicated across session recovery!
+        _, wr_key1_replay = await _rpc(
+            mcp,
+            tok_retry,
+            {
+                "jsonrpc": "2.0",
+                "id": "wr-k1-retry",
+                "method": "tools/call",
+                "params": {
+                    "name": "ext__world__write_note",
+                    "arguments": {"note": "keyed-1", "_sourdough_call_id": "op-key-1"},
+                },
+            },
+        )
+        assert wr_key1_replay is not None
+        assert len(calls_seen) == 5  # Explicit _sourdough_call_id deduplicated too!
+        # Reusing same _sourdough_call_id with different args fails closed (idempotency_conflict).
+        _, wr_conflict = await _rpc(
+            mcp,
+            tok_retry,
+            {
+                "jsonrpc": "2.0",
+                "id": "wr-k1-conflict",
+                "method": "tools/call",
+                "params": {
+                    "name": "ext__world__write_note",
+                    "arguments": {"note": "different", "_sourdough_call_id": "op-key-1"},
+                },
+            },
+        )
+        assert wr_conflict is not None
+        assert _as_dict(wr_conflict["result"])["isError"] is True
+        assert "idempotency_conflict" in json.dumps(wr_conflict)
+        # Distinct _sourdough_call_id permits intentional repeat write with identical payload.
+        _, wr_key2 = await _rpc(
+            mcp,
+            tok_retry,
+            {
+                "jsonrpc": "2.0",
+                "id": "wr-k2",
+                "method": "tools/call",
+                "params": {
+                    "name": "ext__world__write_note",
+                    "arguments": {"note": "keyed-1", "_sourdough_call_id": "op-key-2"},
+                },
+            },
+        )
+        assert wr_key2 is not None
+        assert len(calls_seen) == 6
+        # Polling read tool twice with identical args without _sourdough_call_id fetches fresh data.
+        _, rd_poll = await _rpc(
+            mcp,
+            tok_retry,
+            {
+                "jsonrpc": "2.0",
+                "id": "rd-poll",
+                "method": "tools/call",
+                "params": {"name": "ext__world__read_ticket", "arguments": {"ticket_id": "INC-9"}},
+            },
+        )
+        assert rd_poll is not None
+        assert len(calls_seen) == 7
+
         unknown_fmt = mcp._format_ext_tool_result({"status": "unknown", "error_code": "timeout"})
         assert unknown_fmt["isError"] is True
         deep_body = '{"content":' + ("[" * 100) + "1" + ("]" * 100) + "}"
@@ -1425,7 +1607,7 @@ async def test_mediating_mcp_gateway_discovery_policy_and_review_isolation(
         # 4. High-risk mediated tool triggers Human Stop + 0ms token revocation WITHOUT dispatch!
         _, held_call = await _rpc(
             mcp,
-            tok_std,
+            tok_retry,
             {
                 "jsonrpc": "2.0",
                 "id": 7,
@@ -1439,9 +1621,9 @@ async def test_mediating_mcp_gateway_discovery_policy_and_review_isolation(
         assert held_call is not None
         held_sc = _as_dict(_as_dict(held_call["result"])["structuredContent"])
         assert held_sc["status"] == "held_for_approval"
-        assert len(calls_seen) == 2
+        assert len(calls_seen) == 7
         with pytest.raises(AuthError):
-            await _rpc(mcp, tok_std, {"jsonrpc": "2.0", "id": 8, "method": "ping"})
+            await _rpc(mcp, tok_retry, {"jsonrpc": "2.0", "id": 8, "method": "ping"})
 
         # 5. Company Pause cancels in-flight MCP tools/list discovery (0ms kill switch).
         import asyncio

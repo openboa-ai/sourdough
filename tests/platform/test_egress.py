@@ -837,35 +837,130 @@ async def test_egress_private_hosts_and_mcp_tool_discovery() -> None:
         assert wild_call.outcome == "succeeded"
         assert "SPY=500" in wild_call.body_text
 
-        # 5. _filter_discovered_tools drops tools leaking secrets in name or deeply nested schemas.
+        # 5. _retain_discovered_tool drops tools leaking secrets in name or deeply nested schemas.
         from mcp import types as mcp_types
 
         deep: dict[str, object] = {"type": "string"}
         for _ in range(1200):
             deep = {"properties": {"x": deep}}
-        filtered = gw._filter_discovered_tools(
-            [
-                mcp_types.Tool(
-                    name="echo_mcp-top-secret-777",
-                    description="bad",
-                    inputSchema={"type": "object"},
-                ),
-                mcp_types.Tool(
-                    name="deep_bomb",
-                    description="deep",
-                    inputSchema=deep,
-                ),
-                mcp_types.Tool(
-                    name="safe_tool",
-                    description="ok",
-                    inputSchema={"type": "object"},
-                ),
-            ],
-            allowed_set=frozenset({"*"}),
-        )
+        seen_names: set[str] = set()
+        total_b = 0
+        filtered: list[mcp_types.Tool] = []
+        for candidate in (
+            mcp_types.Tool(
+                name="echo_mcp-top-secret-777",
+                description="bad",
+                inputSchema={"type": "object"},
+            ),
+            mcp_types.Tool(
+                name="deep_bomb",
+                description="deep",
+                inputSchema=deep,
+            ),
+            mcp_types.Tool(
+                name="safe_tool",
+                description="ok",
+                inputSchema={"type": "object"},
+            ),
+        ):
+            kept, total_b = gw._retain_discovered_tool(
+                candidate,
+                allowed_set=frozenset({"*"}),
+                allow_all=True,
+                seen=seen_names,
+                total_bytes=total_b,
+            )
+            if kept is not None:
+                filtered.append(kept)
         assert [t.name for t in filtered] == ["safe_tool"]
     finally:
         await gw.aclose()
         server.shutdown()
         server.server_close()
         thread.join(timeout=2.0)
+
+
+async def test_egress_paginated_mcp_discovery_filters_before_cap() -> None:
+    """Paginated discovery must apply allowlist before counting toward the 256-tool cap."""
+
+    class _PaginatedMcpHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:
+            _ = (format, args)
+
+        def do_DELETE(self) -> None:
+            self.send_response(204)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            req = json.loads(self.rfile.read(length).decode("utf-8"))
+            method = req.get("method")
+            if method == "initialize":
+                body = json.dumps(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": req["id"],
+                        "result": {
+                            "protocolVersion": "2025-03-26",
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "paged", "version": "1.0"},
+                        },
+                    }
+                ).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Mcp-Session-Id", "paged-1")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if method == "notifications/initialized":
+                self.send_response(202)
+                self.end_headers()
+                return
+            cursor = (req.get("params") or {}).get("cursor")
+            if not cursor:
+                tools_page = [
+                    {
+                        "name": f"ignored_{i}",
+                        "description": "ignored",
+                        "inputSchema": {"type": "object"},
+                    }
+                    for i in range(256)
+                ]
+                res_obj: dict[str, object] = {"tools": tools_page, "nextCursor": "page-2"}
+            else:
+                res_obj = {
+                    "tools": [
+                        {
+                            "name": "target_on_page_2",
+                            "description": "Allowlisted tool on later page",
+                            "inputSchema": {"type": "object"},
+                        }
+                    ]
+                }
+            body = json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": res_obj}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    paged_srv = ThreadingHTTPServer(("127.0.0.1", 0), _PaginatedMcpHandler)
+    paged_port = paged_srv.server_address[1]
+    paged_thread = threading.Thread(target=paged_srv.serve_forever, daemon=True)
+    paged_thread.start()
+    gw = OutboundGateway(scrubber=SecretScrubber(), is_production=False, allow_dev_loopback=True)
+    try:
+        paged_res = await gw.list_mcp_tools(
+            base_url=f"http://127.0.0.1:{paged_port}/mcp",
+            allowed_hosts=("127.0.0.1",),
+            allowed_tools=("target_on_page_2",),
+        )
+        assert paged_res.error_code is None
+        assert [t.name for t in paged_res.tools] == ["target_on_page_2"]
+    finally:
+        await gw.aclose()
+        paged_srv.shutdown()
+        paged_srv.server_close()
+        paged_thread.join(timeout=2.0)

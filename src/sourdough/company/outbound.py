@@ -730,6 +730,7 @@ class OutboundExecutor:
         agent_id: str,
         connector_slug: str,
         clean_cid: str,
+        clean_read_cid: str | None = None,
         method: str,
         path: str,
         clean_tool: str | None,
@@ -773,7 +774,10 @@ class OutboundExecutor:
                 payload_obj=arguments if conn_kind == "mcp" else body,
                 claimed_amount_micros=claimed_amount_micros,
             )
-            idem_key = compute_task_idempotency_key(task_id, connector_id, clean_cid)
+            effective_cid = (
+                clean_read_cid if (risk == "read" and clean_read_cid is not None) else clean_cid
+            )
+            idem_key = compute_task_idempotency_key(task_id, connector_id, effective_cid)
             replay = self._replay_idempotent_tx(
                 tx, idem_key=idem_key, req_sha=req_sha, amount=amount
             )
@@ -894,6 +898,7 @@ class OutboundExecutor:
         agent_id: str,
         connector_slug: str,
         client_call_id: str,
+        read_client_call_id: str | None = None,
         method: str = "POST",
         path: str = "/",
         tool_name: str | None = None,
@@ -905,6 +910,15 @@ class OutboundExecutor:
         clean_cid = client_call_id.strip()
         if not clean_cid or len(clean_cid) > _MAX_CALL_ID_LEN or has_ascii_ctl(clean_cid):
             raise ValidationError("invalid_client_call_id", "Invalid client_call_id.")
+        clean_read_cid: str | None = None
+        if read_client_call_id is not None:
+            clean_read_cid = read_client_call_id.strip()
+            if (
+                not clean_read_cid
+                or len(clean_read_cid) > _MAX_CALL_ID_LEN
+                or has_ascii_ctl(clean_read_cid)
+            ):
+                raise ValidationError("invalid_client_call_id", "Invalid read_client_call_id.")
         clean_tool = tool_name.strip() if tool_name is not None else None
         raw_req_str, req_sha, snap_body, snap_args = self._serialize_request(
             clean_tool=clean_tool, method=method, path=path, body=body, arguments=arguments
@@ -916,6 +930,7 @@ class OutboundExecutor:
                 agent_id=agent_id,
                 connector_slug=connector_slug,
                 clean_cid=clean_cid,
+                clean_read_cid=clean_read_cid,
                 method=method,
                 path=path,
                 clean_tool=clean_tool,
