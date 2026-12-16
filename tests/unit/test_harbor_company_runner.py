@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import signal
 import socket
 from typing import TYPE_CHECKING
 
@@ -35,10 +36,28 @@ class _FakeBridgeServer:
         self.builder_turns = 0
         self.review_turns = 0
         self.cleared_deliverable_count = 0
+        self.kill_commands: list[str] = []
+        self.session_started = asyncio.Event()
+        self.remote_killed = asyncio.Event()
         self._sock: socket.socket | None = None
         self._server: uvicorn.Server | None = None
         self._task: asyncio.Task[None] | None = None
         self.url = ""
+
+    async def _handle_exec(self, body: dict[str, object]) -> dict[str, object]:
+        self.exec_calls.append(body)
+        cmd = str(body.get("command") or "")
+        if cmd.startswith("rm -f /tmp/sourdough-deliverable/deliverable.md"):
+            self.uploaded.pop("/tmp/sourdough-deliverable/deliverable.md", None)
+            self.cleared_deliverable_count += 1
+            return {"return_code": 0, "stdout": "", "stderr": ""}
+        if 'kill -"$sig"' in cmd and "/tmp/sourdough-pid-" in cmd:
+            self.kill_commands.append(cmd)
+            self.remote_killed.set()
+            return {"return_code": 0, "stdout": "", "stderr": ""}
+        if self.mode == "bridge_500":
+            raise HTTPException(status_code=500, detail="simulated bridge failure")
+        return await self._simulate_codex_exec(body)
 
     def _build_app(self) -> FastAPI:
         app = FastAPI()
@@ -83,16 +102,7 @@ class _FakeBridgeServer:
             request: Request, authorization: str | None = Header(default=None)
         ) -> dict[str, object]:
             _check(authorization)
-            body = await request.json()
-            self.exec_calls.append(body)
-            cmd = str(body.get("command") or "")
-            if cmd.startswith("rm -f /tmp/sourdough-deliverable/deliverable.md"):
-                self.uploaded.pop("/tmp/sourdough-deliverable/deliverable.md", None)
-                self.cleared_deliverable_count += 1
-                return {"return_code": 0, "stdout": "", "stderr": ""}
-            if self.mode == "bridge_500":
-                raise HTTPException(status_code=500, detail="simulated bridge failure")
-            return await self._simulate_codex_exec(body)
+            return await self._handle_exec(await request.json())
 
         return app
 
@@ -145,6 +155,10 @@ class _FakeBridgeServer:
         self, mcp_url: str, mcp_token: str, prompt_text: str
     ) -> dict[str, object]:
         self.builder_turns += 1
+        if self.mode == "hang_until_killed":
+            self.session_started.set()
+            await asyncio.wait_for(self.remote_killed.wait(), timeout=10.0)
+            return {"return_code": -15, "stdout": "", "stderr": "terminated by kill_session"}
         if self.mode == "nonzero_then_timeout":
             rc = 1 if self.builder_turns == 1 else 124
             stdout = json.dumps(
@@ -481,3 +495,48 @@ async def test_harbor_company_runner_exits_promptly_when_review_child_blocks_on_
     assert summary["root_task_status"] == "waiting_children"
     assert summary.get("timed_out") is not True
     assert bridge.review_turns == 1
+
+
+@pytest.mark.asyncio
+async def test_harbor_company_runner_timeout_kills_remote_and_settles_unknown_cost(
+    tmp_path: pathlib.Path,
+) -> None:
+    bridge = _FakeBridgeServer(token="timeout-token", work_dir=tmp_path, mode="hang_until_killed")
+    await bridge.start()
+    summary_path = tmp_path / "summary.json"
+    try:
+        cfg = HarborRunnerConfig(
+            instruction="Verify wall-clock stop kills remote container process and settles cost.",
+            model="gpt-5.6-luna",
+            bridge_url=bridge.url,
+            worker_bind_host="127.0.0.1",
+            worker_advertise_host="127.0.0.1",
+            logs_dir=str(tmp_path / "logs"),
+            summary_path=str(summary_path),
+            base_codex_config={"mcp_servers": {"erp": {"url": "http://erp:8000/mcp"}}},
+            max_review_rounds=0,
+            session_timeout_seconds=60,
+            max_wall_seconds=60,
+        )
+        run_task = asyncio.create_task(run_company_trial(cfg, bridge_token="timeout-token"))
+        await asyncio.wait_for(bridge.session_started.wait(), timeout=10.0)
+        signal.raise_signal(signal.SIGTERM)
+        summary = await asyncio.wait_for(run_task, timeout=15.0)
+    finally:
+        await bridge.close()
+
+    assert summary.get("timed_out") is True
+    assert len(bridge.kill_commands) == 1
+    assert summary["session_count"] == 1
+    assert summary["completed_sessions"] == 1
+    assert summary["cost_micros"] is None
+    assert summary["cost_usd"] is None
+    sessions = summary["sessions"]
+    assert isinstance(sessions, list)
+    assert len(sessions) == 1
+    assert sessions[0]["status"] == "interrupted"
+    persisted = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert persisted["timed_out"] is True
+    assert persisted["completed_sessions"] == 1
+    assert persisted["cost_usd"] is None
+    assert persisted["sessions"][0]["status"] == "interrupted"

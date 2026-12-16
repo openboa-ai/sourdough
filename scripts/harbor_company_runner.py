@@ -49,7 +49,7 @@ from sourdough.platform.secrets import LocalAesGcmSecretStore, PemStreamScrubber
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-    from sourdough.domain.types import CostBasis, HarnessKind
+    from sourdough.domain.types import CostBasis
 
 AuthEnvKey = Literal["CODEX_API_KEY", "OPENAI_API_KEY"]
 
@@ -157,27 +157,26 @@ class HarborBridgeClient:
             _as_str(body.get("stderr")),
         )
 
-    async def upload_text(self, *, content: str, remote_path: str, filename: str) -> None:
-        """Upload UTF-8 text into the container with private ownership/permissions."""
+    async def _post_ok(self, endpoint: str, payload: Mapping[str, object], label: str) -> None:
         try:
-            resp = await self._client.post(
-                f"{self._base}/upload_text",
-                json={"content": content, "remote_path": remote_path, "filename": filename},
-            )
+            resp = await self._client.post(f"{self._base}{endpoint}", json=dict(payload))
             resp.raise_for_status()
         except httpx.HTTPError as exc:
-            raise RuntimeError(f"Bridge /upload_text failed for {remote_path}: {exc}") from exc
+            raise RuntimeError(f"Bridge {endpoint} failed for {label}: {exc}") from exc
+
+    async def upload_text(self, *, content: str, remote_path: str, filename: str) -> None:
+        """Upload UTF-8 text into the container with private ownership/permissions."""
+        await self._post_ok(
+            "/upload_text",
+            {"content": content, "remote_path": remote_path, "filename": filename},
+            remote_path,
+        )
 
     async def upload_toml(self, *, config: Mapping[str, object], remote_path: str) -> None:
         """Serialize and upload a TOML config dict via Harbor's native TOML encoder."""
-        try:
-            resp = await self._client.post(
-                f"{self._base}/upload_toml",
-                json={"config": dict(config), "remote_path": remote_path},
-            )
-            resp.raise_for_status()
-        except httpx.HTTPError as exc:
-            raise RuntimeError(f"Bridge /upload_toml failed for {remote_path}: {exc}") from exc
+        await self._post_ok(
+            "/upload_toml", {"config": dict(config), "remote_path": remote_path}, remote_path
+        )
 
     async def download_text(self, *, remote_path: str) -> str | None:
         """Download UTF-8 text from the container, returning None when absent."""
@@ -200,37 +199,29 @@ def _has_peer_approval_for_sha(
 ) -> bool:
     if not checked_sha:
         return False
+    sql = (
+        "WITH ranked AS (SELECT json_extract(f.evidence_json, '$.outcome') AS outcome, "
+        "ROW_NUMBER() OVER (PARTITION BY f.agent_id ORDER BY f.updated_at DESC, f.finding_id DESC) "
+        "AS rn FROM findings f JOIN tasks rt ON rt.task_id = f.task_id JOIN agents a ON a.agent_id "
+        "= f.agent_id WHERE rt.parent_task_id = ? AND rt.mode = 'review' AND rt.target_sha = ? "
+        "AND f.agent_id = rt.agent_id AND f.agent_id != ? AND a.status = 'active' "
+        "AND f.status != 'dismissed' AND json_type(f.evidence_json) = 'object' "
+        "AND json_extract(f.evidence_json, '$.reviewed_sha') = ? "
+        "AND json_extract(f.evidence_json, '$.outcome') IN ('approved', 'changes_requested')) "
+        "SELECT 1 FROM ranked WHERE rn = 1 AND outcome = 'approved' LIMIT 1"
+    )
     with company.db.read_tx() as tx:
-        row = tx.fetchone(
-            "WITH ranked AS ("
-            "  SELECT json_extract(f.evidence_json, '$.outcome') AS outcome, "
-            "  ROW_NUMBER() OVER ("
-            "    PARTITION BY f.agent_id ORDER BY f.updated_at DESC, f.finding_id DESC"
-            "  ) AS rn "
-            "  FROM findings f JOIN tasks rt ON rt.task_id = f.task_id "
-            "  JOIN agents a ON a.agent_id = f.agent_id "
-            "  WHERE rt.parent_task_id = ? AND rt.mode = 'review' AND rt.target_sha = ? "
-            "  AND f.agent_id = rt.agent_id AND f.agent_id != ? "
-            "  AND a.status = 'active' AND f.status != 'dismissed' "
-            "  AND json_type(f.evidence_json) = 'object' "
-            "  AND json_extract(f.evidence_json, '$.reviewed_sha') = ? "
-            "  AND json_extract(f.evidence_json, '$.outcome') IN ('approved', 'changes_requested')"
-            ") SELECT 1 FROM ranked WHERE rn = 1 AND outcome = 'approved' LIMIT 1",
-            (task_id, checked_sha, author_agent_id, checked_sha),
-        )
-    return row is not None
+        return tx.fetchone(sql, (task_id, checked_sha, author_agent_id, checked_sha)) is not None
 
 
 def _load_review_findings(company: CompanyService, parent_task_id: str) -> list[dict[str, object]]:
+    sql = (
+        "SELECT f.severity, f.title, f.summary, f.evidence_json FROM findings f JOIN tasks rt "
+        "ON rt.task_id = f.task_id WHERE rt.parent_task_id = ? AND rt.mode = 'review' "
+        "AND f.status != 'dismissed' ORDER BY f.created_at ASC, f.finding_id ASC"
+    )
     with company.db.read_tx() as tx:
-        rows, _ = tx.fetch_bounded(
-            "SELECT f.severity, f.title, f.summary, f.evidence_json "
-            "FROM findings f JOIN tasks rt ON rt.task_id = f.task_id "
-            "WHERE rt.parent_task_id = ? AND rt.mode = 'review' AND f.status != 'dismissed' "
-            "ORDER BY f.created_at ASC, f.finding_id ASC",
-            (parent_task_id,),
-            limit=20,
-        )
+        rows, _ = tx.fetch_bounded(sql, (parent_task_id,), limit=20)
     return rows
 
 
@@ -252,19 +243,18 @@ class HarborDeliverableMergeGate(MergeGate):
 
     def _relax_peer_review_if_capped(self, task_id: str) -> None:
         with self._svc.db.read_tx() as tx:
-            done_reviews = tx.fetch_int(
-                "SELECT COUNT(*) FROM tasks "
-                "WHERE parent_task_id = ? AND mode = 'review' AND status IN ('done', 'failed')",
+            done = tx.fetch_int(
+                "SELECT COUNT(*) FROM tasks WHERE parent_task_id = ? "
+                "AND mode = 'review' AND status IN ('done', 'failed')",
                 (task_id,),
             )
-        if done_reviews < self._max_review_rounds:
-            return
         policy_obj = self._svc.get_company().get("policy")
-        if not isinstance(policy_obj, dict) or not policy_obj.get(
-            "require_non_author_review_paths"
+        if (
+            done >= self._max_review_rounds
+            and isinstance(policy_obj, dict)
+            and policy_obj.get("require_non_author_review_paths")
         ):
-            return
-        self._svc.update_policy({**policy_obj, "require_non_author_review_paths": []})
+            self._svc.update_policy({**policy_obj, "require_non_author_review_paths": []})
 
     async def submit_from_worker(
         self,
@@ -329,6 +319,19 @@ def _build_session_codex_config(
     return merged
 
 
+def _write_summary_atomic(summary_path: pathlib.Path, payload: Mapping[str, object]) -> None:
+    summary_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".sd-summary-", dir=str(summary_path.parent))
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+        tmp_path.replace(summary_path)
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
 def _compose_container_prompt(
     *,
     cfg: HarborRunnerConfig,
@@ -381,20 +384,6 @@ def _compose_container_prompt(
     )
 
 
-def _write_summary_atomic(summary_path: pathlib.Path, payload: Mapping[str, object]) -> None:
-    summary_path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix=".sd-summary-", dir=str(summary_path.parent))
-    tmp_path = pathlib.Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(payload, fh, indent=2, sort_keys=True)
-            fh.write("\n")
-        tmp_path.replace(summary_path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
-
-
 def _aggregate_usage(
     sessions: Sequence[Mapping[str, object]],
     observed: Mapping[str, tuple[int, int, int, int | None]],
@@ -408,22 +397,15 @@ def _aggregate_usage(
         s_out = _as_opt_int(row.get("output_tokens"))
         s_cost = _as_opt_int(row.get("cost_micros"))
         if obs is not None:
-            s_in, s_cache = (
-                (obs[0] if s_in is None else s_in),
-                (obs[1] if s_cache is None else s_cache),
-            )
-            s_out, s_cost = (
-                (obs[2] if s_out is None else s_out),
-                (obs[3] if s_cost is None else s_cost),
-            )
-        in_tok, cache_tok, out_tok = (
-            in_tok + (s_in or 0),
-            cache_tok + (s_cache or 0),
-            out_tok + (s_out or 0),
-        )
+            s_in = obs[0] if s_in is None else s_in
+            s_cache = obs[1] if s_cache is None else s_cache
+            s_out = obs[2] if s_out is None else s_out
+            s_cost = obs[3] if s_cost is None else s_cost
+        in_tok += s_in or 0
+        cache_tok += s_cache or 0
+        out_tok += s_out or 0
         if s_cost is None:
-            if (s_in or 0) > 0 or (s_out or 0) > 0 or str(row.get("status")) != "running":
-                cost_unknown = True
+            cost_unknown = True
         else:
             cost_sum += s_cost
     return in_tok, cache_tok, out_tok, (None if cost_unknown else cost_sum)
@@ -508,6 +490,8 @@ class HarborBridgeWorker:
             started_mono,
         )
         self._killed: set[str] = set()
+        self._active_execs: dict[str, asyncio.Task[tuple[int, str, str]]] = {}
+        self._exec_done: dict[str, asyncio.Event] = {}
         self.observed_tokens: dict[str, tuple[int, int, int, int | None]] = {}
 
     def _check_approved_fast_path(self, request: WorkerSessionRequest) -> int | None:
@@ -565,15 +549,7 @@ class HarborBridgeWorker:
             encoding="utf-8",
         )
         self.observed_tokens[request.session_id] = (0, 0, 0, 0)
-        return WorkerSessionResult(
-            exit_code=0 if ok else 1,
-            summary=safe,
-            input_tokens=0,
-            cached_input_tokens=0,
-            output_tokens=0,
-            cost_micros=0,
-            cost_basis="harness_reported",
-        )
+        return WorkerSessionResult(0 if ok else 1, safe, 0, 0, 0, 0, "harness_reported")
 
     async def _stage_session_files(
         self, request: WorkerSessionRequest, prompt: str
@@ -637,15 +613,17 @@ class HarborBridgeWorker:
                 acc.output_tokens,
                 cost,
             )
-        summary = _scrub(acc.last_summary) or _scrub(stderr)[-400:] or f"codex exited ({rc})"
+        summary = (_scrub(acc.last_summary) or _scrub(stderr)[-400:] or f"codex exited ({rc})")[
+            :2000
+        ]
         return WorkerSessionResult(
-            exit_code=rc,
-            summary=summary[:2000],
-            input_tokens=acc.input_tokens if acc.saw_usage else None,
-            cached_input_tokens=acc.cached_tokens if acc.saw_usage else None,
-            output_tokens=acc.output_tokens if acc.saw_usage else None,
-            cost_micros=cost,
-            cost_basis=basis,
+            rc,
+            summary,
+            acc.input_tokens if acc.saw_usage else None,
+            acc.cached_tokens if acc.saw_usage else None,
+            acc.output_tokens if acc.saw_usage else None,
+            cost,
+            basis,
             timed_out=(rc == 124),
             killed=(request.session_id in self._killed),
         )
@@ -671,21 +649,68 @@ class HarborBridgeWorker:
         hook_flag = (
             "--dangerously-bypass-hook-trust " if self._cfg.dangerously_bypass_hook_trust else ""
         )
+        q_pidfile = shlex.quote(f"/tmp/sourdough-pid-{request.session_id}.pid")
+        q_prompt = shlex.quote(prompt_remote)
+        q_model = shlex.quote(request.model)
+        codex_args = (
+            f"codex exec --dangerously-bypass-approvals-and-sandbox {hook_flag}"
+            f"--skip-git-repo-check --model {q_model} --json "
+            f"--enable unified_exec -- - < {q_prompt}"
+        )
         cmd = (
+            f"pidfile={q_pidfile}; "
             "if [ -s ~/.nvm/nvm.sh ]; then . ~/.nvm/nvm.sh; fi; "
-            f"{auth_part}codex exec --dangerously-bypass-approvals-and-sandbox {hook_flag}"
-            f"--skip-git-repo-check --model {shlex.quote(request.model)} --json "
-            f"--enable unified_exec -- - < {shlex.quote(prompt_remote)}"
+            f"if command -v setsid >/dev/null 2>&1; then {auth_part}setsid {codex_args} & "
+            f"else {auth_part}{codex_args} & fi; "
+            'child=$!; printf \'%s\\n\' "$child" > "$pidfile"; '
+            f'wait "$child"; rc=$?; rm -f "$pidfile" {q_prompt}; exit "$rc"'
         )
         remaining = int(self._cfg.max_wall_seconds - (time.monotonic() - self._started_mono))
-        rc, stdout, stderr = await self._bridge.exec_command(
-            command=cmd, env=env, timeout_sec=max(10, min(request.timeout_seconds, remaining))
+        exec_task = asyncio.create_task(
+            self._bridge.exec_command(
+                command=cmd, env=env, timeout_sec=max(10, min(request.timeout_seconds, remaining))
+            )
         )
+        done_ev = asyncio.Event()
+        self._active_execs[request.session_id] = exec_task
+        self._exec_done[request.session_id] = done_ev
+        try:
+            rc, stdout, stderr = await exec_task
+        except asyncio.CancelledError:
+            exec_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, OSError, RuntimeError):
+                await exec_task
+            raise
+        finally:
+            self._active_execs.pop(request.session_id, None)
+            self._exec_done.pop(request.session_id, None)
+            done_ev.set()
         return self._parse_and_log_output(request, rc=rc, stdout=stdout, stderr=stderr)
 
     async def kill_session(self, session_id: str) -> None:
-        """Mark session as killed so settlement records interruption honestly."""
+        """Terminate remote container session process group and await termination."""
         self._killed.add(session_id)
+        q_pidfile = shlex.quote(f"/tmp/sourdough-pid-{session_id}.pid")
+        kill_cmd = (
+            f"pf={q_pidfile}; i=0; "
+            'while [ ! -s "$pf" ] && [ "$i" -lt 10 ]; do sleep 0.05; i=$((i+1)); done; '
+            'if [ -s "$pf" ]; then p=$(cat "$pf"); '
+            "for sig in TERM KILL; do "
+            'kill -"$sig" -- -"$p" "$p" 2>/dev/null || kill -"$sig" "$p" 2>/dev/null || true; '
+            'j=0; while kill -0 "$p" 2>/dev/null && [ "$j" -lt 20 ]; do '
+            "sleep 0.1; j=$((j+1)); done; "
+            'kill -0 "$p" 2>/dev/null || break; done; rm -f "$pf"; fi'
+        )
+        with contextlib.suppress(OSError, RuntimeError, TimeoutError):
+            await self._bridge.exec_command(command=kill_cmd, timeout_sec=15)
+        done_ev, exec_task = self._exec_done.get(session_id), self._active_execs.get(session_id)
+        if done_ev is not None:
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
+                await asyncio.wait_for(done_ev.wait(), timeout=3.0)
+        if exec_task is not None and not exec_task.done():
+            exec_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, OSError, RuntimeError):
+                await exec_task
 
 
 def _bind_ephemeral_socket(host: str) -> tuple[socket.socket, int]:
@@ -716,9 +741,8 @@ async def _wait_for_uvicorn_ready(server: uvicorn.Server, srv_task: asyncio.Task
     while not server.started:
         if srv_task.done():
             exc = srv_task.exception()
-            if exc is not None:
-                raise RuntimeError(f"Worker Plane server failed to start: {exc}") from exc
-            raise RuntimeError("Worker Plane server exited before becoming ready.")
+            msg = f"Worker Plane server failed: {exc}" if exc else "Worker Plane exited early."
+            raise RuntimeError(msg) from exc
         if time.monotonic() >= deadline:
             raise RuntimeError("Timed out waiting for Worker Plane server startup.")
         await asyncio.sleep(0.02)
@@ -736,16 +760,19 @@ async def _wait_for_root_task(
     max_wall_seconds: int,
     stop_event: asyncio.Event,
 ) -> dict[str, object]:
-    deadline = started_mono + max_wall_seconds
-    last_fp: tuple[object, ...] | None = None
-    while True:
-        summary = _collect_company_summary(
+    def _snap() -> dict[str, object]:
+        return _collect_company_summary(
             company,
             root_task_id=root_task_id,
             model=model,
             started_mono=started_mono,
             observed=worker.observed_tokens,
         )
+
+    deadline = started_mono + max_wall_seconds
+    last_fp: tuple[object, ...] | None = None
+    while True:
+        summary = _snap()
         findings = summary.get("findings")
         fp = (
             summary.get("session_count"),
@@ -762,19 +789,16 @@ async def _wait_for_root_task(
         if _is_terminal_or_stalled(company, root_task_id):
             with contextlib.suppress(TimeoutError, asyncio.CancelledError):
                 await scheduler.wait_idle(timeout_seconds=30.0)
-            final = _collect_company_summary(
-                company,
-                root_task_id=root_task_id,
-                model=model,
-                started_mono=started_mono,
-                observed=worker.observed_tokens,
-            )
+            final = _snap()
             _write_summary_atomic(summary_path, final)
             return final
         if stop_event.is_set() or time.monotonic() >= deadline:
-            summary["timed_out"] = True
-            _write_summary_atomic(summary_path, summary)
-            return summary
+            with contextlib.suppress(OSError, RuntimeError, TimeoutError, asyncio.CancelledError):
+                await asyncio.wait_for(scheduler.stop(), timeout=15.0)
+            final = _snap()
+            final["timed_out"] = True
+            _write_summary_atomic(summary_path, final)
+            return final
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(stop_event.wait(), timeout=0.25)
 
@@ -783,10 +807,8 @@ async def _shutdown_resources(
     scheduler: Scheduler | None,
     worker_srv: _NoSignalServer | None,
     srv_task: asyncio.Task[None] | None,
-    sock: socket.socket | None,
-    egress: OutboundGateway | None,
-    bridge: HarborBridgeClient | None,
-    db: CompanyDatabase | None,
+    sync_handles: Sequence[socket.socket | CompanyDatabase | None],
+    async_handles: Sequence[OutboundGateway | HarborBridgeClient | None],
 ) -> None:
     if scheduler is not None:
         with contextlib.suppress(OSError, RuntimeError, TimeoutError, asyncio.CancelledError):
@@ -802,11 +824,11 @@ async def _shutdown_resources(
                 await srv_task
         except asyncio.CancelledError, OSError, RuntimeError:
             pass
-    for handle in (sock, db):
+    for handle in sync_handles:
         if handle is not None:
             with contextlib.suppress(OSError, RuntimeError):
                 handle.close()
-    for ahandle in (egress, bridge):
+    for ahandle in async_handles:
         if ahandle is not None:
             with contextlib.suppress(OSError, RuntimeError):
                 await ahandle.aclose()
@@ -826,24 +848,19 @@ async def _bootstrap_company_and_task(*, company: CompanyService, cfg: HarborRun
             "require_non_author_review_paths": ["deliverable.md"] if cfg.max_review_rounds else [],
         },
     )
-    company.create_agent(
-        slug="builder",
-        name="Builder",
-        harness="codex",
-        model=cfg.model,
-        role_summary="Solves the benchmark task and submits verified deliverables.",
-        writable_path_globs=("**",),
-        daily_budget_micros=500_000_000,
-    )
-    company.create_agent(
-        slug="reviewer",
-        name="Clean-Room Reviewer",
-        harness="codex",
-        model=cfg.model,
-        role_summary="Independently audits deliverables strictly read-only against reality.",
-        writable_path_globs=(),
-        daily_budget_micros=500_000_000,
-    )
+    for slug, name, role, globs in (
+        ("builder", "Builder", "Solves the task and submits verified deliverables.", ("**",)),
+        ("reviewer", "Clean-Room Reviewer", "Audits deliverables read-only vs reality.", ()),
+    ):
+        company.create_agent(
+            slug=slug,
+            name=name,
+            harness="codex",
+            model=cfg.model,
+            role_summary=role,
+            writable_path_globs=globs,
+            daily_budget_micros=500_000_000,
+        )
     root = await create_task(
         company,
         agent_id=None,
@@ -871,22 +888,21 @@ async def run_company_trial(cfg: HarborRunnerConfig, *, bridge_token: str) -> di
     scheduler: Scheduler | None = None
     worker_srv: _NoSignalServer | None = None
     srv_task: asyncio.Task[None] | None = None
-    stop_event = asyncio.Event()
-    loop = asyncio.get_running_loop()
-    sigs: list[signal.Signals] = []
+    stop_event, loop, sigs = asyncio.Event(), asyncio.get_running_loop(), []
     for sig in (signal.SIGINT, signal.SIGTERM):
         with contextlib.suppress(NotImplementedError, RuntimeError):
             loop.add_signal_handler(sig, stop_event.set)
             sigs.append(sig)
     try:
         sock, port = _bind_ephemeral_socket(cfg.worker_bind_host)
-        local_host = (
-            "127.0.0.1" if cfg.worker_bind_host.strip() in {"", "0.0.0.0"} else cfg.worker_bind_host
-        )
+        bind_h = cfg.worker_bind_host.strip()
+        local_host = "127.0.0.1" if bind_h in {"", "0.0.0.0"} else cfg.worker_bind_host
         bridge = HarborBridgeClient(bridge_url=cfg.bridge_url, bridge_token=bridge_token)
         scrubber = SecretScrubber([bridge_token])
-        db = CompanyDatabase(company_dir)
-        egress = OutboundGateway(scrubber=scrubber, is_production=False)
+        db, egress = (
+            CompanyDatabase(company_dir),
+            OutboundGateway(scrubber=scrubber, is_production=False),
+        )
         sandbox = HostOsSandboxProvider(company_dir=company_dir, is_production=False)
         company = CompanyService(
             db=db,
@@ -912,24 +928,19 @@ async def run_company_trial(cfg: HarborRunnerConfig, *, bridge_token: str) -> di
             local_mcp_url=f"http://{local_host}:{port}/mcp",
             started_mono=started_mono,
         )
-
-        def _worker_factory(_harness: HarnessKind) -> HarborBridgeWorker:
-            return worker
-
         scheduler = Scheduler(
             company=company,
             merge_gate=merge_gate,
             proposals=proposals,
             sandbox=sandbox,
-            worker_factory=_worker_factory,
+            worker_factory=lambda _h: worker,
             mcp_registry=mcp_server,
             mcp_url=f"http://{cfg.worker_advertise_host}:{port}/mcp",
             tick_interval_seconds=0.2,
         )
-        worker_app = build_worker_plane_app(mcp_server=mcp_server, scrubber=scrubber)
         worker_srv = _NoSignalServer(
             uvicorn.Config(
-                worker_app,
+                build_worker_plane_app(mcp_server=mcp_server, scrubber=scrubber),
                 host=cfg.worker_bind_host,
                 port=port,
                 log_level="warning",
@@ -959,7 +970,7 @@ async def run_company_trial(cfg: HarborRunnerConfig, *, bridge_token: str) -> di
         for sig in sigs:
             with contextlib.suppress(NotImplementedError, RuntimeError):
                 loop.remove_signal_handler(sig)
-        await _shutdown_resources(scheduler, worker_srv, srv_task, sock, egress, bridge, db)
+        await _shutdown_resources(scheduler, worker_srv, srv_task, (sock, db), (egress, bridge))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
