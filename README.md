@@ -1,16 +1,33 @@
-# Sourdough
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="https://raw.githubusercontent.com/openboa-ai/yogurt/3d72c56677ba8bb56ac8f43e89e30013a9779bef/design/assets/projects/sourdough.svg">
+  <img src="https://raw.githubusercontent.com/openboa-ai/yogurt/3d72c56677ba8bb56ac8f43e89e30013a9779bef/design/assets/projects/sourdough-sweep.svg" width="112" height="112" alt="Scored sourdough loaf">
+</picture>
+
+# sourdough
 
 put the dough to work
 
-Sourdough is a domain-independent operating system for running an autonomous AI-native company built for 99% human absence. Founders define purpose, strategy, and hard financial and security boundaries in plain files and policies (`COMPANY.md`, `.sourdough/checks.json`); frontier agent harnesses (`codex`, `claude`, `gemini`) execute natively inside isolated standalone Git clones and zero-secret containment, call external APIs strictly through an SSRF-pinned server gateway, clear deliverables through an air-gapped deterministic merge gate with 1-click undo, and interrupt humans only at the four irreducible sovereign stops and reality-backed findings. Every company runs as a physically isolated Sovereign Node (`state.db` SQLite WAL, bare `workspace.git`, AES-256-GCM `vault.enc`)—identical across a local laptop, a self-hosted VPS, or a dedicated single-tenant cloud box.
+Sourdough is an operating system for an agent-native company. As founder, you set the charter, the budget and the decisions that need your sign-off. Agents take on recurring work in isolated workspaces.
+
+Your [briefing](docs/reference/api-and-cli.md) shows what changed, what it cost and what needs you.
 
 ## Quickstart (Local)
 
+You’ll need Git, Python 3.14 and a local sandbox (`sandbox-exec` on macOS or `bwrap` from Bubblewrap on Linux). In a virtual environment with pip, run these commands from the repository root.
+
 ```sh
-sourdough up        # Start local Sovereign Node on http://127.0.0.1:4310
-sourdough init --name "Acme"
-sourdough briefing  # View $0-LLM presence, pending proposals, recent merges, and spend
+python -m pip install -e .
+sourdough up
 ```
+
+Leave the server running. In a second terminal, use the same directory and virtual environment to create a company and read its first briefing.
+
+```sh
+sourdough init --name "Acme"
+sourdough briefing
+```
+
+See the [operating model](docs/company-os/operating-model.md) for how agents work and how Sourdough checks their submissions.
 
 ## Governing Stack & Architecture Wiki
 
