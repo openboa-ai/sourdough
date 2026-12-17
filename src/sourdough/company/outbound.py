@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import urllib.parse
-from typing import TYPE_CHECKING
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Final
 
 from sourdough.company.runtime import (
     CompanyRuntime,
@@ -40,10 +42,11 @@ from sourdough.domain.policy import (
     extract_json_pointer_micros,
     is_connector_allowed_for_agent,
     match_external_operation_rule,
+    normalize_http_connector_path,
     validate_slug,
 )
 from sourdough.domain.scheduling import check_commons_quota
-from sourdough.platform.egress.http_client import dispatch_connector_http
+from sourdough.platform.egress.http_client import build_auth_headers, dispatch_connector_http
 from sourdough.platform.egress.mcp_client import (
     McpRugPullError,
     call_mcp_tool,
@@ -51,8 +54,6 @@ from sourdough.platform.egress.mcp_client import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
-
     from sourdough.domain.types import (
         ActionRisk,
         AgentRecord,
@@ -185,6 +186,233 @@ def _validate_connector_secret_scope(
     return sec.secret_id
 
 
+_VALID_ACTION_RISKS: frozenset[str] = frozenset({"read", "external_write", "financial"})
+
+
+def _validate_str_seq(raw: object, *, label: str, strip: bool = False) -> list[str]:
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+        raise ValidationError("invalid_connector_config", f"{label} must be a list of strings.")
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ValidationError(
+                "invalid_connector_config", f"{label} items must be non-empty strings."
+            )
+        out.append(item.strip() if strip else item)
+    return out
+
+
+def _validate_optional_str(raw: object, *, label: str, strip: bool = False) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValidationError("invalid_connector_config", f"{label} must be a non-empty string.")
+    return raw.strip() if strip else raw
+
+
+def _validate_amount_pointer(raw: object, *, label: str) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.startswith("/"):
+        raise ValidationError(
+            "invalid_connector_config", f"{label} must be a string starting with '/'."
+        )
+    return raw
+
+
+def _validate_operation_rules(raw: object) -> list[dict[str, object]]:
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+        raise ValidationError("invalid_connector_config", "operation_rules must be a list.")
+    validated: list[dict[str, object]] = []
+    for idx, rule in enumerate(raw):
+        if not isinstance(rule, Mapping):
+            raise ValidationError(
+                "invalid_connector_config", f"operation_rules[{idx}] must be an object."
+            )
+        risk = rule.get("action_risk")
+        if not isinstance(risk, str) or risk not in _VALID_ACTION_RISKS:
+            raise ValidationError(
+                "invalid_connector_config",
+                f"operation_rules[{idx}].action_risk must be one of "
+                f"{sorted(_VALID_ACTION_RISKS)!r}.",
+            )
+        req_app = rule.get("requires_approval", False)
+        if not isinstance(req_app, bool):
+            raise ValidationError(
+                "invalid_connector_config",
+                f"operation_rules[{idx}].requires_approval must be a boolean.",
+            )
+        methods = _validate_str_seq(
+            rule.get("methods", ()), label=f"operation_rules[{idx}].methods", strip=True
+        )
+        path_prefix = _validate_optional_str(
+            rule.get("path_prefix"), label=f"operation_rules[{idx}].path_prefix"
+        )
+        tool_name = _validate_optional_str(
+            rule.get("tool_name"), label=f"operation_rules[{idx}].tool_name"
+        )
+        amt_ptr = _validate_amount_pointer(
+            rule.get("amount_json_pointer"), label=f"operation_rules[{idx}].amount_json_pointer"
+        )
+        entry: dict[str, object] = {
+            "action_risk": risk,
+            "requires_approval": req_app,
+            "methods": methods,
+        }
+        if path_prefix is not None:
+            entry["path_prefix"] = path_prefix
+        if tool_name is not None:
+            entry["tool_name"] = tool_name
+        if amt_ptr is not None:
+            entry["amount_json_pointer"] = amt_ptr
+        validated.append(entry)
+    return validated
+
+
+_RFC7230_HEADER_RE: Final[re.Pattern[str]] = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+
+def _validate_reconcile_rules(raw: object, *, kind: ConnectorKind) -> list[dict[str, object]]:
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
+        raise ValidationError("invalid_connector_config", "reconcile_rules must be a list.")
+    validated: list[dict[str, object]] = []
+    for idx, rule in enumerate(raw):
+        if not isinstance(rule, Mapping):
+            raise ValidationError(
+                "invalid_connector_config", f"reconcile_rules[{idx}] must be an object."
+            )
+        method = _validate_optional_str(
+            rule.get("method", "GET"), label=f"reconcile_rules[{idx}].method", strip=True
+        )
+        path_tpl = rule.get("path_template", "")
+        if not isinstance(path_tpl, str):
+            raise ValidationError(
+                "invalid_connector_config",
+                f"reconcile_rules[{idx}].path_template must be a string.",
+            )
+        tool_name = _validate_optional_str(
+            rule.get("tool_name"), label=f"reconcile_rules[{idx}].tool_name"
+        )
+        if kind == "http":
+            if not path_tpl.strip():
+                raise ValidationError(
+                    "invalid_connector_config",
+                    f"reconcile_rules[{idx}].path_template must be non-empty for HTTP connectors.",
+                )
+            try:
+                normalize_http_connector_path(path_tpl.replace("{idempotency_key}", "probe"))
+            except ValidationError as exc:
+                raise ValidationError(
+                    "invalid_connector_config",
+                    f"reconcile_rules[{idx}].path_template is invalid: {exc.message}",
+                ) from exc
+        elif tool_name is None and not path_tpl.strip():
+            raise ValidationError(
+                "invalid_connector_config",
+                f"reconcile_rules[{idx}] requires tool_name or path_template.",
+            )
+        c_field = _validate_optional_str(
+            rule.get("committed_field", "status"),
+            label=f"reconcile_rules[{idx}].committed_field",
+        )
+        c_vals = _validate_str_seq(
+            rule.get("committed_values", ("committed",)),
+            label=f"reconcile_rules[{idx}].committed_values",
+        )
+        f_vals = _validate_str_seq(
+            rule.get("failed_values", ("failed", "not_found")),
+            label=f"reconcile_rules[{idx}].failed_values",
+        )
+        entry: dict[str, object] = {
+            "method": method or "GET",
+            "path_template": path_tpl,
+            "committed_field": c_field or "status",
+            "committed_values": c_vals,
+            "failed_values": f_vals,
+        }
+        if tool_name is not None:
+            entry["tool_name"] = tool_name
+        validated.append(entry)
+    return validated
+
+
+def _validate_rate_limit_policy(raw: object) -> dict[str, int] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValidationError("invalid_connector_config", "rate_limit_policy must be an object.")
+    defaults: dict[str, int] = {
+        "window_seconds": 3600,
+        "max_calls": 100,
+        "per_agent_max_calls": 50,
+        "p1_reserved_calls": 10,
+    }
+    parsed: dict[str, int] = {}
+    for key, default in defaults.items():
+        val = raw.get(key, default)
+        min_val = 0 if key == "p1_reserved_calls" else 1
+        if not isinstance(val, int) or isinstance(val, bool) or val < min_val:
+            raise ValidationError(
+                "invalid_connector_config",
+                f"rate_limit_policy.{key} must be an integer >= {min_val}.",
+            )
+        parsed[key] = val
+    if parsed["p1_reserved_calls"] > parsed["max_calls"]:
+        raise ValidationError(
+            "invalid_connector_config",
+            "rate_limit_policy.p1_reserved_calls cannot exceed max_calls.",
+        )
+    return parsed
+
+
+def _validate_header_auth(cfg: Mapping[str, object]) -> None:
+    header = cfg.get("header", "X-API-Key")
+    prefix = cfg.get("prefix", "")
+    if not isinstance(header, str) or not _RFC7230_HEADER_RE.fullmatch(header.strip()):
+        raise ValidationError(
+            "invalid_auth_injection",
+            "auth_injection.header must be a valid ASCII HTTP header token.",
+        )
+    if (
+        not isinstance(prefix, str)
+        or not prefix.isascii()
+        or any(ch in prefix for ch in "\r\n\x00")
+    ):
+        raise ValidationError(
+            "invalid_auth_injection",
+            "auth_injection.prefix must be an ASCII string without control characters.",
+        )
+
+
+def _validate_auth_injection(raw: object) -> dict[str, object] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValidationError("invalid_connector_config", "auth_injection must be an object.")
+    cfg = dict(raw)
+    kind = cfg.get("kind", "bearer")
+    if not isinstance(kind, str) or kind.lower() not in {"bearer", "header", "basic"}:
+        raise ValidationError(
+            "invalid_auth_injection", f"Unsupported auth injection kind: {kind!r}"
+        )
+    low = kind.lower()
+    if low == "header":
+        _validate_header_auth(cfg)
+    elif low == "basic":
+        username = cfg.get("username", "")
+        if not isinstance(username, str) or any(ch in username for ch in ":\r\n\x00"):
+            raise ValidationError(
+                "invalid_auth_injection",
+                "auth_injection.username must be a string without ':', CR, LF, or NUL.",
+            )
+    try:
+        dumped = json.dumps(cfg)
+    except TypeError as exc:
+        raise ValidationError("invalid_auth_injection", f"auth_injection not JSON: {exc}") from exc
+    build_auth_headers(dumped, "validation-probe")
+    return cfg
+
+
 def create_connector(
     rt: CompanyRuntime,
     *,
@@ -205,10 +433,30 @@ def create_connector(
 ) -> ConnectorRecord:
     """Register an external HTTP or MCP connector with strict scope & allowlist validation."""
     clean_slug = validate_slug(slug, label="connector_slug")
-    parsed = urllib.parse.urlsplit(base_url)
-    hosts = list(allowed_hosts) or ([parsed.hostname] if parsed.hostname else [])
-    if not hosts:
-        raise ValidationError("invalid_base_url", f"Cannot extract host from {base_url!r}.")
+    if kind not in {"http", "mcp"}:
+        raise ValidationError("invalid_connector_config", f"Unsupported connector kind: {kind!r}")
+    try:
+        parsed = urllib.parse.urlsplit(base_url)
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValidationError(
+            "invalid_base_url", f"Invalid http(s) base_url: {base_url!r}."
+        ) from exc
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValidationError("invalid_base_url", f"Invalid http(s) base_url: {base_url!r}.")
+    hosts = (
+        _validate_str_seq(allowed_hosts, label="allowed_hosts", strip=True)
+        if allowed_hosts
+        else [parsed.hostname]
+    )
+    methods = _validate_str_seq(allowed_methods, label="allowed_methods", strip=True)
+    paths = _validate_str_seq(allowed_paths, label="allowed_paths")
+    tools = _validate_str_seq(allowed_tools, label="allowed_tools")
+    clean_pin = _validate_optional_str(pinned_tools_sha256, label="pinned_tools_sha256", strip=True)
+    valid_ops = _validate_operation_rules(operation_rules)
+    valid_rec = _validate_reconcile_rules(reconcile_rules, kind=kind)
+    valid_rl = _validate_rate_limit_policy(rate_limit_policy)
+    valid_auth = _validate_auth_injection(auth_injection)
     cid = new_id("connector")
     now = rt.now_iso()
     with rt.db.write_tx() as tx:
@@ -242,16 +490,16 @@ def create_connector(
                 kind,
                 base_url,
                 json.dumps(hosts),
-                json.dumps(list(allowed_methods)),
-                json.dumps(list(allowed_paths)),
-                json.dumps(list(allowed_tools)),
-                pinned_tools_sha256,
-                json.dumps([dict(r) for r in operation_rules]),
-                json.dumps([dict(r) for r in reconcile_rules]),
-                json.dumps(dict(rate_limit_policy)) if rate_limit_policy is not None else None,
+                json.dumps(methods),
+                json.dumps(paths),
+                json.dumps(tools),
+                clean_pin,
+                json.dumps(valid_ops),
+                json.dumps(valid_rec),
+                json.dumps(valid_rl) if valid_rl is not None else None,
                 sec_id,
                 wh_sec_id,
-                json.dumps(dict(auth_injection)) if auth_injection is not None else None,
+                json.dumps(valid_auth) if valid_auth is not None else None,
                 now,
                 now,
             ),
@@ -264,12 +512,12 @@ def create_connector(
             event_type="connector.created",
             resource_type="connector",
             resource_id=cid,
-            detail={"slug": clean_slug, "kind": kind, "pinned": bool(pinned_tools_sha256)},
+            detail={"slug": clean_slug, "kind": kind, "pinned": bool(clean_pin)},
         )
         row = tx.fetchone("SELECT * FROM connectors WHERE connector_id = ?", (cid,))
-    if row is None:
-        raise NotFoundError("connector_not_found", "Inserted connector missing.")
-    return row_to_connector(dict(row))
+        if row is None:
+            raise NotFoundError("connector_not_found", "Inserted connector missing.")
+        return row_to_connector(dict(row))
 
 
 def update_connector(
@@ -280,6 +528,11 @@ def update_connector(
     pinned_tools_sha256: str | None = None,
 ) -> ConnectorRecord:
     """Enable/disable a connector or re-pin its `pinned_tools_sha256` after founder audit."""
+    clean_pin = (
+        _validate_optional_str(pinned_tools_sha256, label="pinned_tools_sha256", strip=True)
+        if pinned_tools_sha256 is not None
+        else None
+    )
     now = rt.now_iso()
     with rt.db.write_tx() as tx:
         row = tx.fetchone("SELECT * FROM connectors WHERE connector_id = ?", (connector_id,))
@@ -287,7 +540,7 @@ def update_connector(
             raise NotFoundError("connector_not_found", f"Connector {connector_id!r} not found.")
         cur = row_to_connector(dict(row))
         new_en = cur.enabled if enabled is None else enabled
-        new_pin = cur.pinned_tools_sha256 if pinned_tools_sha256 is None else pinned_tools_sha256
+        new_pin = cur.pinned_tools_sha256 if clean_pin is None else clean_pin
         tx.execute(
             """
             UPDATE connectors
@@ -1185,6 +1438,6 @@ async def _run_query_first_probe(
                 return "matched_committed"
             if observed in {v.lower() for v in rule.failed_values}:
                 return "matched_failed"
-    except ExternalGatewayError, ForbiddenError, json.JSONDecodeError, ValueError:
+    except ExternalGatewayError, ForbiddenError, ValidationError, json.JSONDecodeError, ValueError:
         return "inconclusive"
     return "inconclusive"

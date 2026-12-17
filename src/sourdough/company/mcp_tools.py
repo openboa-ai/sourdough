@@ -13,6 +13,7 @@ from sourdough.company.runtime import (
     ActiveRunContext,
     CompanyRuntime,
     get_company_required,
+    row_to_connector,
     row_to_external_action,
     row_to_external_signal,
     row_to_finding,
@@ -32,12 +33,18 @@ from sourdough.company.work import (
 )
 from sourdough.company.workspaces import get_workspace_by_id, get_workspace_by_slug
 from sourdough.domain.errors import ForbiddenError, SourdoughError, ValidationError
+from sourdough.domain.policy import (
+    canonical_json_sha256,
+    classify_external_operation,
+    match_external_operation_rule,
+)
 from sourdough.platform.git_cli import stage_mirror_commit
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from sourdough.domain.types import (
+        ActionRisk,
         FindingOutcome,
         FindingSeverity,
         SubmitAction,
@@ -229,6 +236,44 @@ def _parse_optional_amount_micros(raw_amt: object) -> int | None:
     return raw_amt
 
 
+def _resolve_ext_call_id(
+    rt: CompanyRuntime,
+    *,
+    ctx: ActiveRunContext,
+    conn_slug: str,
+    remote_tool: str,
+    raw_call_id: object,
+    ext_args: Mapping[str, object],
+    amt: int | None,
+) -> str:
+    if raw_call_id is not None:
+        if not isinstance(raw_call_id, str) or not raw_call_id.strip():
+            raise ValidationError(
+                "invalid_client_call_id", "client_call_id must be a non-empty string."
+            )
+        return raw_call_id.strip()
+    c_row = rt.db.fetchone("SELECT * FROM connectors WHERE slug = ? AND enabled = 1", (conn_slug,))
+    risk: ActionRisk = "external_write"
+    uses_amount_pointer = False
+    if c_row is not None:
+        conn = row_to_connector(dict(c_row))
+        risk, _ = classify_external_operation("MCP", remote_tool, conn.operation_rules, is_mcp=True)
+        matched = match_external_operation_rule(
+            "MCP", remote_tool, conn.operation_rules, is_mcp=True
+        )
+        uses_amount_pointer = matched is not None and matched.amount_json_pointer is not None
+    if risk == "read":
+        return f"mcp:read:{ctx.run_id}:{remote_tool}:{uuid.uuid4().hex[:12]}"
+    # Deterministic per-work write fingerprint preserves idempotency across retries when
+    # upstream tool schemas do not accept a client_call_id override. When amount_json_pointer
+    # extracts amount from ext_args, omit redundant raw amt so retries without amount_micros match.
+    fp_amt = None if uses_amount_pointer else amt
+    fp = canonical_json_sha256({"tool": remote_tool, "args": ext_args, "amount_micros": fp_amt})[
+        :32
+    ]
+    return f"mcp:write:{remote_tool}:{fp}"
+
+
 async def _handle_ext_tool(
     rt: CompanyRuntime, ctx: ActiveRunContext, tool_name: str, args: Mapping[str, object]
 ) -> dict[str, object]:
@@ -236,11 +281,17 @@ async def _handle_ext_tool(
     if len(parts) != 3 or not parts[1] or not parts[2]:
         raise ValidationError("invalid_ext_tool", f"Invalid external MCP tool name: {tool_name!r}")
     _, conn_slug, remote_tool = parts
-    call_id = str(
-        args.get("client_call_id") or f"mcp:{ctx.run_id}:{remote_tool}:{uuid.uuid4().hex[:12]}"
-    )
     amt = _parse_optional_amount_micros(args.get("amount_micros"))
     ext_args = {k: v for k, v in args.items() if k not in {"client_call_id", "amount_micros"}}
+    call_id = _resolve_ext_call_id(
+        rt,
+        ctx=ctx,
+        conn_slug=conn_slug,
+        remote_tool=remote_tool,
+        raw_call_id=args.get("client_call_id"),
+        ext_args=ext_args,
+        amt=amt,
+    )
     act = await execute_external_call(
         rt,
         work_id=ctx.work_id,

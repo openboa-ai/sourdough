@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from sourdough.company.runtime import (
     CompanyRuntime,
@@ -586,6 +586,56 @@ async def cancel_work_cascade(
     return rec, tuple(cancelled_ids)
 
 
+_DEP_WAKE_BATCH_LIMIT: Final[int] = 200
+
+
+def _all_dependencies_done_tx(tx: WriteTransaction, dep_ids: Sequence[str]) -> bool:
+    if not dep_ids:
+        return True
+    unique_deps = tuple(dict.fromkeys(dep_ids))
+    placeholders = ",".join("?" for _ in unique_deps)
+    row = tx.fetchone(
+        f"""
+        SELECT COUNT(*) AS cnt FROM work
+        WHERE work_id IN ({placeholders}) AND status IN ('done', 'no_op')
+        """,
+        unique_deps,
+    )
+    return row is not None and int(row["cnt"]) == len(unique_deps)
+
+
+def _fetch_dependent_work_page_tx(
+    tx: WriteTransaction,
+    *,
+    finished_chunk: tuple[str, ...],
+    dep_failed: bool,
+    cursor: str,
+    batch_limit: int,
+) -> list[WorkRecord]:
+    status_sql = "status IN ('waiting', 'queued')" if dep_failed else "status = 'waiting'"
+    placeholders = ",".join("?" for _ in finished_chunk)
+    rows = tx.fetchall(
+        f"""
+        SELECT * FROM work
+        WHERE {status_sql}
+          AND depends_on_json != '[]'
+          AND EXISTS (
+              SELECT 1 FROM json_each(work.depends_on_json)
+              WHERE json_each.value IN ({placeholders})
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM agents a
+              WHERE a.agent_id = work.agent_id AND a.status = 'retired'
+          )
+          AND work_id > ?
+        ORDER BY work_id ASC
+        LIMIT ?
+        """,
+        (*finished_chunk, cursor, batch_limit),
+    )
+    return [row_to_work(dict(r)) for r in rows]
+
+
 def wake_dependent_works_tx(
     rt: CompanyRuntime,
     tx: WriteTransaction,
@@ -593,50 +643,65 @@ def wake_dependent_works_tx(
     finished_work_ids: Sequence[str],
     terminal_status: str,
 ) -> tuple[str, ...]:
-    """Wake `waiting` works whose `depends_on` completed—or immediately if any dependency failed."""
-    if not finished_work_ids:
+    """Wake dependent `waiting`/`queued` works whose `depends_on` settled, in bounded pages."""
+    unique_finished = tuple(dict.fromkeys(finished_work_ids))
+    if not unique_finished:
         return ()
-    finished_set = set(finished_work_ids)
+    finished_set = set(unique_finished)
     woken: list[str] = []
+    woken_set: set[str] = set()
     now = rt.now_iso()
-    rows = tx.fetchall("SELECT * FROM work WHERE status = 'waiting'")
-    done_rows = tx.fetchall("SELECT work_id FROM work WHERE status IN ('done', 'no_op')")
-    done_ids = {str(r["work_id"]) for r in done_rows}
+    dep_failed = terminal_status in {"failed", "cancelled"}
+    batch_limit = _DEP_WAKE_BATCH_LIMIT
 
-    for row in rows:
-        work = row_to_work(dict(row))
-        if not work.depends_on or not any(d in finished_set for d in work.depends_on):
-            continue
-        dep_failed = terminal_status in {"failed", "cancelled"}
-        all_done = all(d in done_ids for d in work.depends_on)
-        if not dep_failed and not all_done:
-            continue
-        remaining_deps = (
-            [d for d in work.depends_on if d not in finished_set]
-            if dep_failed
-            else list(work.depends_on)
-        )
-        tx.execute(
-            "UPDATE work SET depends_on_json = ? WHERE work_id = ?",
-            (json.dumps(remaining_deps), work.work_id),
-        )
-        dep_ids = sorted(finished_set & set(work.depends_on))
-        note = (
-            f"Dependency {dep_ids} terminated ({terminal_status})."
-            if dep_failed
-            else "All work dependencies completed."
-        )
-        append_work_update_tx(
-            rt,
-            tx,
-            work_id=work.work_id,
-            actor_type="system",
-            actor_id="scheduler",
-            kind="dependency_wake",
-            note=note,
-            requeue_if_waiting_or_blocked=True,
-        )
-        woken.append(work.work_id)
+    for offset in range(0, len(unique_finished), batch_limit):
+        chunk = unique_finished[offset : offset + batch_limit]
+        cursor = ""
+        while True:
+            page = _fetch_dependent_work_page_tx(
+                tx,
+                finished_chunk=chunk,
+                dep_failed=dep_failed,
+                cursor=cursor,
+                batch_limit=batch_limit,
+            )
+            if not page:
+                break
+            cursor = page[-1].work_id
+            for work in page:
+                if work.work_id in woken_set:
+                    continue
+                if not dep_failed and not _all_dependencies_done_tx(tx, work.depends_on):
+                    continue
+                remaining_deps = (
+                    [d for d in work.depends_on if d not in finished_set]
+                    if dep_failed
+                    else list(work.depends_on)
+                )
+                tx.execute(
+                    "UPDATE work SET depends_on_json = ? WHERE work_id = ?",
+                    (json.dumps(remaining_deps), work.work_id),
+                )
+                dep_ids = sorted(finished_set & set(work.depends_on))
+                note = (
+                    f"Dependency {dep_ids} terminated ({terminal_status})."
+                    if dep_failed
+                    else "All work dependencies completed."
+                )
+                append_work_update_tx(
+                    rt,
+                    tx,
+                    work_id=work.work_id,
+                    actor_type="system",
+                    actor_id="scheduler",
+                    kind="dependency_wake",
+                    note=note,
+                    requeue_if_waiting_or_blocked=True,
+                )
+                woken_set.add(work.work_id)
+                woken.append(work.work_id)
+            if len(page) < batch_limit:
+                break
     if woken:
         rt.events.publish("work.woken", now, {"work_ids": woken})
     return tuple(woken)
