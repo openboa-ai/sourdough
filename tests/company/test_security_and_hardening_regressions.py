@@ -3741,3 +3741,206 @@ async def test_issue_468_skeptic_edge_cases(
         assert str(rec_row["wip_ref"]) == f"refs/changesets/{chg_rec_id}"
     finally:
         rt.db.close()
+
+
+@pytest.mark.asyncio
+async def test_issue_470_start_recover_resumes_retired_agent_drain(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`start_recover` resumes bounded cancellation of leftover retired-agent work idempotently."""
+    rt, _ = make_mbt_runtime(tmp_path / "issue_470_co", allow_loopback=True)
+    try:
+        await init_company(rt, name="Recover 470 Co")
+        alice = create_agent(
+            rt,
+            slug="alice",
+            name="Alice",
+            mandate="Build",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:**",),
+        )
+        bob = create_agent(
+            rt,
+            slug="bob",
+            name="Bob",
+            mandate="Legacy",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:work/**",),
+        )
+        w_b1 = create_work(
+            rt,
+            title="Bob leased backlog 1",
+            instructions="Own work/bob/**",
+            origin="founder",
+            trust_level="founder",
+            agent_id=bob.agent_id,
+            owned_paths=("company:work/bob/**",),
+        )
+        w_b2 = create_work(
+            rt,
+            title="Bob backlog 2",
+            instructions="Second item",
+            origin="founder",
+            trust_level="founder",
+            agent_id=bob.agent_id,
+        )
+        w_b3 = create_work(
+            rt,
+            title="Bob waiting item",
+            instructions="Waiting item",
+            origin="founder",
+            trust_level="founder",
+            agent_id=bob.agent_id,
+        )
+        w_b_blk = create_work(
+            rt,
+            title="Bob blocked proposal",
+            instructions="Awaiting founder",
+            origin="founder",
+            trust_level="founder",
+            agent_id=bob.agent_id,
+        )
+        w_a_wait = create_work(
+            rt,
+            title="Alice waiting on Bob",
+            instructions="Resume after Bob",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+            depends_on=(w_b1.work_id,),
+        )
+        w_a_queued = create_work(
+            rt,
+            title="Alice queued on Bob",
+            instructions="Also depends on Bob",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+            depends_on=(w_b3.work_id,),
+        )
+        # Simulate crash right after tx 1 marked Bob retired while 3 queued/waiting items remain
+        with rt.db.write_tx() as tx:
+            tx.execute("UPDATE agents SET status = 'retired' WHERE agent_id = ?", (bob.agent_id,))
+            tx.execute("UPDATE work SET status = 'waiting' WHERE work_id = ?", (w_b3.work_id,))
+            tx.execute("UPDATE work SET status = 'blocked' WHERE work_id = ?", (w_b_blk.work_id,))
+            tx.execute("UPDATE work SET status = 'waiting' WHERE work_id = ?", (w_a_wait.work_id,))
+
+        monkeypatch.setattr("sourdough.company.company._RETIRE_CANCEL_BATCH_LIMIT", 1)
+        rt.wakeup_event.clear()
+        res = await start_recover(rt)
+        assert res["retired_work_cancelled"] == 3
+        assert rt.wakeup_event.is_set()
+        for wid in (w_b1.work_id, w_b2.work_id, w_b3.work_id):
+            row = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (wid,))
+            assert row is not None
+            assert str(row["status"]) == "cancelled"
+        blk_row = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_b_blk.work_id,))
+        assert blk_row is not None
+        assert str(blk_row["status"]) == "blocked"
+        for wid in (w_a_wait.work_id, w_a_queued.work_id):
+            row = rt.db.fetchone(
+                "SELECT status, depends_on_json FROM work WHERE work_id = ?", (wid,)
+            )
+            assert row is not None
+            assert str(row["status"]) == "queued"
+            assert json.loads(str(row["depends_on_json"])) == []
+
+        # Owned-path lease previously held by Bob's cancelled work is now free for Alice
+        w_reclaim = create_work(
+            rt,
+            title="Alice reclaims subtree",
+            instructions="Own work/bob/**",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+            owned_paths=("company:work/bob/**",),
+        )
+        assert w_reclaim.status == "queued"
+
+        # Repeated recovery is strictly idempotent and does not fire spurious wakeup
+        rt.wakeup_event.clear()
+        res2 = await start_recover(rt)
+        assert res2["retired_work_cancelled"] == 0
+        assert not rt.wakeup_event.is_set()
+
+        # Un-retired agent drain must be a safe no-op (no infinite loop, no false dependent wake)
+        from sourdough.company.company import _drain_retired_agent_work
+
+        w_a_dep = create_work(
+            rt,
+            title="Depends on Alice active work",
+            instructions="Must stay waiting",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+            depends_on=(w_reclaim.work_id,),
+        )
+        with rt.db.write_tx() as tx:
+            tx.execute("UPDATE work SET status = 'waiting' WHERE work_id = ?", (w_a_dep.work_id,))
+        assert _drain_retired_agent_work(rt, agent_id=alice.agent_id) == 0
+        r_adep = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_a_dep.work_id,))
+        assert r_adep is not None
+        assert str(r_adep["status"]) == "waiting"
+
+        # Paused start_recover preserves retired agent work with unprobed `unknown` external write
+        carol = create_agent(
+            rt,
+            slug="carol",
+            name="Carol",
+            mandate="Payments",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:work/**",),
+        )
+        conn_u = create_connector(
+            rt, slug="unk_probe", kind="http", base_url="https://api.example.com"
+        )
+        w_b_unk = create_work(
+            rt,
+            title="Carol unprobed unknown write",
+            instructions="Wait for probe",
+            origin="founder",
+            trust_level="founder",
+            agent_id=carol.agent_id,
+        )
+        ctx_b_unk = await bind_running_run_ctx(
+            rt, work_id=w_b_unk.work_id, agent_id=carol.agent_id, agent_slug="carol"
+        )
+        now_iso = rt.now_iso()
+        with rt.db.write_tx() as tx:
+            tx.execute("UPDATE agents SET status = 'retired' WHERE agent_id = ?", (carol.agent_id,))
+            tx.execute(
+                "UPDATE company SET status = 'paused', updated_at = ? WHERE singleton_slot = 1",
+                (now_iso,),
+            )
+            tx.execute("UPDATE work SET status = 'queued' WHERE work_id = ?", (w_b_unk.work_id,))
+            tx.execute(
+                """
+                INSERT INTO external_actions (
+                  external_action_id, idempotency_key, work_id, run_id, agent_id, connector_id,
+                  action_risk, amount_micros, budget_window_key, budget_reserved, method, path,
+                  request_sha256, request_json, status, reconcile_probe_status, created_at,
+                  updated_at
+                ) VALUES (
+                  'act_470_unk', 'idem_470_unk', ?, ?, ?, ?, 'external_write', NULL, NULL, 0,
+                  'POST', '/v1/op', 'sha_470', '{}', 'unknown', 'none', ?, ?
+                )
+                """,
+                (
+                    w_b_unk.work_id,
+                    ctx_b_unk.run_id,
+                    carol.agent_id,
+                    conn_u.connector_id,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+        res_paused = await start_recover(rt)
+        assert res_paused["retired_work_cancelled"] == 0
+        r_bunk = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_b_unk.work_id,))
+        assert r_bunk is not None
+        assert str(r_bunk["status"]) == "queued"
+    finally:
+        rt.db.close()

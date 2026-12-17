@@ -245,41 +245,82 @@ def _cancel_retired_agent_work_batch_tx(
     rt: CompanyRuntime,
     tx: WriteTransaction,
     *,
-    agent_id: str,
+    agent_id: str | None,
     now: str,
     batch_limit: int = _RETIRE_CANCEL_BATCH_LIMIT,
 ) -> tuple[str, ...]:
+    agent_clause = "AND w.agent_id = ?" if agent_id is not None else ""
+    params: tuple[str | int, ...] = (
+        (agent_id, batch_limit) if agent_id is not None else (batch_limit,)
+    )
     owned_rows = tx.fetchall(
-        """
-        SELECT work_id FROM work
-        WHERE agent_id = ? AND status IN ('queued', 'waiting')
-        ORDER BY created_at ASC
+        f"""
+        SELECT w.work_id
+        FROM work w
+        JOIN agents a ON a.agent_id = w.agent_id
+        WHERE a.status = 'retired'
+          AND w.status IN ('queued', 'waiting')
+          {agent_clause}
+          AND NOT EXISTS (
+              SELECT 1 FROM external_actions ea
+              WHERE ea.work_id = w.work_id AND ea.status = 'unknown'
+          )
+        ORDER BY w.created_at ASC, w.work_id ASC
         LIMIT ?
         """,
-        (agent_id, batch_limit),
+        params,
     )
     batch_ids = tuple(str(r["work_id"]) for r in owned_rows)
     if not batch_ids:
         return ()
     placeholders = ",".join("?" for _ in batch_ids)
-    tx.execute(
+    cur = tx.execute(
         f"""
         UPDATE work
         SET status = 'cancelled', lease_until = NULL, wait_connector_id = NULL,
             wait_correlation_key = NULL, wait_since_at = NULL,
             completed_at = ?, updated_at = ?
         WHERE work_id IN ({placeholders})
-          AND agent_id = ? AND status IN ('queued', 'waiting')
+          AND status IN ('queued', 'waiting')
+          AND EXISTS (
+              SELECT 1 FROM agents a
+              WHERE a.agent_id = work.agent_id AND a.status = 'retired'
+          )
+          AND NOT EXISTS (
+              SELECT 1 FROM external_actions ea
+              WHERE ea.work_id = work.work_id AND ea.status = 'unknown'
+          )
+        RETURNING work_id
         """,
-        (now, now, *batch_ids, agent_id),
+        (now, now, *batch_ids),
     )
+    cancelled_ids = tuple(str(r["work_id"]) for r in cur.fetchall())
+    if not cancelled_ids:
+        return ()
     wake_dependent_works_tx(
         rt,
         tx,
-        finished_work_ids=batch_ids,
+        finished_work_ids=cancelled_ids,
         terminal_status="cancelled",
     )
-    return batch_ids
+    return cancelled_ids
+
+
+def _drain_retired_agent_work(rt: CompanyRuntime, *, agent_id: str | None = None) -> int:
+    """Cancel remaining `queued`/`waiting` work of retired agent(s) in bounded short txs."""
+    total = 0
+    while True:
+        batch_now = rt.now_iso()
+        with rt.db.write_tx() as tx:
+            batch = _cancel_retired_agent_work_batch_tx(
+                rt, tx, agent_id=agent_id, now=batch_now, batch_limit=_RETIRE_CANCEL_BATCH_LIMIT
+            )
+        total += len(batch)
+        if len(batch) < _RETIRE_CANCEL_BATCH_LIMIT:
+            break
+    if total:
+        rt.signal_wakeup()
+    return total
 
 
 def update_agent(
@@ -332,13 +373,7 @@ def update_agent(
         )
         updated = tx.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
     if new_status == "retired" and len(first_batch) == _RETIRE_CANCEL_BATCH_LIMIT:
-        while True:
-            with rt.db.write_tx() as tx:
-                more = _cancel_retired_agent_work_batch_tx(
-                    rt, tx, agent_id=agent_id, now=now, batch_limit=_RETIRE_CANCEL_BATCH_LIMIT
-                )
-            if len(more) < _RETIRE_CANCEL_BATCH_LIMIT:
-                break
+        _drain_retired_agent_work(rt, agent_id=agent_id)
     if first_batch:
         rt.signal_wakeup()
     if updated is None:
@@ -474,6 +509,8 @@ async def resume_company(rt: CompanyRuntime) -> CompanyRecord:
     for ur in unknown_rows:
         await mark_write_unknown_and_probe(rt, str(ur["external_action_id"]))
 
+    _drain_retired_agent_work(rt)
+
     resumed = row_to_company(dict(row))
     rt.events.publish("company.resumed", now, {"company_id": resumed.company_id})
     rt.signal_wakeup()
@@ -554,6 +591,7 @@ async def start_recover(rt: CompanyRuntime) -> dict[str, int]:
         await mark_write_unknown_and_probe(rt, aid)
 
     settled_proposals = await settle_pending_fulfillments(rt)
+    retired_work_cancelled = _drain_retired_agent_work(rt)
 
     return {
         "reaped_sandboxes": reaped_sandboxes,
@@ -561,4 +599,5 @@ async def start_recover(rt: CompanyRuntime) -> dict[str, int]:
         "settled_proposals": settled_proposals,
         "interrupted_runs": interrupted_runs,
         "recovered_unknown_writes": len(unknown_writes),
+        "retired_work_cancelled": retired_work_cancelled,
     }
