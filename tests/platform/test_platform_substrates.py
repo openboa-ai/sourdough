@@ -11,7 +11,14 @@ import pytest
 
 from sourdough.domain.errors import ConflictError, ForbiddenError
 from sourdough.domain.policy import compute_mcp_tools_sha256
-from sourdough.domain.types import ConnectorRecord, TokenUsage, WorkerRunSpec
+from sourdough.domain.types import (
+    ConnectorRecord,
+    GuestPaths,
+    SandboxCommandResult,
+    SandboxLaunchSpec,
+    TokenUsage,
+    WorkerRunSpec,
+)
 from sourdough.platform.db import CompanyDatabase
 from sourdough.platform.egress.llm_proxy import LlmBudgetProxy, RegisteredProxyGrant
 from sourdough.platform.egress.mcp_client import McpRugPullError, _filter_and_sanitize_tools
@@ -35,6 +42,7 @@ from sourdough.platform.secrets import LocalAesGcmSecretStore, SecretScrubber
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import AsyncIterator, Mapping, Sequence
 
 
 def test_sqlite_wal_node_lock_and_append_only_audit_log(tmp_path: pathlib.Path) -> None:
@@ -423,3 +431,315 @@ def test_codex_driver_flags_and_nonprod_oauth_staging(
     assert (sync_root / "bin").read_text(encoding="utf-8") == "now-a-file\n"
     delete_relpath_nofollow(sync_root, "bin")
     assert not (sync_root / "bin").exists()
+
+
+class _StubSandboxProc:
+    sandbox_id = "stub-1"
+    stdin = None
+    stdout = None
+    stderr = None
+
+    async def write_stdin_and_close(self, data: bytes) -> None:
+        _ = data
+
+    async def iter_stdout_lines(self) -> AsyncIterator[str]:
+        empty: tuple[str, ...] = ()
+        for item in empty:
+            yield item
+
+    async def iter_stderr_lines(self) -> AsyncIterator[str]:
+        empty: tuple[str, ...] = ()
+        for item in empty:
+            yield item
+
+    async def wait(self) -> int:
+        return 0
+
+    async def kill(self) -> None:
+        pass
+
+    async def cleanup(self) -> None:
+        pass
+
+
+class _CaptureMountSandbox:
+    def __init__(self) -> None:
+        self.captured: list[SandboxLaunchSpec] = []
+
+    def resolve_guest_paths(
+        self,
+        *,
+        host_work_dir: pathlib.Path,
+        company_clone_dir: pathlib.Path | None = None,
+        staged_config_dir: pathlib.Path | None = None,
+    ) -> GuestPaths:
+        return GuestPaths(
+            work_dir=str(host_work_dir.resolve()),
+            company_dir=str(company_clone_dir.resolve()) if company_clone_dir else None,
+            config_dir=str(staged_config_dir.resolve()) if staged_config_dir else None,
+            tmp_dir="/tmp",
+        )
+
+    async def spawn_worker(self, spec: SandboxLaunchSpec) -> _StubSandboxProc:
+        self.captured.append(spec)
+        for hp, _ in (*spec.extra_ro_mounts, *spec.extra_rw_mounts):
+            assert hp.is_dir()
+            assert (hp / "config.toml").is_file() or (hp / "mcp.json").is_file()
+        return _StubSandboxProc()
+
+    async def run_airgapped_command(
+        self,
+        *,
+        work_dir: pathlib.Path,
+        command: Sequence[str],
+        timeout_seconds: int,
+        env: Mapping[str, str] | None = None,
+    ) -> SandboxCommandResult:
+        _ = (work_dir, command, timeout_seconds, env)
+        return SandboxCommandResult(0, "", "", 0, False)
+
+    async def verify_network(self, internal_network: str) -> None:
+        _ = internal_network
+
+    async def reap_orphans(self) -> int:
+        return 0
+
+
+@pytest.mark.asyncio
+async def test_harness_worker_stages_writable_codex_home_outside_tmp(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Codex gets writable non-/tmp harness-home (even in audit); Claude/Gemini stay read-only."""
+    import dataclasses
+
+    from sourdough.platform.harnesses.claude import ClaudeHarnessDriver
+    from sourdough.platform.harnesses.codex import CodexHarnessDriver
+    from sourdough.platform.harnesses.gemini import GeminiHarnessDriver
+
+    guest = GuestPaths(work_dir="/workspace", config_dir="/run/sourdough", tmp_dir="/tmp")
+    run_id = "run_01test1234"
+    company_dir = tmp_path / "company_state"
+    work_dir = company_dir / "clones" / run_id / "repo"
+    work_dir.mkdir(parents=True)
+
+    base_spec = WorkerRunSpec(
+        run_id=run_id,
+        work_id="wrk_1",
+        agent_id="agt_1",
+        agent_slug="auditor",
+        harness="codex",
+        harness_options=(),
+        model="gpt-6.2-sol",
+        mode="audit",
+        prompt="audit",
+        work_dir=work_dir,
+        company_clone_dir=None,
+        worker_plane_url="http://127.0.0.1:4311",
+        mcp_token="mcp_tok",
+        llm_proxy_token="proxy_tok",
+        llm_provider="openai",
+        log_path=company_dir / "logs" / f"{run_id}.jsonl",
+        timeout_seconds=30,
+        trace_id="1" * 32,
+        writable=False,
+    )
+    assert CodexHarnessDriver().prepare_invocation(base_spec, guest).writable_config_dir is True
+    assert (
+        ClaudeHarnessDriver()
+        .prepare_invocation(dataclasses.replace(base_spec, harness="claude"), guest)
+        .writable_config_dir
+        is False
+    )
+    assert (
+        GeminiHarnessDriver()
+        .prepare_invocation(dataclasses.replace(base_spec, harness="gemini"), guest)
+        .writable_config_dir
+        is False
+    )
+
+    capture = _CaptureMountSandbox()
+    worker = HarnessWorker(sandbox=capture, scrubber=SecretScrubber())
+    await worker.run(base_spec)
+    assert len(capture.captured) == 1
+    codex_launch = capture.captured[0]
+    expected_home = (company_dir / "clones" / run_id / "harness-home").resolve()
+    raw_home = company_dir / "clones" / run_id / "harness-home"
+    assert codex_launch.writable is False
+    assert codex_launch.extra_ro_mounts == ()
+    assert codex_launch.extra_rw_mounts == ((raw_home, str(expected_home)),)
+    assert dict(codex_launch.env)["CODEX_HOME"] == str(expected_home)
+    assert not expected_home.exists()
+
+    # Claude stays read-only on the exact same sibling harness-home directory
+    await worker.run(dataclasses.replace(base_spec, harness="claude"))
+    claude_launch = capture.captured[1]
+    assert claude_launch.extra_rw_mounts == ()
+    assert claude_launch.extra_ro_mounts == ((raw_home, str(expected_home)),)
+    assert not expected_home.exists()
+
+
+@pytest.mark.asyncio
+async def test_sandboxes_support_extra_rw_mounts_and_worker_home(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """All 4 SandboxProviders mount extra_rw_mounts writable while keeping secrets isolated."""
+    import os
+
+    from sourdough.platform.sandbox.apple_container import AppleContainerSandboxProvider
+    from sourdough.platform.sandbox.in_container import (
+        ContainerSandboxProvider,
+        _resolve_worker_identity,
+    )
+
+    run_id = "run_01sbtest"
+    company_dir = tmp_path / "company_state"
+    work_dir = company_dir / "clones" / run_id / "repo"
+    work_dir.mkdir(parents=True)
+    (company_dir / "vault.key").write_text("SECRET", encoding="utf-8")
+    rw_home = company_dir / "clones" / run_id / "harness-home"
+    rw_home.mkdir(mode=0o700)
+
+    # HostOsSandboxProvider: extra_rw_mounts allows write+exec; work_dir stays RO & vault denied
+    host_sb = HostOsSandboxProvider(company_dir=company_dir, is_production=False)
+    helper_sh = rw_home / "helper.sh"
+    vault_path = company_dir / "vault.key"
+    ro_probe = work_dir / "should_not_write.txt"
+    shell_cmd = (
+        f"printf '#!/bin/sh\\necho EXEC_OK\\n' > {str(helper_sh)!r} "
+        f"&& chmod +x {str(helper_sh)!r} && {str(helper_sh)!r} "
+        f"&& ! cat {str(vault_path)!r} >/dev/null 2>&1 "
+        f"&& ! touch {str(ro_probe)!r} 2>/dev/null"
+    )
+    proc = await host_sb.spawn_worker(
+        SandboxLaunchSpec(
+            run_id=run_id,
+            work_dir=work_dir,
+            command=("/bin/sh", "-c", shell_cmd),
+            writable=False,
+            extra_rw_mounts=((rw_home, str(rw_home)),),
+        )
+    )
+    out_lines = [line async for line in proc.iter_stdout_lines()]
+    rc = await proc.wait()
+    await proc.cleanup()
+    assert rc == 0
+    assert "EXEC_OK" in "\n".join(out_lines)
+    assert not ro_probe.exists()
+
+    # OciSandboxProvider & AppleContainerSandboxProvider mount extra_rw_mounts without RO flag
+    from sourdough.domain.errors import ValidationError
+
+    ro_dir = tmp_path / "ro_cfg"
+    ro_dir.mkdir()
+    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+    oci_sb = OciSandboxProvider(company_id="cmp_1", user="1000:1000")
+    oci_argv = oci_sb.build_run_argv(
+        container_name="sd-wrk-1",
+        work_dir=work_dir,
+        command=("codex", "--version"),
+        writable=False,
+        network="sd-net",
+        extra_ro_mounts=((ro_dir, "/run/ro"),),
+        extra_rw_mounts=((rw_home, "/run/sourdough"),),
+    )
+    assert f"type=bind,source={ro_dir.resolve()},target=/run/ro,readonly" in oci_argv
+    assert f"type=bind,source={rw_home.resolve()},target=/run/sourdough" in oci_argv
+
+    apple_sb = AppleContainerSandboxProvider(company_id="cmp_1", is_production=False)
+    apple_argv = apple_sb._build_argv(
+        name="sd-vm-1",
+        work_dir=work_dir,
+        command=("codex", "--version"),
+        writable=False,
+        network="none",
+        extra_ro_mounts=((ro_dir, "/run/ro"),),
+        extra_rw_mounts=((rw_home, "/run/sourdough"),),
+    )
+    assert f"{ro_dir.resolve()}:/run/ro:ro" in apple_argv
+    assert f"{rw_home.resolve()}:/run/sourdough" in apple_argv
+    with pytest.raises(ValidationError):
+        apple_sb._build_argv(
+            name="sd-vm-bad",
+            work_dir=work_dir,
+            command=("codex", "--version"),
+            writable=False,
+            network="none",
+            extra_rw_mounts=((rw_home, "/run/sourdough/../../etc"),),
+        )
+    with pytest.raises(ValidationError):
+        apple_sb._build_argv(
+            name="sd-vm-bad2",
+            work_dir=work_dir,
+            command=("codex", "--version"),
+            writable=False,
+            network="none",
+            extra_rw_mounts=((rw_home, "/run/sourdough:rw"),),
+        )
+
+    # ContainerSandboxProvider rejects unwritable/root/symlink HOME and falls back to /tmp
+    from sourdough.platform.sandbox.in_container import _resolve_safe_worker_home
+
+    sym_home = tmp_path / "sym_home"
+    real_home = tmp_path / "real_home"
+    real_home.mkdir(mode=0o700)
+    sym_home.symlink_to(real_home)
+    ro_home = tmp_path / "ro_home"
+    ro_home.mkdir(mode=0o500)
+    try:
+        uid_now, gid_now = os.getuid(), os.getgid()
+        assert _resolve_safe_worker_home("/", uid=uid_now, gid=gid_now) == "/tmp"
+        assert _resolve_safe_worker_home("/root", uid=uid_now, gid=gid_now) == "/tmp"
+        assert _resolve_safe_worker_home("/var/root", uid=uid_now, gid=gid_now) == "/tmp"
+        assert _resolve_safe_worker_home(str(sym_home), uid=uid_now, gid=gid_now) == "/tmp"
+        assert _resolve_safe_worker_home(str(ro_home), uid=uid_now, gid=gid_now) == "/tmp"
+        assert _resolve_safe_worker_home(str(real_home), uid=uid_now, gid=gid_now) == str(real_home)
+        if os.geteuid() != 0:
+            uid, gid, uname, home_dir = _resolve_worker_identity(f"{uid_now}:{gid_now}")
+            assert (uid, gid) == (uid_now, gid_now)
+            assert uname
+            assert home_dir
+            ctr_sb = ContainerSandboxProvider(
+                company_dir=company_dir,
+                worker_user=f"{uid_now}:{gid_now}",
+                is_production=False,
+            )
+            assert ctr_sb._home_dir == home_dir
+    finally:
+        ro_home.chmod(0o700)
+
+
+def test_rmtree_nofollow_force_cleans_chmod_0000_0500_without_following_symlinks(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Cleanup removes hostile 0500/0000 harness-home trees without touching symlink targets."""
+    from sourdough.platform.host_files import rmtree_nofollow_force
+
+    outside = tmp_path / "outside_keep"
+    outside.mkdir()
+    keep_file = outside / "do_not_delete.txt"
+    keep_file.write_text("safe", encoding="utf-8")
+
+    stage = tmp_path / "harness-home"
+    nested = stage / "locked_subdir"
+    nested.mkdir(parents=True)
+    (stage / "auth.json").write_text('{"token":"secret"}', encoding="utf-8")
+    (nested / "auth_copy.json").write_text('{"token":"secret"}', encoding="utf-8")
+    (stage / "escape_link").symlink_to(outside)
+
+    nested.chmod(0o000)
+    stage.chmod(0o500)
+    rmtree_nofollow_force(stage)
+    assert not stage.exists()
+    assert keep_file.read_text(encoding="utf-8") == "safe"
+
+    # Also cleans through a symlinked parent (e.g. macOS `/tmp` -> `/private/tmp`)
+    real_parent = tmp_path / "real_parent"
+    real_parent.mkdir()
+    sym_parent = tmp_path / "sym_parent"
+    sym_parent.symlink_to(real_parent)
+    sym_stage = real_parent / "stage_via_sym"
+    sym_stage.mkdir()
+    (sym_stage / "auth.json").write_text('{"token":"secret"}', encoding="utf-8")
+    sym_stage.chmod(0o500)
+    rmtree_nofollow_force(sym_parent / "stage_via_sym")
+    assert not sym_stage.exists()

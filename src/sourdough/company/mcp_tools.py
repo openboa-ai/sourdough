@@ -616,7 +616,7 @@ async def handle_mcp_jsonrpc(
     *,
     bearer_token: str,
     payload: Mapping[str, object],
-) -> dict[str, object]:
+) -> dict[str, object] | None:
     """Process one Streamable HTTP JSON-RPC 2.0 `/mcp` request for an authenticated `Run`."""
     ctx = rt.mcp_tokens.authenticate(bearer_token)
     req_id = payload.get("id")
@@ -624,6 +624,10 @@ async def handle_mcp_jsonrpc(
     params = payload.get("params")
     param_map: Mapping[str, object] = params if isinstance(params, dict) else {}
 
+    if "id" not in payload or (req_id is None and method.startswith("notifications/")):
+        return None
+    if method == "ping":
+        return {"jsonrpc": "2.0", "id": req_id, "result": {}}
     if method == "initialize":
         return {
             "jsonrpc": "2.0",

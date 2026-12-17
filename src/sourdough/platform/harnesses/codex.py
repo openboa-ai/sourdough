@@ -211,6 +211,7 @@ class CodexHarnessDriver:
             env=tuple(env_pairs),
             staged_files=tuple(staged),
             stdin_payload=spec.prompt.encode("utf-8"),
+            writable_config_dir=True,
             ephemeral_secrets=ephemeral_secrets,
         )
 

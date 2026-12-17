@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import posixpath
 import shutil
 import uuid
 from typing import TYPE_CHECKING, Final
@@ -20,6 +19,7 @@ from sourdough.platform.sandbox.env_policy import (
     prepare_tree_nofollow,
     run_control_cmd,
     validate_extra_env,
+    validate_mount_pair,
     validate_oci_flag,
     validate_oci_network,
     validate_oci_token,
@@ -42,19 +42,8 @@ def _default_oci_user() -> str:
 
 
 def _build_mount(host_path: pathlib.Path, target: str, *, writable: bool) -> str:
-    resolved = host_path.resolve()
-    if not resolved.exists():
-        raise ValidationError("invalid_mount_path", f"OCI mount source missing: {resolved}")
-    src = str(resolved)
-    if any(ch in src for ch in (",", ":", "\x00", "\r", "\n")):
-        raise ValidationError("invalid_mount_path", f"Unsafe mount source: {src!r}")
-    if (
-        not target.startswith("/")
-        or posixpath.normpath(target) != target
-        or any(ch in {",", ":"} or ord(ch) < 32 or ch.isspace() for ch in target)
-    ):
-        raise ValidationError("invalid_mount_path", f"Unsafe mount target: {target!r}")
-    return f"type=bind,source={src},target={target}" + ("" if writable else ",readonly")
+    src, dst = validate_mount_pair(host_path, target)
+    return f"type=bind,source={src},target={dst}" + ("" if writable else ",readonly")
 
 
 class OciSandboxProvider:
@@ -115,6 +104,7 @@ class OciSandboxProvider:
         company_clone_dir: pathlib.Path | None = None,
         company_clone_writable: bool = False,
         extra_ro_mounts: Sequence[tuple[pathlib.Path, str]] = (),
+        extra_rw_mounts: Sequence[tuple[pathlib.Path, str]] = (),
     ) -> list[str]:
         """Construct hardened non-root OCI `docker run` argv with key-only `-e` env forwarding."""
         cmd = clean_argv(command)
@@ -164,6 +154,8 @@ class OciSandboxProvider:
             )
         for src, dst in extra_ro_mounts:
             argv.extend(["--mount", _build_mount(src, dst, writable=False)])
+        for src, dst in extra_rw_mounts:
+            argv.extend(["--mount", _build_mount(src, dst, writable=True)])
         for key in validate_extra_env(env, strict_oci=True):
             argv.extend(["-e", key])
         return [*argv, self._image, *cmd]
@@ -180,10 +172,11 @@ class OciSandboxProvider:
                     gid=gid,
                     writable=spec.company_clone_writable,
                 )
-            for host_path, _ in spec.extra_ro_mounts:
-                hp = host_path.resolve()
-                if hp.is_dir():
-                    prepare_tree_nofollow(hp, uid=uid, gid=gid, writable=False)
+            for mounts, is_rw in ((spec.extra_ro_mounts, False), (spec.extra_rw_mounts, True)):
+                for host_path, _ in mounts:
+                    hp = host_path.resolve()
+                    if hp.is_dir():
+                        prepare_tree_nofollow(hp, uid=uid, gid=gid, writable=is_rw)
         cname = f"sd-wrk-{spec.run_id[-12:]}"
         env_map = dict(spec.env)
         argv = self.build_run_argv(
@@ -196,6 +189,7 @@ class OciSandboxProvider:
             company_clone_dir=spec.company_clone_dir,
             company_clone_writable=spec.company_clone_writable,
             extra_ro_mounts=spec.extra_ro_mounts,
+            extra_rw_mounts=spec.extra_rw_mounts,
         )
         client_env = build_docker_client_env(env_map)
         proc = await asyncio.create_subprocess_exec(

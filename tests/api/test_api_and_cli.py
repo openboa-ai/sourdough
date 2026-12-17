@@ -303,7 +303,37 @@ async def test_worker_plane_mcp_and_llm_proxy_zero_ms_revocation(tmp_path: pathl
             )
         )
 
-        # /mcp initialize + tools/list
+        # /mcp initialize + notifications/initialized (202) + ping + tools/list
+        r_init = await wrk.post(
+            "/mcp",
+            headers={"Authorization": f"Bearer {mcp_tok}"},
+            json={"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}},
+        )
+        assert r_init.status_code == 200
+        assert r_init.json()["result"]["serverInfo"]["name"] == "sourdough"
+
+        r_notif = await wrk.post(
+            "/mcp",
+            headers={"Authorization": f"Bearer {mcp_tok}"},
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+        )
+        assert r_notif.status_code == 202
+        assert r_notif.content == b""
+
+        r_unauth_notif = await wrk.post(
+            "/mcp",
+            json={"jsonrpc": "2.0", "method": "notifications/initialized"},
+        )
+        assert r_unauth_notif.status_code == 401
+
+        r_ping = await wrk.post(
+            "/mcp",
+            headers={"Authorization": f"Bearer {mcp_tok}"},
+            json={"jsonrpc": "2.0", "id": 99, "method": "ping"},
+        )
+        assert r_ping.status_code == 200
+        assert r_ping.json() == {"jsonrpc": "2.0", "id": 99, "result": {}}
+
         r_mcp = await wrk.post(
             "/mcp",
             headers={"Authorization": f"Bearer {mcp_tok}"},

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import os
+import posixpath
 import re
 import signal
 import stat
@@ -141,6 +142,23 @@ def validate_oci_user(user: str) -> str:
     if any(p.lower() == "root" or (p.isdigit() and int(p) == 0) for p in user.split(":")):
         raise ForbiddenError("oci_root_forbidden", "OCI containers must run as non-root.")
     return user
+
+
+def validate_mount_pair(host_path: pathlib.Path, target: str) -> tuple[str, str]:
+    """Validate an OCI/MicroVM bind mount `(host_path, target)` against delimiter injection."""
+    resolved = host_path.resolve()
+    if not resolved.exists():
+        raise ValidationError("invalid_mount_path", f"Mount source missing: {resolved}")
+    src = str(resolved)
+    if any(ch in src for ch in (",", ":", "\x00", "\r", "\n")):
+        raise ValidationError("invalid_mount_path", f"Unsafe mount source: {src!r}")
+    if (
+        not target.startswith("/")
+        or posixpath.normpath(target) != target
+        or any(ch in {",", ":"} or ord(ch) < 32 or ch.isspace() for ch in target)
+    ):
+        raise ValidationError("invalid_mount_path", f"Unsafe mount target: {target!r}")
+    return src, target
 
 
 def validate_oci_network(network: str) -> str:

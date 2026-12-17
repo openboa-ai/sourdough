@@ -19,6 +19,7 @@ from sourdough.platform.sandbox.env_policy import (
     clean_argv,
     exec_bounded_command,
     validate_extra_env,
+    validate_mount_pair,
     validate_oci_flag,
     validate_oci_network,
     validate_oci_token,
@@ -28,6 +29,11 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from sourdough.domain.ports import SandboxProcess
+
+
+def _build_volume_arg(host_path: pathlib.Path, target: str, *, writable: bool) -> str:
+    src, dst = validate_mount_pair(host_path, target)
+    return f"{src}:{dst}" + ("" if writable else ":ro")
 
 
 def _write_env_file(env: Mapping[str, str] | None) -> pathlib.Path | None:
@@ -102,11 +108,11 @@ class AppleContainerSandboxProvider:
         company_clone_dir: pathlib.Path | None = None,
         company_clone_writable: bool = False,
         extra_ro_mounts: Sequence[tuple[pathlib.Path, str]] = (),
+        extra_rw_mounts: Sequence[tuple[pathlib.Path, str]] = (),
     ) -> list[str]:
         cmd = clean_argv(command)
         cname = validate_oci_token(name, "container_name")
         net = validate_oci_network(network)
-        ro_suffix = "" if writable else ":ro"
         argv = [
             self._bin,
             "run",
@@ -121,15 +127,23 @@ class AppleContainerSandboxProvider:
             "--network",
             net,
             "--volume",
-            f"{work_dir.resolve()}:/workspace{ro_suffix}",
+            _build_volume_arg(work_dir, "/workspace", writable=writable),
             "--workdir",
             "/workspace",
         ]
         if company_clone_dir is not None:
-            c_ro = "" if company_clone_writable else ":ro"
-            argv.extend(["--volume", f"{company_clone_dir.resolve()}:/company{c_ro}"])
+            argv.extend(
+                [
+                    "--volume",
+                    _build_volume_arg(
+                        company_clone_dir, "/company", writable=company_clone_writable
+                    ),
+                ]
+            )
         for src, dst in extra_ro_mounts:
-            argv.extend(["--volume", f"{src.resolve()}:{dst}:ro"])
+            argv.extend(["--volume", _build_volume_arg(src, dst, writable=False)])
+        for src, dst in extra_rw_mounts:
+            argv.extend(["--volume", _build_volume_arg(src, dst, writable=True)])
         if env_file is not None:
             argv.extend(["--env-file", str(env_file)])
         return [*argv, self._image, *cmd]
@@ -149,6 +163,7 @@ class AppleContainerSandboxProvider:
                 company_clone_dir=spec.company_clone_dir,
                 company_clone_writable=spec.company_clone_writable,
                 extra_ro_mounts=spec.extra_ro_mounts,
+                extra_rw_mounts=spec.extra_rw_mounts,
             )
             proc = await asyncio.create_subprocess_exec(
                 *argv,

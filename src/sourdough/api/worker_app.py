@@ -36,7 +36,7 @@ def create_worker_app(rt: CompanyRuntime) -> FastAPI:
         return JSONResponse(status_code=exc.status_code, content=exc.to_envelope())
 
     @app.post("/mcp")
-    async def _mcp_endpoint(request: Request) -> JSONResponse:
+    async def _mcp_endpoint(request: Request) -> Response:
         bearer = extract_bearer_token(request.headers.get("authorization"))
         raw = await request.body()
         try:
@@ -46,6 +46,8 @@ def create_worker_app(rt: CompanyRuntime) -> FastAPI:
         if not isinstance(parsed, dict):
             raise ValidationError("invalid_jsonrpc", "JSON-RPC body must be a JSON object.")
         result = await handle_mcp_jsonrpc(rt, bearer_token=bearer, payload=parsed)
+        if result is None:
+            return Response(status_code=202)
         return JSONResponse(status_code=200, content=result)
 
     @app.post("/llm-proxy/{provider}/{inference_path:path}")

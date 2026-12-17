@@ -111,7 +111,30 @@ def _harden_clones_run_parent(company_dir: pathlib.Path, work_resolved: pathlib.
         os.close(fd)
 
 
-def _resolve_worker_identity(worker_user: str) -> tuple[int, int, str]:
+_FORBIDDEN_WORKER_HOMES: Final[frozenset[str]] = frozenset({"/", "/root", "/var/root"})
+
+
+def _resolve_safe_worker_home(pw_dir: str, *, uid: int, gid: int) -> str:
+    """Return `pw_dir` only when it is a non-symlink directory with `rwx` for `(uid, gid)`."""
+    norm = pw_dir.rstrip("/") or "/" if pw_dir else ""
+    if not norm or norm in _FORBIDDEN_WORKER_HOMES:
+        return "/tmp"
+    try:
+        st_res = os.lstat(norm)
+    except OSError:
+        return "/tmp"
+    if not stat.S_ISDIR(st_res.st_mode):
+        return "/tmp"
+    if st_res.st_uid == uid:
+        can_rwx = (st_res.st_mode & 0o700) == 0o700
+    elif st_res.st_gid == gid:
+        can_rwx = (st_res.st_mode & 0o070) == 0o070
+    else:
+        can_rwx = (st_res.st_mode & 0o007) == 0o007
+    return norm if can_rwx else "/tmp"
+
+
+def _resolve_worker_identity(worker_user: str) -> tuple[int, int, str, str]:
     spec = validate_oci_user(worker_user.strip())
     user_part, sep, group_part = spec.partition(":")
     try:
@@ -132,7 +155,8 @@ def _resolve_worker_identity(worker_user: str) -> tuple[int, int, str]:
         gid = pw.pw_gid
     if gid == 0:
         raise ForbiddenError("worker_user_root_forbidden", "worker_user group must be non-root.")
-    return pw.pw_uid, gid, pw.pw_name
+    home_dir = _resolve_safe_worker_home(pw.pw_dir, uid=pw.pw_uid, gid=gid)
+    return pw.pw_uid, gid, pw.pw_name, home_dir
 
 
 class ContainerSandboxProvider:
@@ -152,7 +176,7 @@ class ContainerSandboxProvider:
                 "ContainerSandboxProvider is forbidden in ENV=production; use OciSandboxProvider.",
             )
         self._company_dir = company_dir.resolve()
-        self._uid, self._gid, self._username = _resolve_worker_identity(worker_user)
+        self._uid, self._gid, self._username, self._home_dir = _resolve_worker_identity(worker_user)
         self._lock = threading.RLock()
         self._active_pids: set[int] = set()
 
@@ -190,12 +214,15 @@ class ContainerSandboxProvider:
                     gid=self._gid,
                     writable=spec.company_clone_writable,
                 )
-            for host_path, _ in spec.extra_ro_mounts:
-                hp = host_path.resolve()
-                if hp.is_dir():
-                    prepare_tree_nofollow(hp, uid=self._uid, gid=self._gid, writable=False)
+            for mounts, is_rw in ((spec.extra_ro_mounts, False), (spec.extra_rw_mounts, True)):
+                for host_path, _ in mounts:
+                    hp = host_path.resolve()
+                    if hp.is_dir():
+                        _harden_clones_run_parent(self._company_dir, hp)
+                        prepare_tree_nofollow(hp, uid=self._uid, gid=self._gid, writable=is_rw)
         env = build_clean_host_env(dict(spec.env))
         env["USER"] = self._username
+        env.setdefault("HOME", self._home_dir)
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(work_resolved),
@@ -234,10 +261,13 @@ class ContainerSandboxProvider:
         resolved = work_dir.resolve()
         if os.geteuid() == 0:
             prepare_tree_nofollow(resolved, uid=self._uid, gid=self._gid, writable=True)
+        run_env = build_clean_host_env(env)
+        run_env["USER"] = self._username
+        run_env.setdefault("HOME", self._home_dir)
         return await exec_bounded_command(
             clean_argv(command),
             cwd=resolved,
-            env=build_clean_host_env(env),
+            env=run_env,
             timeout_seconds=timeout_seconds,
             user=self._uid,
             group=self._gid,

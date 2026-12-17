@@ -24,7 +24,7 @@ class HarnessInvocation:
     staged_files: tuple[tuple[str, str], ...] = ()
     stdin_payload: bytes = b""
     use_acp_stdio: bool = False
-    extra_rw_subdirs: tuple[str, ...] = ()
+    writable_config_dir: bool = False
     ephemeral_secrets: tuple[str, ...] = ()
     metadata: tuple[tuple[str, object], ...] = field(default_factory=tuple)
 

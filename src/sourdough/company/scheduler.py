@@ -7,7 +7,6 @@ import contextlib
 import datetime as dt
 import logging
 import pathlib
-import shutil
 from typing import TYPE_CHECKING
 
 from sourdough.company.memory import build_lazy_memory_index, run_sleep_time_memory_gc
@@ -40,6 +39,7 @@ from sourdough.domain.types import (
 )
 from sourdough.platform.egress.llm_proxy import RegisteredProxyGrant
 from sourdough.platform.git_cli import clone_standalone, resolve_ref_sha
+from sourdough.platform.host_files import rmtree_nofollow_force
 
 if TYPE_CHECKING:
     from sourdough.domain.types import WorkspaceRecord
@@ -652,7 +652,7 @@ async def execute_claimed_run(
         rt.mcp_tokens.revoke_run(run_id)
         rt.llm_proxy.revoke_run(run_id)
         rt.llm_proxy.mark_run_settled(run_id)
-        shutil.rmtree(run_clone_root, ignore_errors=True)
+        rmtree_nofollow_force(run_clone_root)
         rt.signal_wakeup()
 
 

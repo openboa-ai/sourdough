@@ -112,7 +112,7 @@ def _build_macos_sbpl(
         lines.append(f'(deny file-write* (subpath "{esc}"))')
     for rw in extra_rw:
         esc = _escape_sbpl_path(rw)
-        lines.append(f'(allow file-read* file-write* (subpath "{esc}"))')
+        lines.append(f'(allow file-read* file-write* process-exec* (subpath "{esc}"))')
     return "\n".join(lines) + "\n"
 
 
@@ -224,7 +224,7 @@ class HostOsSandboxProvider:
     async def spawn_worker(self, spec: SandboxLaunchSpec) -> SandboxProcess:
         """Spawn an OS-contained worker process denying `<company_dir>`."""
         extra_ro = [src for src, _ in spec.extra_ro_mounts]
-        extra_rw = list(spec.extra_rw_paths)
+        extra_rw = [src for src, _ in spec.extra_rw_mounts]
         if spec.company_clone_dir is not None:
             if spec.company_clone_writable:
                 extra_rw.append(spec.company_clone_dir)
