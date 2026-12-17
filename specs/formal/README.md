@@ -1,29 +1,31 @@
 # Formal Protocol Specifications (`specs/formal/`)
 
-Single-source, machine-checked protocol specifications for Sourdough's Tier-3 high-consequence state machines (`PRINCIPLES.md` #7 and the 2-of-4 Formal Model Gate).
+Single-source, machine-checked protocol specifications covering every high-consequence concurrent, crash-recoverable, financial, memory, and containment state machine across Sourdough (`PRINCIPLES.md` #7 and the 2-of-4 Formal Model Gate).
 
 ## Architecture (Single Source of Truth — Design + Live Code Locked Together)
 
 Each protocol has **one** authoritative statically typed **Quint** model (`specs/formal/<protocol>.qnt`) and **zero** committed static trace fixtures:
 
-1. **Design Verification:** `scripts/verify_formal.py` runs Quint's Rust evaluator (`--seed=42`, `50,000` simulation traces) to typecheck the model, verify every safety invariant, prove reachability of every corner-case milestone `--observation`, and confirm every deliberate broken mutant (`--step=<mutant>`) fails strictly with `error: Invariant violated`.
-2. **Live Code Verification (Zero Stale-Trace Drift):** Immediately after the spec passes, `scripts/verify_formal.py` exports deterministic random and milestone ITF traces from the live `*.qnt` file into an ephemeral temp directory and replays every step against Sourdough's real SQLite WAL / Git / service runtime via `pytest -m formal_mbt` (enforcing `0` skipped tests). Changing either the design (`*.qnt`) or the implementation (`src/sourdough/**`) without keeping the other in sync breaks the pipeline immediately.
+1. **Design Verification:** `scripts/verify_formal.py` runs Quint's Rust evaluator (`--seed=42`, `50,000` simulation traces per model = `300,000` total) to typecheck every model, verify every safety invariant, prove reachability of all `66` corner-case milestone `--observation` predicates, and confirm all `29` deliberate broken negative mutants (`--step=<mutant>`) fail strictly with `error: Invariant violated`.
+2. **Live Code Verification (Zero Stale-Trace Drift):** Immediately after the design specs pass, `scripts/verify_formal.py --all` exports deterministic random and milestone ITF traces from the live `*.qnt` files into an ephemeral temp directory and replays every step against Sourdough's real SQLite WAL / Git / service runtime via `pytest -m formal_mbt` (enforcing `0` skipped tests).
 
-## Specifications
+## Six Canonical System Protocol Specifications
 
-| Protocol | Live Implementation | Single-Source Quint Spec | Live MBT Harness |
+| Protocol | Covered System Surface & Verified Invariants | Single-Source Quint Spec | Live MBT Harness |
 |---|---|---|---|
-| **OutboundGateway** (financial reservation, cross-month rollover, `UNKNOWN` circuit stop, `0ms` Pause, crash recovery, founder reconciliation) | `src/sourdough/company/outbound.py`, `src/sourdough/company/proposals.py` | `outbound_gateway.qnt` | `tests/company/test_outbound_formal_mbt.py` |
-| **MergeGate** (3-phase SQLite + bare Git publish, `expected_update_seq` freshness, `gated_merge` SHA pinning, `start == recover` convergence, `0ms` Pause barrier, idempotent 1-click `[Undo]`) | `src/sourdough/company/merge_gate.py`, `src/sourdough/company/proposals.py`, `src/sourdough/company/scheduler.py` | `merge_gate.qnt` | `tests/company/test_merge_gate_formal_mbt.py` |
-| **CommonsQuota** (shared connector window cap, per-agent fairness cap, P1 emergency capacity reservation, window rollover, idempotent retry & failure non-refund conservation, founder override accounting) | `src/sourdough/domain/policy.py`, `src/sourdough/company/outbound.py`, `src/sourdough/company/proposals.py` | `commons_quota.qnt` | `tests/company/test_commons_quota_formal_mbt.py` |
-| **TaskClaim** (active `claim_key` deduplication, non-ancestor `owned_paths` prefix disjointness, parent-to-child sub-lease delegation, `MergeGate` scope & foreign-lease protection, terminal auto-release) | `src/sourdough/domain/policy.py`, `src/sourdough/company/tasks.py`, `src/sourdough/company/merge_gate.py` | `task_claim.qnt` | `tests/company/test_task_claim_formal_mbt.py` |
+| **WorkQueue** | Unified 9-state `Work`, `partition_key = 1`, P1 slot reservation + aging, per-agent cap, `open -> claim`, dynamic `owned_paths` disjointness, raw-body HMAC + `±5m` replay webhook rejection, 4-step `Signal` routing & `Signal-Before-Wait` + idempotent `external_event_id`, `Trigger` precheck exit `1` skip vs `>= 2` circuit breaker, `depends_on` failure immediate wake, cascading cancel, `max_tree_cost_micros`, `lease_until` crash recovery, `0ms` Pause | `work_queue.qnt` (`15` obs, `7` mutants) | `tests/formal_mbt/test_work_queue_mbt.py` |
+| **VerificationGate** | Dual-Plane `Workspaces` (`company` + `attached_git`), multi-`Changeset` (`0..N` per `Work`), `expected_update_seq` freshness (`stale_context`), 3-step CAS merge & crash convergence, clean-room `audit` (policy `read`-only external checks, write denial, SHA-pinned auto-convergence, bounded rounds), Tier-2 `Proposal` `payload_sha256` pinning & stale-SHA refusal, `Agent Memory` isolation, `no_op` & `no_observable_effect` guards, idempotent per-`Changeset` `[Undo]`, `0ms` Pause | `verification_gate.qnt` (`14` obs, `6` mutants) | `tests/formal_mbt/test_verification_gate_mbt.py` |
+| **ExternalGateway** | `read` vs `external_write`/`financial` separation (`read` timeout retries cleanly without `unknown` or founder deadlock), MCP `pinned_tools_sha256` rug-pull fail-closed drift detection + re-pin recovery, Query-First deterministic read reconciliation before founder `Proposal`, cross-month exact integer budget conservation, write circuit breaker, idempotent retries, `0ms` Pause, crash recovery | `external_gateway.qnt` (`9` obs, `4` mutants) | `tests/formal_mbt/test_external_gateway_mbt.py` |
+| **CommonsQuota** | Shared connector commons window cap, per-agent fairness cap, P1 emergency capacity reservation, anti-bureaucracy peer `Work` post hourly caps, isolated `audit_daily` cap (never blocking `execute` runs), window rollover, failure non-refund conservation, founder override accounting, agent retirement | `commons_quota.qnt` (`13` obs, `4` mutants) | `tests/formal_mbt/test_commons_quota_mbt.py` |
+| **MemoryLifecycle** | 3-Plane Compounding Memory: exclusive `Agent Memory` write isolation, retired agent archive freeze, `Company Memory` Promotion Gate & hard active byte ceiling, Founder `resolution_note` atomic Taste Anchor auto-mirror (protected from silent GC deletion), `[EXPIRED]` supersession, lossless Git/SQLite history monotonicity, Sleep-Time GC CAS conflict abort | `memory_lifecycle.qnt` (`7` obs, `4` mutants) | `tests/formal_mbt/test_memory_lifecycle_mbt.py` |
+| **RuntimeContainment** | `SandboxProvider -> SandboxProcess` parallel lifecycle, ephemeral `mcp_token` / `llm_proxy_token` `0ms` revocation on exit/kill/pause/crash, `Secret` scope separation (`connector` vs `llm_provider`), drain-safe `SecretScrubber` retention across rotation, lossless raw token preservation (`unpriced_tokens` vs `unknown_killed`, never synthetic `$0`), `start == recover` orphan sandbox reaping | `runtime_containment.qnt` (`8` obs, `4` mutants) | `tests/formal_mbt/test_runtime_containment_mbt.py` |
 
 ## Running Locally
 
-```bash
+```sh
+# Run all 6 Quint formal design checks (300,000 samples, 66 observations, 29 mutants)
+python scripts/verify_formal.py --quint-only
+
 # Run formal design verification + ephemeral ITF export + live MBT
 python scripts/verify_formal.py --all
-
-# Also included in full local pre-flight verification
-python scripts/verify.py --all
 ```

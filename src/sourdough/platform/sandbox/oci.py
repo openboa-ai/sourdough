@@ -1,0 +1,270 @@
+"""Production hardened non-root OCI `SandboxProvider` (`--internal` / `--network=none`)."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import posixpath
+import shutil
+import uuid
+from typing import TYPE_CHECKING, Final
+
+from sourdough.domain.errors import ForbiddenError, InvariantError, ValidationError
+from sourdough.domain.types import GuestPaths, SandboxCommandResult, SandboxLaunchSpec
+from sourdough.platform.sandbox.env_policy import (
+    SubprocessSandboxProcess,
+    build_docker_client_env,
+    clean_argv,
+    exec_bounded_command,
+    run_control_cmd,
+    validate_extra_env,
+    validate_oci_flag,
+    validate_oci_network,
+    validate_oci_token,
+    validate_oci_user,
+)
+
+if TYPE_CHECKING:
+    import pathlib
+    from collections.abc import Mapping, Sequence
+
+    from sourdough.domain.ports import SandboxProcess
+
+DEFAULT_OCI_IMAGE: Final[str] = "sourdough-agent:local"
+_FALLBACK_OCI_USER: Final[str] = "65532:65532"
+
+
+def _default_oci_user() -> str:
+    uid, gid = os.getuid(), os.getgid()
+    return f"{uid}:{gid}" if (uid > 0 and gid > 0) else _FALLBACK_OCI_USER
+
+
+def _build_mount(host_path: pathlib.Path, target: str, *, writable: bool) -> str:
+    resolved = host_path.resolve()
+    if not resolved.exists():
+        raise ValidationError("invalid_mount_path", f"OCI mount source missing: {resolved}")
+    src = str(resolved)
+    if any(ch in src for ch in (",", ":", "\x00", "\r", "\n")):
+        raise ValidationError("invalid_mount_path", f"Unsafe mount source: {src!r}")
+    if (
+        not target.startswith("/")
+        or posixpath.normpath(target) != target
+        or any(ch in {",", ":"} or ord(ch) < 32 or ch.isspace() for ch in target)
+    ):
+        raise ValidationError("invalid_mount_path", f"Unsafe mount target: {target!r}")
+    return f"type=bind,source={src},target={target}" + ("" if writable else ",readonly")
+
+
+class OciSandboxProvider:
+    """Hardened non-root OCI container `SandboxProvider` (Docker / Podman / gVisor `runsc`)."""
+
+    def __init__(
+        self,
+        *,
+        company_id: str,
+        image: str = DEFAULT_OCI_IMAGE,
+        docker_bin: str = "docker",
+        runtime: str | None = None,
+        user: str | None = None,
+        memory_limit: str = "1g",
+        cpu_limit: str = "2",
+        pids_limit: int = 256,
+    ) -> None:
+        """Validate OCI runtime, limits, non-root user, and optional OCI runtime (e.g. `runsc`)."""
+        resolved_bin = shutil.which(docker_bin)
+        if not resolved_bin:
+            raise InvariantError("oci_runtime_missing", f"OCI runtime '{docker_bin}' not found.")
+        if not (1 <= pids_limit <= 4096):
+            raise ValidationError("invalid_oci_arg", "pids_limit must be in 1..4096.")
+        self._company_id = validate_oci_token(company_id, "company_id")
+        self._image = validate_oci_flag(image, "image")
+        self._runtime = validate_oci_token(runtime, "runtime") if runtime else None
+        self._user = validate_oci_user(user if user is not None else _default_oci_user())
+        self._docker_bin = resolved_bin
+        self._memory_limit = validate_oci_flag(memory_limit, "memory_limit")
+        self._cpu_limit = validate_oci_flag(cpu_limit, "cpu_limit")
+        self._pids_limit = pids_limit
+
+    def resolve_guest_paths(
+        self,
+        *,
+        host_work_dir: pathlib.Path,
+        company_clone_dir: pathlib.Path | None = None,
+        staged_config_dir: pathlib.Path | None = None,
+    ) -> GuestPaths:
+        """Map host clone and config paths to container mount targets."""
+        _ = host_work_dir
+        return GuestPaths(
+            work_dir="/workspace",
+            company_dir="/company" if company_clone_dir is not None else None,
+            config_dir="/run/sourdough" if staged_config_dir is not None else None,
+            tmp_dir="/tmp",
+        )
+
+    def build_run_argv(
+        self,
+        *,
+        container_name: str,
+        work_dir: pathlib.Path,
+        command: Sequence[str],
+        writable: bool,
+        network: str,
+        env: Mapping[str, str] | None = None,
+        company_clone_dir: pathlib.Path | None = None,
+        company_clone_writable: bool = False,
+        extra_ro_mounts: Sequence[tuple[pathlib.Path, str]] = (),
+    ) -> list[str]:
+        """Construct hardened non-root OCI `docker run` argv with key-only `-e` env forwarding."""
+        cmd = clean_argv(command)
+        cname = validate_oci_token(container_name, "container_name")
+        net = validate_oci_network(network)
+        argv = [
+            self._docker_bin,
+            "run",
+            "--rm",
+            "-i",
+            "--init",
+            "--log-driver=none",
+            "--user",
+            self._user,
+            "--name",
+            cname,
+            "--network",
+            net,
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--pids-limit",
+            str(self._pids_limit),
+            "--memory",
+            self._memory_limit,
+            "--cpus",
+            self._cpu_limit,
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,nodev,size=256m",
+            "--label",
+            "sourdough.managed=1",
+            "--label",
+            f"sourdough.company={self._company_id}",
+            "--mount",
+            _build_mount(work_dir, "/workspace", writable=writable),
+            "-w",
+            "/workspace",
+        ]
+        if self._runtime:
+            argv.extend(["--runtime", self._runtime])
+        if company_clone_dir is not None:
+            argv.extend(
+                [
+                    "--mount",
+                    _build_mount(company_clone_dir, "/company", writable=company_clone_writable),
+                ]
+            )
+        for src, dst in extra_ro_mounts:
+            argv.extend(["--mount", _build_mount(src, dst, writable=False)])
+        for key in validate_extra_env(env, strict_oci=True):
+            argv.extend(["-e", key])
+        return [*argv, self._image, *cmd]
+
+    async def spawn_worker(self, spec: SandboxLaunchSpec) -> SandboxProcess:
+        """Spawn a hardened OCI container running the worker harness."""
+        cname = f"sd-wrk-{spec.run_id[-12:]}"
+        env_map = dict(spec.env)
+        argv = self.build_run_argv(
+            container_name=cname,
+            work_dir=spec.work_dir,
+            command=spec.command,
+            writable=spec.writable,
+            network=spec.internal_network,
+            env=env_map,
+            company_clone_dir=spec.company_clone_dir,
+            company_clone_writable=spec.company_clone_writable,
+            extra_ro_mounts=spec.extra_ro_mounts,
+        )
+        client_env = build_docker_client_env(env_map)
+        proc = await asyncio.create_subprocess_exec(
+            *argv,
+            env=client_env,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            start_new_session=True,
+        )
+        return SubprocessSandboxProcess(
+            sandbox_id=cname,
+            proc=proc,
+            on_kill_cmd=(self._docker_bin, "kill", "--", cname),
+            kill_env=build_docker_client_env(),
+        )
+
+    async def run_airgapped_command(
+        self,
+        *,
+        work_dir: pathlib.Path,
+        command: Sequence[str],
+        timeout_seconds: int,
+        env: Mapping[str, str] | None = None,
+    ) -> SandboxCommandResult:
+        """Execute a standing check inside an unconditionally `--network=none` container."""
+        cname = f"sd-chk-{uuid.uuid4().hex[:12]}"
+        argv = self.build_run_argv(
+            container_name=cname,
+            work_dir=work_dir,
+            command=command,
+            writable=True,
+            network="none",
+            env=env,
+        )
+        return await exec_bounded_command(
+            argv,
+            cwd=work_dir.resolve(),
+            env=build_docker_client_env(env),
+            timeout_seconds=timeout_seconds,
+            on_timeout_kill=(self._docker_bin, "kill", "--", cname),
+            kill_env=build_docker_client_env(),
+        )
+
+    async def verify_network(self, internal_network: str) -> None:
+        """Fail-closed verify that a non-`none` OCI network is marked `--internal`."""
+        net = validate_oci_network(internal_network)
+        if net == "none":
+            return
+        rc, out_b, err_b = await run_control_cmd(
+            (self._docker_bin, "network", "inspect", "--format", "{{.Internal}}", "--", net),
+            timeout=10.0,
+            env=build_docker_client_env(),
+        )
+        if rc != 0:
+            detail = (err_b or out_b).decode("utf-8", errors="replace").strip()[:200]
+            raise InvariantError("oci_network_inspect_failed", f"inspect {net!r} failed: {detail}")
+        if out_b.decode("utf-8", errors="replace").strip().lower() != "true":
+            raise ForbiddenError("oci_network_not_internal", f"Network {net!r} is not --internal.")
+
+    async def reap_orphans(self) -> int:
+        """Kill and remove orphaned containers labelled for this company on startup recovery."""
+        rc, out_b, _ = await run_control_cmd(
+            (
+                self._docker_bin,
+                "ps",
+                "-aq",
+                "--filter",
+                "label=sourdough.managed=1",
+                "--filter",
+                f"label=sourdough.company={self._company_id}",
+            ),
+            timeout=10.0,
+            env=build_docker_client_env(),
+        )
+        if rc != 0:
+            return 0
+        ids = [
+            line.strip() for line in out_b.decode("utf-8", errors="replace").splitlines() if line
+        ]
+        if not ids:
+            return 0
+        await run_control_cmd(
+            (self._docker_bin, "rm", "-f", "--", *ids),
+            timeout=20.0,
+            env=build_docker_client_env(),
+        )
+        return len(ids)

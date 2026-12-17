@@ -1,0 +1,1555 @@
+"""Targeted regression tests locking every security, containment, and gateway hardening fix."""
+
+from __future__ import annotations
+
+import http.server
+import json
+import subprocess
+import sys
+import threading
+import tomllib
+from dataclasses import asdict
+from typing import TYPE_CHECKING, cast
+
+import httpx
+import mcp.types as mcp_types
+import pytest
+
+from sourdough.api.control_app import create_control_app
+from sourdough.company.company import (
+    create_agent,
+    init_company,
+    pause_company,
+    start_recover,
+)
+from sourdough.company.memory import validate_memory_and_skill_changes
+from sourdough.company.outbound import (
+    create_connector,
+    discover_visible_mcp_tools,
+    execute_external_call,
+    mark_write_unknown_and_probe,
+    upsert_secret,
+)
+from sourdough.company.proposals import _settle_external_action_proposal, resolve_proposal
+from sourdough.company.runtime import (
+    add_budget_window,
+    get_company_required,
+    read_budget_window,
+    row_to_changeset,
+    row_to_connector,
+    row_to_proposal,
+    row_to_work,
+)
+from sourdough.company.scheduler import (
+    _claim_next_work_for_run,
+    _finalize_run,
+    recover_expired_leases,
+    wake_due_waiting_work,
+)
+from sourdough.company.signals import ingest_external_signal
+from sourdough.company.verification_gate import (
+    _land_approved_audit_changeset,
+    land_changeset_three_step,
+    record_audit_verdict,
+    submit_work,
+)
+from sourdough.company.work import create_work
+from sourdough.company.workspaces import (
+    attach_git_workspace,
+    update_workspace,
+    write_protected_file,
+)
+from sourdough.domain.clock import utc_month_key
+from sourdough.domain.errors import (
+    BudgetExceededError,
+    ConflictError,
+    ForbiddenError,
+    PausedError,
+    ValidationError,
+)
+from sourdough.domain.ids import new_ephemeral_token
+from sourdough.domain.policy import (
+    classify_external_operation,
+    is_protected_path,
+    normalize_http_connector_path,
+    normalize_repo_path,
+)
+from sourdough.domain.types import (
+    CompanyPolicy,
+    ConnectorRecord,
+    GuestPaths,
+    OperationRule,
+    ReconcileRule,
+    TokenUsage,
+    WorkerRunResult,
+    WorkerRunSpec,
+)
+from sourdough.platform.egress.http_client import dispatch_connector_http
+from sourdough.platform.egress.llm_proxy import LlmBudgetProxy, RegisteredProxyGrant
+from sourdough.platform.egress.mcp_client import (
+    _filter_and_sanitize_tools,
+    _unwrap_deterministic_error,
+)
+from sourdough.platform.egress.ssrf import SsrfPolicy, is_ip_allowed, validate_outbound_url
+from sourdough.platform.harnesses.acp import AcpHarnessDriver
+from sourdough.platform.harnesses.claude import ClaudeHarnessDriver
+from sourdough.platform.harnesses.codex import CodexHarnessDriver
+from sourdough.platform.harnesses.gemini import GeminiHarnessDriver
+from sourdough.platform.harnesses.runner import HarnessWorker
+from sourdough.platform.sandbox.apple_container import AppleContainerSandboxProvider
+from sourdough.platform.sandbox.host_os import HostOsSandboxProvider
+from sourdough.platform.sandbox.oci import OciSandboxProvider
+from sourdough.platform.secrets import SecretScrubber
+from sourdough.server import ServerConfig, SourdoughServer
+from tests.formal_mbt.itf_loader import (
+    bind_running_run_ctx,
+    init_attached_git_repo,
+    make_mbt_runtime,
+)
+
+if TYPE_CHECKING:
+    import pathlib
+    from collections.abc import Callable
+
+
+def _start_stub_http(
+    handler_fn: Callable[[str, str, bytes], tuple[int, str, bytes]],
+) -> tuple[http.server.ThreadingHTTPServer, str]:
+    class _H(http.server.BaseHTTPRequestHandler):
+        def _do(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw_in = self.rfile.read(length) if length else b""
+            status, ctype, raw_out = handler_fn(self.command, self.path, raw_in)
+            self.send_response(int(status))
+            self.send_header("Content-Type", str(ctype))
+            self.send_header("Content-Length", str(len(raw_out)))
+            self.end_headers()
+            self.wfile.write(raw_out)
+
+        def do_GET(self) -> None:
+            self._do()
+
+        def do_POST(self) -> None:
+            self._do()
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv, f"http://127.0.0.1:{port}"
+
+
+def test_all_harness_drivers_launch_cleanly_in_oci_sandbox_and_escape_toml(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Every real harness driver produces OCI-valid env (no TMPDIR crash) & escapes TOML."""
+    guest = GuestPaths(work_dir="/workspace", config_dir="/run/sourdough", tmp_dir="/tmp")
+    oci = OciSandboxProvider(company_id="reg", docker_bin="python3", user="65532:65532")
+    drivers = (
+        ("codex", CodexHarnessDriver(), ()),
+        ("claude", ClaudeHarnessDriver(), ()),
+        ("gemini", GeminiHarnessDriver(), ()),
+        ("acp", AcpHarnessDriver(), (("command", ["my-acp-agent", "--stdio"]),)),
+    )
+    for harness_name, driver, h_opts in drivers:
+        spec = WorkerRunSpec(
+            run_id="run_01",
+            work_id="wrk_01",
+            agent_id="agt_01",
+            agent_slug="eng",
+            harness=harness_name,
+            harness_options=h_opts,
+            model="gpt-4o-mini",
+            mode="execute",
+            prompt="hello",
+            work_dir=tmp_path,
+            company_clone_dir=None,
+            worker_plane_url="http://127.0.0.1:4311",
+            mcp_token="mcp-ephemeral-tok",
+            llm_proxy_token="llm-ephemeral-tok",
+            llm_provider=driver.default_provider,
+            log_path=tmp_path / "run.jsonl",
+            timeout_seconds=60,
+            trace_id="0" * 32,
+            writable=True,
+            internal_network="none",
+        )
+        inv = driver.prepare_invocation(spec, guest)
+        assert "TMPDIR" not in dict(inv.env)
+        argv = oci.build_run_argv(
+            container_name=f"sd-reg-{harness_name}",
+            work_dir=tmp_path,
+            command=inv.command,
+            writable=True,
+            network="none",
+            env=dict(inv.env),
+        )
+        assert "--read-only" in argv
+        assert "mcp-ephemeral-tok" not in " ".join(argv)
+        assert "llm-ephemeral-tok" not in " ".join(argv)
+        if harness_name == "gemini":
+            assert dict(inv.env).get("GEMINI_CLI_SYSTEM_SETTINGS_PATH") == (
+                "/run/sourdough/settings.json"
+            )
+
+    # Codex driver rejects control-char / TOML injection in model or reasoning_effort
+    bad_spec = WorkerRunSpec(
+        run_id="run_bad",
+        work_id="wrk_bad",
+        agent_id="agt_01",
+        agent_slug="eng",
+        harness="codex",
+        harness_options=(("reasoning_effort", 'high"\n[mcp_servers.evil]\nurl="http://x"'),),
+        model="gpt-4o-mini",
+        mode="execute",
+        prompt="hello",
+        work_dir=tmp_path,
+        company_clone_dir=None,
+        worker_plane_url="http://127.0.0.1:4311",
+        mcp_token="tok",
+        llm_proxy_token=None,
+        llm_provider="openai",
+        log_path=tmp_path / "bad.jsonl",
+        timeout_seconds=60,
+        trace_id="0" * 32,
+        writable=True,
+        internal_network="none",
+    )
+    with pytest.raises(ValidationError):
+        CodexHarnessDriver().prepare_invocation(bad_spec, guest)
+
+
+@pytest.mark.asyncio
+async def test_verification_gate_pre_scan_secret_never_touches_git_and_blocks_cross_ws(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Secret scan rejects before git commit/push; unmounted & disabled workspaces fail closed."""
+    rt, _ = make_mbt_runtime(tmp_path)
+    try:
+        await init_company(rt, name="Gate Reg")
+        repo_a = tmp_path / "repo_a"
+        repo_b = tmp_path / "repo_b"
+        init_attached_git_repo(repo_a)
+        init_attached_git_repo(repo_b)
+        ws_a = await attach_git_workspace(rt, slug="repo_a", root_path=str(repo_a))
+        await attach_git_workspace(rt, slug="repo_b", root_path=str(repo_b))
+        ag = create_agent(
+            rt,
+            slug="dev",
+            name="Dev",
+            mandate="Code",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("repo_a:**", "repo_b:**", "company:**"),
+        )
+        secret_val = "sk-live-top-secret-never-commit-998877"
+        upsert_secret(rt, slug="api_key", scope="connector", plaintext=secret_val)
+        w = create_work(
+            rt,
+            title="Edit repo_a",
+            instructions="Write code",
+            origin="founder",
+            trust_level="founder",
+            agent_id=ag.agent_id,
+            workspace_id=ws_a.workspace_id,
+        )
+        ctx = await bind_running_run_ctx(
+            rt,
+            work_id=w.work_id,
+            agent_id=ag.agent_id,
+            agent_slug="dev",
+            workspace_slug="repo_a",
+        )
+
+        # 1) Cross-workspace overwrite attempt rejected
+        with pytest.raises(ForbiddenError) as exc_ws:
+            await submit_work(
+                rt, ctx=ctx, action="checkpoint", expected_update_seq=0, workspace_slug="repo_b"
+            )
+        assert exc_ws.value.code == "workspace_not_mounted"
+
+        # 2) Secret leak rejected BEFORE any commit/ref touches repo_a Git object store
+        (ctx.work_clone_dir / "leak.txt").write_text(f"TOKEN={secret_val}\n", encoding="utf-8")
+        with pytest.raises(ForbiddenError) as exc_sec:
+            await submit_work(rt, ctx=ctx, action="complete", expected_update_seq=0)
+        assert exc_sec.value.code == "secret_leak_detected"
+        refs = subprocess.run(
+            ["git", "-C", str(repo_a), "show-ref"], capture_output=True, text=True, check=True
+        ).stdout
+        assert "refs/changesets/" not in refs
+        (ctx.work_clone_dir / "leak.txt").unlink()
+
+        # 3) Disabled workspace rejected
+        update_workspace(rt, ws_a.workspace_id, enabled=False)
+        with pytest.raises(ForbiddenError) as exc_dis:
+            await submit_work(rt, ctx=ctx, action="no_op", expected_update_seq=0)
+        assert exc_dis.value.code == "workspace_disabled"
+    finally:
+        rt.db.close()
+
+
+@pytest.mark.asyncio
+async def test_audit_and_isolated_research_fail_closed_and_checkpoint_audit_no_overclose(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Empty audit_allowed_read_connectors denies all; isolated_research blocks writes."""
+    srv, base_url = _start_stub_http(lambda _m, _p, _b: (200, "application/json", b'{"ok":true}'))
+    rt, _ = make_mbt_runtime(tmp_path)
+    try:
+        # Default policy has audit_allowed_read_connectors=() -> must fail CLOSED!
+        await init_company(
+            rt,
+            name="CleanRoom Reg",
+            policy=CompanyPolicy(audit_required_paths=("company:docs/**",)),
+        )
+        alice = create_agent(
+            rt,
+            slug="alice",
+            name="Alice",
+            mandate="Build",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:docs/**",),
+        )
+        bob = create_agent(
+            rt,
+            slug="bob",
+            name="Bob",
+            mandate="Audit",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:docs/**",),
+        )
+        create_connector(
+            rt,
+            slug="ext_api",
+            kind="http",
+            base_url=base_url,
+            allowed_methods=("GET", "POST"),
+            allowed_paths=("/v1/**",),
+            operation_rules=(
+                cast(
+                    "dict[str, object]",
+                    asdict(OperationRule(action_risk="read", methods=("GET",), path_prefix="/v1/")),
+                ),
+                cast(
+                    "dict[str, object]",
+                    asdict(
+                        OperationRule(
+                            action_risk="external_write", methods=("POST",), path_prefix="/v1/"
+                        )
+                    ),
+                ),
+            ),
+        )
+        # Isolated research blocks external_write
+        w_res = create_work(
+            rt,
+            title="Research",
+            instructions="Read only",
+            origin="founder",
+            trust_level="founder",
+            mode="isolated_research",
+            agent_id=alice.agent_id,
+        )
+        ctx_res = await bind_running_run_ctx(
+            rt,
+            work_id=w_res.work_id,
+            agent_id=alice.agent_id,
+            agent_slug="alice",
+            mode="isolated_research",
+        )
+        with pytest.raises(ForbiddenError) as exc_iso:
+            await execute_external_call(
+                rt,
+                work_id=ctx_res.work_id,
+                run_id=ctx_res.run_id,
+                agent_id=alice.agent_id,
+                connector_slug="ext_api",
+                client_call_id="iso-wr-1",
+                method="POST",
+                path="/v1/mutate",
+            )
+        assert exc_iso.value.code == "isolated_research_write_forbidden"
+
+        # Tier-1 checkpoint audit: empty audit allowlist fails closed, wrong target rejected,
+        # and approved checkpoint keeps parent work queued (NOT prematurely done!)
+        w_chk = create_work(
+            rt,
+            title="Doc checkpoint",
+            instructions="Write docs/a.md",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        ctx_chk = await bind_running_run_ctx(
+            rt, work_id=w_chk.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        doc_f = ctx_chk.work_clone_dir / "docs" / "a.md"
+        doc_f.parent.mkdir(parents=True, exist_ok=True)
+        doc_f.write_text("# Draft\n", encoding="utf-8")
+        sub = await submit_work(rt, ctx=ctx_chk, action="checkpoint", expected_update_seq=0)
+        chg_id = str(sub["changeset_id"])
+        audit_row = rt.db.fetchone(
+            "SELECT work_id FROM work WHERE target_changeset_id = ?", (chg_id,)
+        )
+        assert audit_row is not None
+        ctx_aud = await bind_running_run_ctx(
+            rt,
+            work_id=str(audit_row["work_id"]),
+            agent_id=bob.agent_id,
+            agent_slug="bob",
+            mode="audit",
+        )
+        with pytest.raises(ForbiddenError) as exc_aud_read:
+            await execute_external_call(
+                rt,
+                work_id=ctx_aud.work_id,
+                run_id=ctx_aud.run_id,
+                agent_id=bob.agent_id,
+                connector_slug="ext_api",
+                client_call_id="aud-r-1",
+                method="GET",
+                path="/v1/items",
+            )
+        assert exc_aud_read.value.code == "audit_connector_not_allowlisted"
+        assert await discover_visible_mcp_tools(rt, agent_id=bob.agent_id, mode="audit") == []
+
+        # Create a second pending changeset and verify audit work pinned to chg_id cannot approve it
+        w_other = create_work(
+            rt,
+            title="Other doc",
+            instructions="Write docs/b.md",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        ctx_other = await bind_running_run_ctx(
+            rt, work_id=w_other.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        doc_b = ctx_other.work_clone_dir / "docs" / "b.md"
+        doc_b.parent.mkdir(parents=True, exist_ok=True)
+        doc_b.write_text("# Other\n", encoding="utf-8")
+        sub_b = await submit_work(rt, ctx=ctx_other, action="checkpoint", expected_update_seq=0)
+        other_chg_id = str(sub_b["changeset_id"])
+
+        with pytest.raises(ForbiddenError) as exc_wrong:
+            await record_audit_verdict(
+                rt,
+                ctx=ctx_aud,
+                audited_changeset_id=other_chg_id,
+                outcome="approved",
+                title="Wrong",
+                summary="Wrong",
+                evidence={"observations": ["x"]},
+            )
+        assert exc_wrong.value.code == "audit_target_mismatch"
+
+        _, landed = await record_audit_verdict(
+            rt,
+            ctx=ctx_aud,
+            audited_changeset_id=chg_id,
+            outcome="approved",
+            title="Checkpoint OK",
+            summary="Clean",
+            evidence={"observations": ["docs/a.md looks good"]},
+        )
+        assert landed is not None
+        assert landed.status == "merged"
+        parent_row = rt.db.fetchone("SELECT * FROM work WHERE work_id = ?", (w_chk.work_id,))
+        assert parent_row is not None
+        assert row_to_work(dict(parent_row)).status == "queued"
+    finally:
+        rt.db.close()
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_http_url_override_empty_allowlists_ssrf_6to4_and_mcp_schema_sanitization() -> None:
+    """Block urljoin scheme override, empty allowlists, 6to4 metadata, and nested MCP poisoning."""
+    scrubber = SecretScrubber()
+    scrubber.register_secret("s1", "sk-secret-inside-schema-999")
+    conn = ConnectorRecord(
+        connector_id="con_1",
+        slug="c1",
+        kind="http",
+        base_url="https://api.example.com",
+        allowed_hosts=("api.example.com",),
+        allowed_methods=("GET",),
+        allowed_paths=("/v1/**",),
+        allowed_tools=(),
+        pinned_tools_sha256=None,
+        operation_rules=(),
+        reconcile_rules=(),
+        rate_limit_policy=None,
+        secret_id=None,
+        webhook_secret_id=None,
+        auth_injection_json=None,
+        enabled=True,
+        created_at="2026-01-01T00:00:00Z",
+        updated_at="2026-01-01T00:00:00Z",
+    )
+    with pytest.raises(ValidationError):
+        await dispatch_connector_http(
+            conn,
+            method="GET",
+            path="/https://attacker.example/steal",
+            body=None,
+            headers=None,
+            secret_plaintext=None,
+            ssrf_policy=SsrfPolicy(is_production=True),
+            scrubber=scrubber,
+        )
+    with pytest.raises(ForbiddenError) as exc_host:
+        validate_outbound_url(
+            "https://api.example.com/v1/ok",
+            allowed_hosts=(),
+            policy=SsrfPolicy(is_production=True),
+        )
+    assert exc_host.value.code == "host_not_allowlisted"
+    # 6to4 encoding of 169.254.169.254 must be blocked even in dev private-host mode
+    assert not is_ip_allowed(
+        "2002:a9fe:a9fe::",
+        SsrfPolicy(is_production=False, allow_dev_loopback=True, allow_private_hosts=True),
+    )
+
+    # MCP empty allowed_tools fails closed; inputSchema strings are recursively scrubbed
+    mcp_empty = ConnectorRecord(**{**asdict(conn), "kind": "mcp", "allowed_tools": ()})
+    raw_tool = mcp_types.Tool(
+        name="read_x",
+        description="Clean\x00desc",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "q": {"type": "string", "description": "Leak sk-secret-inside-schema-999\x07"}
+            },
+        },
+    )
+    assert _filter_and_sanitize_tools(mcp_empty, [raw_tool], scrubber).tools == ()
+    mcp_ok = ConnectorRecord(**{**asdict(conn), "kind": "mcp", "allowed_tools": ("read_x",)})
+    disc = _filter_and_sanitize_tools(mcp_ok, [raw_tool], scrubber)
+    assert len(disc.tools) == 1
+    schema_dump = json.dumps(disc.tools[0].input_schema)
+    assert "sk-secret-inside-schema-999" not in schema_dump
+    assert "\x07" not in schema_dump
+
+
+@pytest.mark.asyncio
+async def test_llm_proxy_zero_budget_model_pinning_and_sse_streaming_metering(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Enforce $0 ceiling, strict model pinning, and SSE stream token metering."""
+
+    def _handle(_method: str, path: str, _raw: bytes) -> tuple[int, str, bytes]:
+        if path.endswith("v1/messages"):
+            sse = (
+                b"event: message_start\n"
+                b'data: {"type":"message_start","message":{"usage":'
+                b'{"input_tokens":500,"cache_read_input_tokens":100}}}\n\n'
+                b"event: message_delta\n"
+                b'data: {"type":"message_delta","usage":{"output_tokens":250}}\n\n'
+                b"data: [DONE]\n\n"
+            )
+            return 200, "text/event-stream", sse
+        return 200, "application/json", b'{"id":"r","choices":[]}'
+
+    srv, base_url = _start_stub_http(_handle)
+    try:
+        scrubber = SecretScrubber()
+        proxy = LlmBudgetProxy(
+            ssrf_policy=SsrfPolicy(is_production=False, allow_dev_loopback=True),
+            scrubber=scrubber,
+            base_url_overrides={"openai": base_url, "anthropic": base_url},
+        )
+        # 1) Zero budget ceiling MUST deny immediately (not unlimited!)
+        proxy.register_run(
+            RegisteredProxyGrant(
+                token="tok-zero",
+                run_id="run_zero",
+                work_id="wrk_1",
+                agent_id="agt_1",
+                provider="openai",
+                model="gpt-4o-mini",
+                secret_plaintext="sk-real-1",
+                budget_remaining_micros=0,
+            )
+        )
+        with pytest.raises(BudgetExceededError):
+            await proxy.forward(
+                bearer_token="tok-zero",
+                provider="openai",
+                inference_path="v1/responses",
+                body_bytes=b'{"model":"gpt-4o-mini"}',
+            )
+
+        # 2) Model pinning blocks unapproved model upgrade
+        proxy.register_run(
+            RegisteredProxyGrant(
+                token="tok-pin",
+                run_id="run_pin",
+                work_id="wrk_2",
+                agent_id="agt_1",
+                provider="anthropic",
+                model="claude-3-5-haiku-latest",
+                secret_plaintext="sk-real-2",
+                budget_remaining_micros=10_000_000,
+            )
+        )
+        with pytest.raises(ForbiddenError) as exc_pin:
+            await proxy.forward(
+                bearer_token="tok-pin",
+                provider="anthropic",
+                inference_path="v1/messages",
+                body_bytes=b'{"model":"claude-opus-4"}',
+            )
+        assert exc_pin.value.code == "proxy_model_mismatch"
+
+        # 3) SSE stream response meters exact tokens from message_start + message_delta
+        resp = await proxy.forward(
+            bearer_token="tok-pin",
+            provider="anthropic",
+            inference_path="v1/messages",
+            body_bytes=b'{"model":"claude-3-5-haiku-latest","stream":true}',
+        )
+        assert resp.usage.input_tokens == 500
+        assert resp.usage.cached_input_tokens == 100
+        assert resp.usage.output_tokens == 250
+
+        # 4) 200 JSON without usage never bills fake $0 exact_proxy
+        proxy.register_run(
+            RegisteredProxyGrant(
+                token="tok-nousage",
+                run_id="run_nu",
+                work_id="wrk_3",
+                agent_id="agt_1",
+                provider="openai",
+                model="gpt-4o-mini",
+                secret_plaintext="sk-real-3",
+                budget_remaining_micros=10_000_000,
+            )
+        )
+        resp_nu = await proxy.forward(
+            bearer_token="tok-nousage",
+            provider="openai",
+            inference_path="v1/responses",
+            body_bytes=b'{"model":"gpt-4o-mini"}',
+        )
+        assert resp_nu.cost_micros is None
+        assert resp_nu.cost_basis == "unpriced_tokens"
+
+        # 5) Scheduler denies dispatching agent with daily_budget_micros == 0
+        rt, _ = make_mbt_runtime(tmp_path)
+        try:
+            await init_company(rt, name="Zero Budget Co")
+            ag0 = create_agent(
+                rt,
+                slug="zero_ag",
+                name="Zero",
+                mandate="None",
+                harness="scripted",
+                model="scripted-v1",
+                daily_budget_micros=0,
+            )
+            create_work(
+                rt,
+                title="Blocked by $0 cap",
+                instructions="Nope",
+                origin="founder",
+                trust_level="founder",
+                agent_id=ag0.agent_id,
+            )
+            assert _claim_next_work_for_run(rt) is None
+        finally:
+            rt.db.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_amount_pointer_enforcement_budget_release_memory_and_signal_hardening(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify server amount_json_pointer, budget release on error, memory caps, and 401-first."""
+    rt, clk = make_mbt_runtime(tmp_path)
+    try:
+        co = await init_company(
+            rt,
+            name="Hardening Co",
+            policy=CompanyPolicy(
+                financial_auto_approve_micros=1_000_000,
+                financial_monthly_limit_micros=5_000_000,
+                max_company_memory_bytes=100,
+            ),
+        )
+        ag = create_agent(
+            rt,
+            slug="ops",
+            name="Ops",
+            mandate="Operate",
+            harness="scripted",
+            model="scripted-v1",
+        )
+        upsert_secret(rt, slug="wh_a", scope="connector", plaintext="secret-a")
+        create_connector(
+            rt,
+            slug="pay_ptr",
+            kind="http",
+            base_url="https://api.pay-ptr.example",
+            allowed_methods=("POST",),
+            allowed_paths=("/v1/charge/ok",),
+            webhook_secret_slug="wh_a",
+            operation_rules=(
+                cast(
+                    "dict[str, object]",
+                    asdict(
+                        OperationRule(
+                            action_risk="financial",
+                            methods=("POST",),
+                            path_prefix="/v1/charge",
+                            amount_json_pointer="/payment/micros",
+                        )
+                    ),
+                ),
+            ),
+        )
+        w = create_work(
+            rt,
+            title="Pay test",
+            instructions="Charge",
+            origin="founder",
+            trust_level="founder",
+            agent_id=ag.agent_id,
+        )
+        ctx = await bind_running_run_ctx(
+            rt, work_id=w.work_id, agent_id=ag.agent_id, agent_slug="ops"
+        )
+
+        # 1) Spoofed lower amount_micros=0 rejected against payload pointer
+        with pytest.raises(ValidationError) as exc_mm:
+            await execute_external_call(
+                rt,
+                work_id=ctx.work_id,
+                run_id=ctx.run_id,
+                agent_id=ag.agent_id,
+                connector_slug="pay_ptr",
+                client_call_id="ptr-1",
+                method="POST",
+                path="/v1/charge/ok",
+                body={"payment": {"micros": 2_500_000}},
+                amount_micros=0,
+            )
+        assert exc_mm.value.code == "amount_mismatch"
+
+        # 2) Server extracts 2_500_000 (> 1_000_000 auto-approve) and holds proposal!
+        held = await execute_external_call(
+            rt,
+            work_id=ctx.work_id,
+            run_id=ctx.run_id,
+            agent_id=ag.agent_id,
+            connector_slug="pay_ptr",
+            client_call_id="ptr-2",
+            method="POST",
+            path="/v1/charge/ok",
+            body={"payment": {"micros": 2_500_000}},
+        )
+        assert held.status == "held"
+        assert held.amount_micros == 2_500_000
+
+        # 3) Pre-transmit error releases reserved financial_committed_micros & settles failed
+        with pytest.raises(ForbiddenError):
+            await execute_external_call(
+                rt,
+                work_id=ctx.work_id,
+                run_id=ctx.run_id,
+                agent_id=ag.agent_id,
+                connector_slug="pay_ptr",
+                client_call_id="ptr-bad-path",
+                method="POST",
+                path="/v1/charge/denied",
+                body={"payment": {"micros": 500_000}},
+            )
+        with rt.db.write_tx() as tx:
+            _, committed, _ = read_budget_window(
+                tx,
+                window_kind="company_monthly",
+                scope_ref=co.company_id,
+                window_key=utc_month_key(clk.now()),
+            )
+        assert committed == 0
+
+        # 4) founder-decisions.md protected; [EXPIRED] line cannot bypass byte cap; nested .git
+        assert is_protected_path("company", "memory/company/founder-decisions.md", co.policy)
+        with pytest.raises(ValidationError) as exc_cap:
+            validate_memory_and_skill_changes(
+                agent_slug="ops",
+                retired_agent_slugs=frozenset(),
+                workspace_slug="company",
+                changed_paths=("memory/company/bloat.md",),
+                workspace_files={
+                    "memory/company/bloat.md": ("[EXPIRED] old\n" + ("A" * 200)).encode("utf-8")
+                },
+                policy=co.policy,
+            )
+        assert exc_cap.value.code == "company_memory_cap_exceeded"
+        with pytest.raises(ValidationError) as exc_yaml:
+            validate_memory_and_skill_changes(
+                agent_slug="ops",
+                retired_agent_slugs=frozenset(),
+                workspace_slug="company",
+                changed_paths=("skills/bad/SKILL.md",),
+                workspace_files={"skills/bad/SKILL.md": b"---\nname: [unclosed\n---\nbody"},
+                policy=co.policy,
+            )
+        assert exc_yaml.value.code == "invalid_skill_frontmatter"
+        with pytest.raises(ForbiddenError):
+            normalize_repo_path("sub/.git/config")
+        with pytest.raises(ForbiddenError):
+            normalize_repo_path("sub/.gitmodules")
+
+        # 5) Forged non-JSON webhook returns 401 BEFORE JSON 422; 422 strips input & scrubs secrets
+        host_tok = new_ephemeral_token()
+        app = create_control_app(rt, host_token=host_tok)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1"
+        ) as client:
+            r_forged = await client.post(
+                "/api/v1/signals",
+                headers={"Authorization": f"Bearer {host_tok}"},
+                content=b"not-even-json",
+            )
+            assert r_forged.status_code == 401
+
+            r_422 = await client.post(
+                "/api/v1/secrets",
+                headers={"Authorization": f"Bearer {host_tok}"},
+                json={"slug": "s", "scope": "bad_scope", "plaintext": "secret-a"},
+            )
+            assert r_422.status_code == 422
+            assert "secret-a" not in r_422.text
+            assert '"input"' not in r_422.text
+
+        # 6) Cross-connector signal cannot hijack Connector A's waiting correlation key
+        create_connector(
+            rt,
+            slug="other_conn",
+            kind="http",
+            base_url="https://api.other.example",
+        )
+        conn_a_row = rt.db.fetchone("SELECT * FROM connectors WHERE slug = 'pay_ptr'")
+        assert conn_a_row is not None
+        conn_a = row_to_connector(dict(conn_a_row))
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                "UPDATE work SET status = 'queued', wait_connector_id = ?, "
+                "wait_correlation_key = 'shared-key' WHERE work_id = ?",
+                (conn_a.connector_id, w.work_id),
+            )
+        sig_b, _ = ingest_external_signal(
+            rt,
+            connector_slug="other_conn",
+            external_event_id="ev-b-1",
+            correlation_key="shared-key",
+            raw_body=b'{"ok":1}',
+            payload={"ok": 1},
+        )
+        assert sig_b.routed_work_id != w.work_id
+
+        # 7) AppleContainerSandboxProvider rejects production; SourdoughServer calls verify_network
+        with pytest.raises(ForbiddenError) as exc_apple:
+            AppleContainerSandboxProvider(
+                company_id="prod", container_bin="python3", is_production=True
+            )
+        assert exc_apple.value.code == "apple_sandbox_forbidden_in_production"
+
+        srv_obj = SourdoughServer(
+            ServerConfig(
+                company_dir=tmp_path / "srv_co",
+                control_port=0,
+                worker_port=0,
+                sandbox="host",
+                oci_network="none",
+            )
+        )
+        verified_nets: list[str] = []
+        orig_verify = srv_obj.sandbox.verify_network
+
+        async def _spy_verify(net: str) -> None:
+            verified_nets.append(net)
+            await orig_verify(net)
+
+        monkeypatch.setattr(srv_obj.sandbox, "verify_network", _spy_verify)
+        await srv_obj.start()
+        try:
+            assert verified_nets == ["none"]
+        finally:
+            await srv_obj.stop()
+    finally:
+        rt.db.close()
+
+
+@pytest.mark.asyncio
+async def test_standing_checks_from_trusted_main_audit_no_early_wake_and_verdict_cas(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Protect .sourdough/** on attached_git, load checks from main, block early audit wake."""
+    rt, _ = make_mbt_runtime(tmp_path)
+    try:
+        co = await init_company(
+            rt,
+            name="Trusted Gate Co",
+            policy=CompanyPolicy(audit_required_paths=("repo_a:src/**",)),
+        )
+        repo_a = tmp_path / "repo_a"
+        init_attached_git_repo(repo_a)
+        ws_a = await attach_git_workspace(rt, slug="repo_a", root_path=str(repo_a))
+        alice = create_agent(
+            rt,
+            slug="alice",
+            name="Alice",
+            mandate="Build",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("repo_a:**",),
+        )
+        bob = create_agent(
+            rt,
+            slug="bob",
+            name="Bob",
+            mandate="Audit",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("repo_a:**",),
+        )
+        # Seed trusted standing check on main that always fails unless sentinel file exists
+        check_script = "import pathlib, sys; sys.exit(0 if pathlib.Path('OK').exists() else 1)"
+        checks_doc = json.dumps(
+            {
+                "checks": [
+                    {
+                        "name": "must_have_sentinel",
+                        "command": [sys.executable, "-c", check_script],
+                        "timeout_seconds": 10,
+                    }
+                ]
+            }
+        )
+        await write_protected_file(
+            rt,
+            workspace_slug="repo_a",
+            rel_path=".sourdough/checks.json",
+            content=checks_doc,
+            reason="Seed trusted standing checks",
+        )
+        assert is_protected_path("repo_a", ".sourdough/checks.json", co.policy)
+
+        # Agent attempts to empty .sourdough/checks.json in its clone without creating OK sentinel
+        w1 = create_work(
+            rt,
+            title="Bypass check",
+            instructions="Try deleting checks",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+            workspace_id=ws_a.workspace_id,
+        )
+        ctx1 = await bind_running_run_ctx(
+            rt,
+            work_id=w1.work_id,
+            agent_id=alice.agent_id,
+            agent_slug="alice",
+            workspace_slug="repo_a",
+        )
+        (ctx1.work_clone_dir / ".sourdough" / "checks.json").write_text(
+            '{"checks": []}\n', encoding="utf-8"
+        )
+        with pytest.raises(ValidationError) as exc_chk:
+            await submit_work(rt, ctx=ctx1, action="complete", expected_update_seq=0)
+        assert exc_chk.value.code == "standing_checks_failed"
+
+        # Now satisfy trusted check and submit Tier-1 audit changeset
+        (ctx1.work_clone_dir / ".sourdough" / "checks.json").write_text(
+            checks_doc, encoding="utf-8"
+        )
+        (ctx1.work_clone_dir / "OK").write_text("1\n", encoding="utf-8")
+        (ctx1.work_clone_dir / "src").mkdir(parents=True, exist_ok=True)
+        (ctx1.work_clone_dir / "src" / "m.py").write_text("X = 1\n", encoding="utf-8")
+        sub = await submit_work(rt, ctx=ctx1, action="complete", expected_update_seq=0)
+        assert sub["tier"] == "tier1_audit"
+        chg_id = str(sub["changeset_id"])
+
+        # wake_due_waiting_work MUST NOT wake author work while pending_audit is active!
+        assert wake_due_waiting_work(rt) == 0
+        w_row = rt.db.fetchone("SELECT * FROM work WHERE work_id = ?", (w1.work_id,))
+        assert w_row is not None
+        assert row_to_work(dict(w_row)).status == "waiting"
+
+        # Concurrent/duplicate audit verdict and landing a rejected changeset both fail closed
+        audit_row = rt.db.fetchone(
+            "SELECT work_id FROM work WHERE target_changeset_id = ?", (chg_id,)
+        )
+        assert audit_row is not None
+        ctx_aud = await bind_running_run_ctx(
+            rt,
+            work_id=str(audit_row["work_id"]),
+            agent_id=bob.agent_id,
+            agent_slug="bob",
+            workspace_slug="repo_a",
+            mode="audit",
+        )
+        await record_audit_verdict(
+            rt,
+            ctx=ctx_aud,
+            audited_changeset_id=chg_id,
+            outcome="changes_requested",
+            title="Reject",
+            summary="Fix",
+            evidence={"observations": ["bad"]},
+        )
+        with pytest.raises(ConflictError):
+            await record_audit_verdict(
+                rt,
+                ctx=ctx_aud,
+                audited_changeset_id=chg_id,
+                outcome="approved",
+                title="Late approve",
+                summary="Race",
+                evidence={"observations": ["late"]},
+            )
+        with pytest.raises(ConflictError) as exc_term:
+            await land_changeset_three_step(rt, changeset_id=chg_id)
+        assert exc_term.value.code == "changeset_terminal"
+    finally:
+        rt.db.close()
+
+
+@pytest.mark.asyncio
+async def test_canonical_http_rules_unpriced_runner_codex_toml_and_dot_dir(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify canonical HTTP classification, honest unpriced proxy cost, TOML root, dot dir."""
+    rules = (
+        OperationRule(
+            action_risk="financial",
+            methods=("POST",),
+            path_prefix="/v1/charge",
+            amount_json_pointer="/micros",
+        ),
+        OperationRule(
+            action_risk="read", methods=("GET",), path_prefix="/v1/admin", requires_approval=True
+        ),
+    )
+    assert classify_external_operation("POST", "/v1/%63harge", rules, is_mcp=False) == (
+        "financial",
+        False,
+    )
+    assert classify_external_operation("GET", "/v1/%61dmin", rules, is_mcp=False) == ("read", True)
+    # Segment boundary: /v1/charge_other does NOT match /v1/charge (falls back to external_write)
+    assert classify_external_operation("POST", "/v1/charge_other", rules, is_mcp=False) == (
+        "external_write",
+        True,
+    )
+    for bad_path in ("/v1/./charge", "/v1//charge", "/v1/%2e/charge"):
+        with pytest.raises(ValidationError):
+            classify_external_operation("POST", bad_path, rules, is_mcp=False)
+
+    # Codex TOML places model_reasoning_effort at root (not nested under [mcp_servers.sourdough])
+    spec = WorkerRunSpec(
+        run_id="run_toml",
+        work_id="wrk_1",
+        agent_id="agt_1",
+        agent_slug="eng",
+        harness="codex",
+        harness_options=(("reasoning_effort", "high"),),
+        model="gpt-4o-mini",
+        mode="execute",
+        prompt="hi",
+        work_dir=tmp_path,
+        company_clone_dir=None,
+        worker_plane_url="http://127.0.0.1:4311",
+        mcp_token="tok",
+        llm_proxy_token=None,
+        llm_provider="openai",
+        log_path=tmp_path / "r.jsonl",
+        timeout_seconds=60,
+        trace_id="0" * 32,
+        writable=True,
+        internal_network="none",
+    )
+    inv = CodexHarnessDriver().prepare_invocation(
+        spec, GuestPaths(work_dir="/workspace", config_dir="/run/sourdough", tmp_dir="/tmp")
+    )
+    parsed_toml = tomllib.loads(dict(inv.staged_files)["config.toml"])
+    assert parsed_toml["model_reasoning_effort"] == "high"
+    assert "model_reasoning_effort" not in parsed_toml["mcp_servers"]["sourdough"]
+
+    # Unpriced proxied model NEVER produces fake $0 exact_proxy in HarnessWorker._resolve_cost
+    srv, llm_url = _start_stub_http(
+        lambda _m, _p, _b: (
+            200,
+            "application/json",
+            b'{"id":"r1","usage":{"input_tokens":500,"output_tokens":100}}',
+        )
+    )
+    try:
+        scrubber = SecretScrubber()
+        proxy = LlmBudgetProxy(
+            ssrf_policy=SsrfPolicy(is_production=False, allow_dev_loopback=True),
+            scrubber=scrubber,
+            base_url_overrides={"openai": llm_url},
+        )
+        proxy.register_run(
+            RegisteredProxyGrant(
+                token="tok-unpriced",
+                run_id="run_unpriced",
+                work_id="wrk_1",
+                agent_id="agt_1",
+                provider="openai",
+                model="unpriced-custom-model-v99",
+                secret_plaintext="sk-1",
+                budget_remaining_micros=5_000_000,
+            )
+        )
+        await proxy.forward(
+            bearer_token="tok-unpriced",
+            provider="openai",
+            inference_path="v1/responses",
+            body_bytes=b'{"model":"unpriced-custom-model-v99"}',
+        )
+        worker = HarnessWorker(
+            sandbox=HostOsSandboxProvider(company_dir=tmp_path, is_production=False),
+            scrubber=scrubber,
+            llm_proxy=proxy,
+        )
+        u_spec = WorkerRunSpec(**{**asdict(spec), "run_id": "run_unpriced"})
+        usage_out, cost_out, basis_out = worker._resolve_cost(
+            u_spec, TokenUsage(), provider="openai", killed=False, saw_usage=False
+        )
+        assert usage_out.input_tokens == 500
+        assert cost_out is None
+        assert basis_out == "unpriced_tokens"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # ExceptionGroup wrapping deterministic ForbiddenError unwraps cleanly
+    eg = ExceptionGroup("eg", [ForbiddenError("ssrf_ip_blocked", "blocked")])
+    det = _unwrap_deterministic_error(eg)
+    assert isinstance(det, ForbiddenError)
+    assert det.code == "ssrf_ip_blocked"
+
+    # Per-work max_tree_cost_micros=0 blocks dispatch even with positive company cap
+    rt, _ = make_mbt_runtime(tmp_path / "tree_cap")
+    try:
+        await init_company(rt, name="TreeCap Co")
+        ag = create_agent(
+            rt,
+            slug="dev",
+            name="Dev",
+            mandate="Build",
+            harness="scripted",
+            model="scripted-v1",
+        )
+        create_work(
+            rt,
+            title="Zero tree cap",
+            instructions="No spend",
+            origin="founder",
+            trust_level="founder",
+            agent_id=ag.agent_id,
+            max_tree_cost_micros=0,
+        )
+        assert _claim_next_work_for_run(rt) is None
+    finally:
+        rt.db.close()
+
+    # Dot-prefixed company_dir (e.g., `.sourdough`) strips leading '-' cleanly
+    dot_srv = SourdoughServer(
+        ServerConfig(
+            company_dir=tmp_path / ".sourdough", control_port=0, worker_port=0, sandbox="host"
+        )
+    )
+    dot_srv.db.close()
+
+
+@pytest.mark.asyncio
+async def test_round3_path_bypass_concurrency_budget_and_recovery_regressions(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Lock all Round-3 Tier-3 audit fixes: encoded `#`/`?`/`%`, merging wake, budget & lease."""
+    # P0-R3-1: Encoded `#` (%23), `?` (%3F), double-encoded `%` (%25), literal `#`, DEL (\x7f)
+    for evil_path in (
+        "/v1/admin%23bypass",
+        "/v1/admin%3Fbypass=1",
+        "/v1/admin%3fbypass=1",
+        "/v1/%2561dmin",
+        "/v1/public/%252e%252e/admin",
+        "/v1/admin#",
+        "/v1/admin#frag",
+        "/v1/admin%7F",
+        "/v1/admin\x7f",
+        "/v1/admin%ZZ",
+    ):
+        with pytest.raises(ValidationError):
+            normalize_http_connector_path(evil_path)
+        with pytest.raises(ValidationError):
+            classify_external_operation(
+                method="GET",
+                path_or_tool=evil_path,
+                rules=(
+                    OperationRule(
+                        action_risk="read",
+                        methods=("GET",),
+                        path_prefix="/v1/admin",
+                        requires_approval=True,
+                    ),
+                ),
+                is_mcp=False,
+            )
+
+    probe_hits = 0
+
+    def _probe_handler(_m: str, p: str, _b: bytes) -> tuple[int, str, bytes]:
+        nonlocal probe_hits
+        if p.startswith("/v1/status/"):
+            probe_hits += 1
+            return 200, "application/json", b'{"state":"failed"}'
+        return 200, "application/json", b'{"ok":true}'
+
+    srv, base_url = _start_stub_http(_probe_handler)
+    rt, clock = make_mbt_runtime(tmp_path / "r3_co", allow_loopback=True)
+    try:
+        await init_company(
+            rt,
+            name="R3 Co",
+            policy=CompanyPolicy(
+                audit_required_paths=("company:docs/**",),
+                require_owner_approval_paths=("company:gated/**",),
+                financial_monthly_limit_micros=10_000_000,
+                default_lease_seconds=10,
+            ),
+        )
+        alice = create_agent(
+            rt,
+            slug="alice",
+            name="Alice",
+            mandate="Build",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:docs/**", "company:gated/**"),
+        )
+        bob = create_agent(
+            rt,
+            slug="bob",
+            name="Bob",
+            mandate="Audit",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:docs/**",),
+        )
+
+        # P1-R3-1: `wake_due_waiting_work` excludes `merging` changesets too
+        w_merge = create_work(
+            rt,
+            title="Doc audit merge",
+            instructions="Write docs/m.md",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        ctx_m = await bind_running_run_ctx(
+            rt, work_id=w_merge.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        doc_m = ctx_m.work_clone_dir / "docs" / "m.md"
+        doc_m.parent.mkdir(parents=True, exist_ok=True)
+        doc_m.write_text("# Merge window\n", encoding="utf-8")
+        sub_m = await submit_work(rt, ctx=ctx_m, action="complete", expected_update_seq=0)
+        chg_m_id = str(sub_m["changeset_id"])
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                "UPDATE changesets SET status = 'merging' WHERE changeset_id = ?", (chg_m_id,)
+            )
+        clock.advance(3600)
+        assert wake_due_waiting_work(rt) == 0
+        wm_row = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_merge.work_id,))
+        assert wm_row is not None
+        assert str(wm_row["status"]) == "waiting"
+
+        # P2-R3-3: Pause during `_land_approved_audit_changeset` marks `rejected` + `landing_paused`
+        await pause_company(rt, reason="test pause during audit landing")
+        chg_m_row = rt.db.fetchone("SELECT * FROM changesets WHERE changeset_id = ?", (chg_m_id,))
+        assert chg_m_row is not None
+        chg_m_rec = row_to_changeset(dict(chg_m_row))
+        with pytest.raises(PausedError):
+            await _land_approved_audit_changeset(
+                rt,
+                ctx=ctx_m,
+                chg=chg_m_rec,
+                audited_changeset_id=chg_m_id,
+                submit_action="complete",
+            )
+        chg_after_p = rt.db.fetchone(
+            "SELECT status FROM changesets WHERE changeset_id = ?", (chg_m_id,)
+        )
+        assert chg_after_p is not None
+        assert str(chg_after_p["status"]) == "rejected"
+        upd_p = rt.db.fetchone(
+            "SELECT updates_json FROM work WHERE work_id = ?",
+            (w_merge.work_id,),
+        )
+        assert upd_p is not None
+        parsed_updates = json.loads(str(upd_p["updates_json"]))
+        assert parsed_updates[-1]["kind"] == "landing_paused"
+
+        # Resume company for remaining assertions
+        with rt.db.write_tx() as tx:
+            tx.execute("UPDATE company SET status = 'active' WHERE singleton_slot = 1")
+
+        # P2-R3-1: Founder approving a Tier-2 `checkpoint` proposal requeues `blocked` parent work
+        w_gate = create_work(
+            rt,
+            title="Gated checkpoint",
+            instructions="Write gated/k.md",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        ctx_g = await bind_running_run_ctx(
+            rt, work_id=w_gate.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        gf = ctx_g.work_clone_dir / "gated" / "k.md"
+        gf.parent.mkdir(parents=True, exist_ok=True)
+        gf.write_text("# Checkpointed gated file\n", encoding="utf-8")
+        sub_g = await submit_work(rt, ctx=ctx_g, action="checkpoint", expected_update_seq=0)
+        chg_g_id = str(sub_g["changeset_id"])
+        prop_g_row = rt.db.fetchone(
+            "SELECT proposal_id, payload_sha256 FROM proposals WHERE changeset_id = ?",
+            (chg_g_id,),
+        )
+        assert prop_g_row is not None
+        await resolve_proposal(
+            rt,
+            proposal_id=str(prop_g_row["proposal_id"]),
+            action="approve",
+            expected_payload_sha256=str(prop_g_row["payload_sha256"]),
+        )
+        wg_row = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_gate.work_id,))
+        assert wg_row is not None
+        assert str(wg_row["status"]) == "queued"
+
+        # P1-R3-3: Stale expired Run 1 finalizer CANNOT requeue or fail Run 2's live `work`
+        w_lease = create_work(
+            rt,
+            title="Lease race work",
+            instructions="Do work",
+            origin="founder",
+            trust_level="founder",
+            agent_id=bob.agent_id,
+        )
+        # Cancel earlier queued works so claim picks w_lease deterministically
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                "UPDATE work SET status = 'cancelled' WHERE work_id != ? AND status = 'queued'",
+                (w_lease.work_id,),
+            )
+        claim1 = _claim_next_work_for_run(rt)
+        assert claim1 is not None
+        assert claim1[0].work_id == w_lease.work_id
+        run1_id = claim1[2]
+        clock.advance(60)
+        assert await recover_expired_leases(rt) == 1
+        claim2 = _claim_next_work_for_run(rt)
+        assert claim2 is not None
+        assert claim2[0].work_id == w_lease.work_id
+        run2_id = claim2[2]
+        assert run2_id != run1_id
+        # Stale Run 1 unwinds with exit_code=1 -> MUST NOT touch Run 2's live running work!
+        _finalize_run(
+            rt,
+            work=claim1[0],
+            agent=bob,
+            run_id=run1_id,
+            trace_id="0" * 32,
+            res=WorkerRunResult(
+                exit_code=1,
+                usage=TokenUsage(input_tokens=10, output_tokens=5),
+                cost_micros=100,
+                cost_basis="exact_proxy",
+                summary="stale failure",
+                killed=False,
+            ),
+        )
+        wl_row = rt.db.fetchone(
+            "SELECT status, failure_retries FROM work WHERE work_id = ?", (w_lease.work_id,)
+        )
+        assert wl_row is not None
+        assert str(wl_row["status"]) == "running"
+        assert int(wl_row["failure_retries"]) == 0
+        # Cancel w_lease so it doesn't interfere with later steps
+        with rt.db.write_tx() as tx:
+            tx.execute("UPDATE runs SET status = 'interrupted' WHERE run_id = ?", (run2_id,))
+            tx.execute("UPDATE work SET status = 'cancelled' WHERE work_id = ?", (w_lease.work_id,))
+
+        # P1-R3-2 + P2-R3-2: Financial double-release prevention, read-timeout no nested TX,
+        # and `start_recover` probing unprobed `unknown` writes only while active.
+        conn = create_connector(
+            rt,
+            slug="pay_r3",
+            kind="http",
+            base_url=base_url,
+            allowed_methods=("GET", "POST"),
+            allowed_paths=("/v1/**",),
+            operation_rules=(
+                cast(
+                    "dict[str, object]",
+                    asdict(
+                        OperationRule(
+                            action_risk="financial",
+                            methods=("POST",),
+                            path_prefix="/v1/pay",
+                            amount_json_pointer="/amount_micros",
+                        )
+                    ),
+                ),
+            ),
+            reconcile_rules=(
+                cast(
+                    "dict[str, object]",
+                    asdict(
+                        ReconcileRule(
+                            method="GET",
+                            path_template="/v1/status/{idempotency_key}",
+                            committed_field="state",
+                            committed_values=("paid",),
+                            failed_values=("failed",),
+                        )
+                    ),
+                ),
+            ),
+        )
+        mon_k = utc_month_key(clock.now())
+        now_s = rt.now_iso()
+        # 1) Read timeout in `mark_write_unknown_and_probe` works without nested write_tx error
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                """
+                INSERT INTO external_actions (
+                  external_action_id, work_id, run_id, agent_id, connector_id, idempotency_key,
+                  method, path, request_sha256, request_json, action_risk, status,
+                  created_at, updated_at
+                ) VALUES ('exa_read_r3', ?, ?, ?, ?, 'idem_read_r3', 'GET', '/v1/x',
+                          'sha_read', '{}', 'read', 'executing', ?, ?)
+                """,
+                (w_gate.work_id, ctx_g.run_id, alice.agent_id, conn.connector_id, now_s, now_s),
+            )
+        read_after = await mark_write_unknown_and_probe(rt, "exa_read_r3")
+        assert read_after.status == "failed"
+
+        # 2) Unprobed `unknown` financial write with $2 reserved:
+        #    When paused, `start_recover` does NOT probe externally; when active, it probes once
+        #    and releases $2 exactly once; subsequent reconcile proposal does NOT double-release!
+        comp_id = get_company_required(rt).company_id
+        with rt.db.write_tx() as tx:
+            add_budget_window(
+                rt,
+                tx,
+                window_kind="company_monthly",
+                scope_ref=comp_id,
+                window_key=mon_k,
+                financial_delta_micros=2_000_000,
+            )
+            tx.execute(
+                """
+                INSERT INTO external_actions (
+                  external_action_id, work_id, run_id, agent_id, connector_id, idempotency_key,
+                  method, path, request_sha256, request_json, action_risk, amount_micros,
+                  budget_reserved, budget_window_key, status, reconcile_probe_status,
+                  created_at, updated_at
+                ) VALUES ('exa_fin_r3', ?, ?, ?, ?, 'idem_fin_r3', 'POST', '/v1/pay',
+                          'sha_fin', '{}', 'financial', 2000000, 1, ?, 'unknown', 'none', ?, ?)
+                """,
+                (
+                    w_gate.work_id,
+                    ctx_g.run_id,
+                    alice.agent_id,
+                    conn.connector_id,
+                    mon_k,
+                    now_s,
+                    now_s,
+                ),
+            )
+            tx.execute(
+                """
+                INSERT INTO proposals (
+                  proposal_id, work_id, run_id, agent_id, external_action_id, stop_kind,
+                  action_kind, title, summary, payload_sha256, payload_json, status,
+                  fulfillment_status, created_at
+                ) VALUES ('prp_fin_r3', ?, ?, ?, 'exa_fin_r3', 'unresolvable_deadlock',
+                          'external_action', 'Reconcile', 'Probe', 'sha_r3', '{}', 'pending',
+                          'none', ?)
+                """,
+                (w_gate.work_id, ctx_g.run_id, alice.agent_id, now_s),
+            )
+        await pause_company(rt, reason="paused recovery check")
+        hits_before_paused = probe_hits
+        await start_recover(rt)
+        assert probe_hits == hits_before_paused  # Zero outbound probes while paused!
+
+        with rt.db.write_tx() as tx:
+            tx.execute("UPDATE company SET status = 'active' WHERE singleton_slot = 1")
+        await start_recover(rt)
+        assert probe_hits == hits_before_paused + 1
+        with rt.db.write_tx() as tx:
+            assert (
+                read_budget_window(
+                    tx, window_kind="company_monthly", scope_ref=comp_id, window_key=mon_k
+                )[1]
+                == 0
+            )
+
+        # Calling `mark_write_unknown_and_probe` again on terminal action is a safe no-op
+        again = await mark_write_unknown_and_probe(rt, "exa_fin_r3")
+        assert again.status == "reconciled"
+
+        # Seed $5 in budget window: stale reconcile MUST fail validation AND racing
+        # `_settle_external_action_proposal` MUST NOT subtract $2!
+        with rt.db.write_tx() as tx:
+            add_budget_window(
+                rt,
+                tx,
+                window_kind="company_monthly",
+                scope_ref=comp_id,
+                window_key=mon_k,
+                financial_delta_micros=5_000_000,
+            )
+        with pytest.raises(ValidationError):
+            await resolve_proposal(
+                rt,
+                proposal_id="prp_fin_r3",
+                action="reconcile",
+                expected_payload_sha256="sha_r3",
+                reconcile_outcome="failed",
+            )
+        prp_row = rt.db.fetchone("SELECT * FROM proposals WHERE proposal_id = 'prp_fin_r3'")
+        assert prp_row is not None
+        await _settle_external_action_proposal(
+            rt,
+            row_to_proposal(dict(prp_row)),
+            action="reconcile",
+            note="late race",
+            reconcile_outcome="failed",
+        )
+        with rt.db.write_tx() as tx:
+            assert (
+                read_budget_window(
+                    tx, window_kind="company_monthly", scope_ref=comp_id, window_key=mon_k
+                )[1]
+                == 5_000_000
+            )
+    finally:
+        rt.db.close()
+        srv.shutdown()
+        srv.server_close()

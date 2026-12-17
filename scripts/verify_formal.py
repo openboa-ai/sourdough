@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import os
 import re
 import shutil
@@ -53,55 +54,95 @@ class QuintTarget:
 
 QUINT_TARGETS: Final[tuple[QuintTarget, ...]] = (
     QuintTarget(
-        name="outbound_gateway",
-        spec="outbound_gateway.qnt",
+        name="work_queue",
+        spec="work_queue.qnt",
         invariant="allInvariants",
         observations=(
-            "reachedCrossMonthReconcile",
-            "reachedPauseInterruptedUnknown",
-            "reachedCrashRecoveredUnknown",
-            "reachedOverrideApprovedExecution",
-            "reachedCompleteFailure",
-            "reachedTimeoutUnknown",
-            "reachedCircuitBreakerBlockedState",
-            "reachedApprovedSucceeded",
-            "reachedAutoSucceeded",
-            "reachedMonthlyCapHold",
-            "reachedTimeoutThenReconcile",
+            "reachedOpenBoardClaimed",
+            "reachedSameAgentMultiPartitionParallel",
+            "reachedP1ReservedSlotBlockedLowPriority",
+            "reachedP1UsedReservedSlot",
+            "reachedSignalBeforeWaitImmediateReturn",
+            "reachedAsyncSignalWokeWaitingWork",
+            "reachedWaitDeadlineExpiredWake",
+            "reachedDependencyFailureImmediateWake",
+            "reachedCascadingCancel",
+            "reachedCrashLeaseRecovery",
+            "reachedSilentNoOpTerminal",
+            "reachedSignalDuplicateDropped",
+            "reachedForgedSignalRejected",
+            "reachedTriggerCircuitBreaker",
+            "reachedTreeBudgetCapBlocked",
         ),
         mutant_steps=(
-            "mutantCrossMonthStep",
-            "mutantPauseCancelStep",
-            "mutantBypassCircuitStep",
+            "mutantDoublePartitionRunStep",
+            "mutantLostSignalBeforeWaitStep",
+            "mutantStarveP1ReserveStep",
+            "mutantDoubleOpenClaimStep",
+            "mutantOverlappingPathsStep",
+            "mutantDuplicateSignalCreatesDuplicateWorkStep",
+            "mutantAcceptForgedWebhookSignalStep",
         ),
-        mbt_test="tests/company/test_outbound_formal_mbt.py",
+        mbt_test="tests/formal_mbt/test_work_queue_mbt.py",
+        obs_max_samples=10_000,
+        max_steps=25,
     ),
     QuintTarget(
-        name="merge_gate",
-        spec="merge_gate.qnt",
+        name="verification_gate",
+        spec="verification_gate.qnt",
         invariant="allInvariants",
         observations=(
-            "reachedNormalMerged",
-            "reachedNormalStaleReject",
-            "reachedNormalPhaseACrashRecovery",
-            "reachedGatedPhaseACrashRecovery",
-            "reachedPhaseBCrashConvergence",
-            "reachedProtectedPhaseBCrashConvergence",
-            "reachedProtectedSecondRevisionMerged",
-            "reachedUndoCrashRecoverStep",
-            "reachedPostCrashUndoRetry",
-            "reachedIdempotentUndoReplay",
-            "reachedProtectedApprovedMerged",
-            "reachedStaleProposalRequeued",
-            "reachedProtectedRejectedCancelled",
-            "reachedWorkerReclaimActive",
+            "reachedMultiChangesetSameWork",
+            "reachedAuditAutoConvergedMerge",
+            "reachedAuditChangesRequestedThenReworked",
+            "reachedAuditRoundLimitEscalatedProposal",
+            "reachedLedgerOnlyDoneWithoutChangeset",
+            "reachedCleanNoOpTerminal",
+            "reachedPhaseBCrashConverged",
+            "reachedPhaseACrashRolledBack",
+            "reachedIdempotentChangesetUndo",
+            "reachedCrossAgentMemoryDenied",
+            "reachedStaleSeqSubmitRejected",
+            "reachedProposalApprovedLanded",
+            "reachedProposalStaleShaRefused",
+            "reachedAuditReadAllowed",
         ),
         mutant_steps=(
-            "mutantStaleMergeStep",
-            "mutantDoubleRevertStep",
-            "mutantFakeDoneRecoveryStep",
+            "mutantCrossAgentMemoryWriteStep",
+            "mutantStaleAuditAutoConvergeStep",
+            "mutantNoOpDropsDirtyDiffStep",
+            "mutantEmptyDoneWithoutEffectStep",
+            "mutantStaleSeqMergeStep",
+            "mutantAuditExternalWriteStep",
         ),
-        mbt_test="tests/company/test_merge_gate_formal_mbt.py",
+        mbt_test="tests/formal_mbt/test_verification_gate_mbt.py",
+        obs_max_samples=10_000,
+        max_steps=25,
+    ),
+    QuintTarget(
+        name="external_gateway",
+        spec="external_gateway.qnt",
+        invariant="allInvariants",
+        observations=(
+            "reachedReadTimeoutRetrySucceeded",
+            "reachedQueryFirstAutoReconcileCommitted",
+            "reachedQueryFirstCrossMonthRefund",
+            "reachedProbeInconclusiveFounderReconcile",
+            "reachedPauseInterruptedWriteToUnknown",
+            "reachedCrashRecoveredWriteToUnknown",
+            "reachedIdempotentWriteRetry",
+            "reachedMcpRugPullBlocked",
+            "reachedMcpRePinRecovered",
+        ),
+        mutant_steps=(
+            "mutantReadTimeoutCausesDeadlockStep",
+            "mutantQueryFirstWrongMonthRefundStep",
+            "mutantBlindRetryUnknownWriteStep",
+            "mutantAcceptUnpinnedRugPullToolStep",
+        ),
+        mbt_test="tests/formal_mbt/test_external_gateway_mbt.py",
+        obs_max_samples=10_000,
+        max_steps=25,
     ),
     QuintTarget(
         name="commons_quota",
@@ -118,33 +159,66 @@ QUINT_TARGETS: Final[tuple[QuintTarget, ...]] = (
             "reachedCrashPreservesQuota",
             "reachedHeldOverrideAccounted",
             "reachedHeldRejectedNoLeak",
+            "reachedPeerPostRateLimited",
+            "reachedExecuteContinuesUnderAuditCap",
+            "reachedAgentRetired",
         ),
         mutant_steps=(
             "mutantStarveP1Step",
             "mutantExceedAgentCapStep",
             "mutantRefundOnFailureStep",
+            "mutantPeerPostBureaucracyStormStep",
         ),
-        mbt_test="tests/company/test_commons_quota_formal_mbt.py",
+        mbt_test="tests/formal_mbt/test_commons_quota_mbt.py",
+        obs_max_samples=10_000,
+        max_steps=25,
     ),
     QuintTarget(
-        name="task_claim",
-        spec="task_claim.qnt",
+        name="memory_lifecycle",
+        spec="memory_lifecycle.qnt",
         invariant="allInvariants",
         observations=(
-            "reachedDuplicateClaimDenied",
-            "reachedOverlappingPathDenied",
-            "reachedParentChildSublease",
-            "reachedOutOfScopeMergeDenied",
-            "reachedForeignLeaseMergeDenied",
-            "reachedReclaimAfterTerminal",
+            "reachedOwnAgentMemoryWrite",
+            "reachedRetiredAgentMemoryFrozen",
+            "reachedCompanyMemoryPromoted",
+            "reachedCompanyMemoryCapRejected",
+            "reachedFounderTasteAnchorMirrored",
+            "reachedSleepTimeGcReclaimedSpace",
+            "reachedGcCasAbortedOnConcurrentPromotion",
         ),
         mutant_steps=(
-            "mutantDuplicateClaimStep",
-            "mutantOverlappingPathsStep",
-            "mutantOutOfScopeMergeStep",
-            "mutantForeignLeaseMergeStep",
+            "mutantCrossAgentWriteStep",
+            "mutantWriteRetiredAgentMemoryStep",
+            "mutantGcDeletesFounderAnchorStep",
+            "mutantGcIgnoresConcurrentPromotionStep",
         ),
-        mbt_test="tests/company/test_task_claim_formal_mbt.py",
+        mbt_test="tests/formal_mbt/test_memory_lifecycle_mbt.py",
+        obs_max_samples=10_000,
+        max_steps=25,
+    ),
+    QuintTarget(
+        name="runtime_containment",
+        spec="runtime_containment.qnt",
+        invariant="allInvariants",
+        observations=(
+            "reachedParallelSandboxesActive",
+            "reachedUnpricedModelPreservesRawTokens",
+            "reachedKilledRunReportsUnknownKilled",
+            "reachedSecretRotatedWhileRunInflight",
+            "reachedScrubberDrainedAfterRunExit",
+            "reachedPauseZeroMsRevokedTokens",
+            "reachedStaleTokenRejected",
+            "reachedCrashReapedOrphanSandboxes",
+        ),
+        mutant_steps=(
+            "mutantStaleTokenAcceptedStep",
+            "mutantWrongSecretScopeStep",
+            "mutantPrematureScrubberDropStep",
+            "mutantFakeZeroCostOnKilledRunStep",
+        ),
+        mbt_test="tests/formal_mbt/test_runtime_containment_mbt.py",
+        obs_max_samples=10_000,
+        max_steps=25,
     ),
 )
 
@@ -366,11 +440,17 @@ def _run_live_mbt(
         base = Path(tmp_dir)
         traces_dir = base / "traces"
         junit_path = base / "formal-mbt-junit.xml"
-        for target in targets:
-            exported = export_target_traces(target, traces_dir, quint_bin=quint_bin)
-            sys.stdout.write(
-                f"[MBT] Exported {len(exported)} fresh ephemeral ITF traces for {target.name}\n"
-            )
+        workers = max(1, min(len(targets), os.cpu_count() or 2))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = [
+                (t, pool.submit(export_target_traces, t, traces_dir, quint_bin=quint_bin))
+                for t in targets
+            ]
+            for target, fut in futs:
+                exported = fut.result()
+                sys.stdout.write(
+                    f"[MBT] Exported {len(exported)} fresh ephemeral ITF traces for {target.name}\n"
+                )
         pytest_paths = (
             [str(REPO_ROOT / t.mbt_test) for t in targets]
             if filtered
@@ -457,8 +537,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         targets = _resolve_targets(args.target)
         quint_bin = find_quint(args.quint)
-        for target in targets:
-            if not _verify_quint_target(target, quint_bin=quint_bin):
+        workers = max(1, min(len(targets), os.cpu_count() or 2))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            results = [pool.submit(_verify_quint_target, t, quint_bin=quint_bin) for t in targets]
+            if not all(fut.result() for fut in results):
                 return 1
         if not args.quint_only and not _run_live_mbt(
             targets, quint_bin=quint_bin, filtered=bool(args.target)

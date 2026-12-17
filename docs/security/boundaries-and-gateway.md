@@ -1,4 +1,4 @@
-# Trust Boundaries, Secrets, Outbound Gateway & Policy
+# Trust Boundaries, Secrets, External Gateway & Policy
 
 Real organizational autonomy is only possible where hard boundaries execute deterministically in server code outside model reasoning (`WHITEPAPER.md` Principle #2).
 
@@ -6,74 +6,76 @@ Real organizational autonomy is only possible where hard boundaries execute dete
 
 ## 1. Split Control-Plane vs. Worker-Plane Authentication
 
-- **Control Plane Listener (`127.0.0.1:<port>` ONLY):** Serves `/api/v1/*`, `/api/v1/events`, and `/healthz`. Every route (except `GET /healthz`) enforces:
-  1. Constant-time Bearer token match against `<company_dir>/host.token` (`0600` CSPRNG).
-  2. Strict loopback `Host` header validation (`127.0.0.1:<port>` or `localhost:<port>`) and explicit non-loopback CORS denial to defeat browser DNS-rebinding attacks.
-- **Worker Plane Listener (Dedicated Internal Endpoint):** Mounts **strictly** `/mcp` (requiring per-session `mcp_token`) and `/llm-proxy/*` (requiring separate per-session `llm_proxy_token`). Every other path returns `404`. Untrusted worker containers on a Docker `--internal` network can reach ONLY this listener—never `/api/v1/*`.
-- **Zero Premature Multi-Tenant Auth Ceremony in Core:** Remote TLS exposure, VPN/tunneling, or multi-user access control attaches cleanly outside single-node Core via a reverse proxy or dedicated host layer.
+- **Control Plane Listener (`127.0.0.1:<port>` ONLY):** Serves `/healthz`, `/api/v1/*` (including inbound `POST /api/v1/signals`), and `/api/v1/events`. Every route except `GET /healthz` enforces constant-time Bearer match against `<company_dir>/host.token` (`0600` CSPRNG), strict loopback `Host` header validation (`127.0.0.1:<port>` or `localhost:<port>`), and explicit non-loopback CORS denial.
+- **Worker Plane Listener (Dedicated Internal Endpoint):** Mounts **strictly** `POST /mcp` (per-`Run` ephemeral `mcp_token`) and `POST /llm-proxy/{provider}/{inference_path}` (separate per-`Run` ephemeral `llm_proxy_token`, strictly inference-endpoint allowlisted). Every other path returns `404`.
+- **Untrusted Inbound `Signals` Boundary & Webhook Verification:** Payloads ingested via `POST /api/v1/signals` are stored in `external_signals` and tagged `trust_level = 'untrusted_external'` via SQLite `CHECK`. When a connector declares `webhook_secret_id`, `POST /api/v1/signals` verifies the raw-body HMAC-SHA256 signature in constant time against the active (and rotation-overlap previous) secret version and enforces a `±300s` timestamp replay window *before* JSON parsing—rejecting forged or expired deliveries (`401`, audited in `audit_log`) with zero mutation to `external_signals` or `work`. Prompts render accepted signal payloads strictly inside untrusted data boundaries; untrusted signals can never modify `Policy`, bypass `allowed_connectors`, expand `writable_paths`, or trigger privileged control flow directly.
 
 ---
 
-## 2. Server-Only `SecretStore` & `SecretScrubber` (`platform/secrets.py`)
+## 2. Server-Only `SecretStore` & Drain-Safe `SecretScrubber` (`platform/secrets.py`)
 
-- **`LocalAesGcmSecretStore`:** Stores secret payloads inside `<company_dir>/vault.enc` encrypted with AES-256-GCM using a `0600` per-company 256-bit key (`vault.key`). SQLite `secrets` stores only metadata (`secret_id`, `slug`, `scope`: `connector | llm_provider`, `version`, `status`)—plaintext never enters SQLite, Git, worker environments, or prompts.
-- **Scope Separation, Rotation & Revocation:** `OutboundGateway` accepts only `scope = 'connector'` secrets; `LlmBudgetProxy` accepts only `scope = 'llm_provider'` secrets. Calling `POST /api/v1/secrets` with an existing active `slug` rotates ciphertext atomically (`version += 1`). Revoking marks `status = 'revoked'` and deletes ciphertext immediately so queued or new calls fail closed.
-- **`SecretScrubber`:** Strips all active secret values **plus recently rotated/revoked values until all in-flight sessions drain** (raw, URL-encoded, and base64 variants) from harness logs, error envelopes, `external_actions.response_summary_json`, and `audit_log`.
+- **`LocalAesGcmSecretStore`:** Stores secret payloads inside `<company_dir>/vault.enc` encrypted with AES-256-GCM using a `0600` per-company 256-bit key (`vault.key`). SQLite `secrets` holds metadata only (`secret_id`, `slug`, `scope: connector | llm_provider`, `version`, `status`).
+- **Strict Scope Separation:** `OutboundGateway` accepts strictly `scope = 'connector'`; `LlmBudgetProxy` accepts strictly `scope = 'llm_provider'`. Cross-scope binding fails closed.
+- **Rotation, Revocation & Drain-Safe Scrubbing:** Rotating a secret increments `version` atomically; revoking deletes ciphertext immediately. **`SecretScrubber`** retains the active secret version **plus every previously active/rotated/revoked version until zero in-flight `Runs` that started under that version remain active**—scrubbing raw, URL-encoded, and base64 variants from logs, errors, `external_actions`, and `audit_log`.
 
 ---
 
-## 3. Single-Chokepoint `OutboundGateway` (`platform/egress.py`)
+## 3. Single-Chokepoint `OutboundGateway` (`platform/egress/`)
 
-Every external network call via `sourdough_external_call` (`standard` and `blind_research` modes only—strictly forbidden in `review` mode) routes through `OutboundGateway`:
+Split cleanly into HTTP egress (`http_client.py`), MCP client mediation (`mcp_client.py`), and `LlmBudgetProxy` (`llm_proxy.py`), every external `Action` passes five deterministic controls:
 
-1. **Connector Allowlist, Per-Agent Scope & Server-Owned Risk Classification (Fail-Closed):**
-   - Verifies the calling agent's `agents.allowed_connectors_json` (`NULL` = all company connectors, `[]` = none, `["slug", ...]` = explicit allowlist) before resolving the connector (`403 connector_not_permitted_for_agent`, also re-checked when approving held `external_action` proposals and applied to `sourdough_company_state` and Mediating MCP Gateway `tools/list` discovery).
-   - Resolves `connector_id` / `slug` (`enabled = 1`), verifying scheme (`https://` in `ENV=production`; loopback `http://127.0.0.1` permitted with `--allow-dev-loopback` and RFC 1918 / ULA private-service `http://` permitted strictly with non-production `--allow-private-hosts`), exact host in `allowed_hosts_json`, HTTP method in `allowed_methods_json`, and path prefix/glob in `allowed_paths_json` (or `tool_name` in `allowed_tools_json`, including optional `"*"` wildcard, for `kind = 'mcp'`).
-   - Determines `action_risk` (`read | external_write | financial`), `requires_approval`, and financial `amount_micros` strictly from server-owned `connectors.operation_rules_json` (supporting exact tool names or a trailing `"*"` wildcard rule for MCP connectors)—never trusting agent-claimed risk downgrades. Unclassified HTTP writes and MCP tools fail closed to `external_write` + `Proposal`; unlisted MCP tools are denied.
-   - All `financial` calls (including those destined to be `held`) require explicit integer `amount_micros >= 0` (`422 financial_amount_required` otherwise).
-2. **SSRF DNS-Pinning:**
-   - Resolves hostname once on the host, unwraps IPv6-mapped IPv4 addresses (`::ffff:...`), rejects loopback, private RFC 1918, link-local/metadata (`169.254.0.0/16`, `fe80::/10`), RFC 6598 CGNAT (`100.64.0.0/10`), unspecified, and multicast ranges (except explicit non-production `--allow-dev-loopback` for loopback or `--allow-private-hosts` for allowlisted RFC 1918 / IPv6 ULA service hosts, which still unconditionally blocks link-local cloud metadata IPs and plain HTTP to public internet IPs).
-   - Enforces `follow_redirects=False` unconditionally, connects to the pinned IP while setting TLS SNI and `Host` to the validated hostname, and bounds connect/read timeouts and response byte size.
-3. **Task-Scoped Idempotency & Unknown-Action Circuit Stop:**
-   - Computes `idempotency_key = sha256(task_id + connector_id + client_call_id)` (stable across session retries and crash recovery) and `request_sha256`. Exact duplicates return the stored receipt without re-dispatching; payload mismatches return `409 idempotency_conflict`.
-   - Before dispatching any new `external_write` or `financial` call, rejects fail-closed (`409 unknown_action_pending`) if the task already has an unreconciled `unknown` action on that connector.
-4. **Atomic Financial Reservation, Commons Rate-Limit Quota & Query-First Reconciliation:**
-   - Calls exceeding `policy.financial_auto_approve_micros`, exceeding remaining `financial_monthly_limit_micros`, or requiring human confirmation persist `external_actions.status = 'held'` (`budget_reserved = 0`—never reserving financial or rate-limit quota while held) + a linked `Proposal` and return without dispatch.
-   - When `connectors.rate_limit_policy_json` is configured (`window_seconds`, `max_calls_total`, `per_agent_max_calls`, `p1_reserved_calls`), `OutboundExecutor` atomically enforces shared connector capacity, per-agent fairness, and priority-1 emergency capacity reservation (`commons_reserved_for_p1` / `agent_rate_limit_exceeded` / `connector_rate_limit_exceeded`) inside `BEGIN IMMEDIATE`, debiting `budget_windows.call_count` for `connector_window` and `connector_agent_window` on dispatch (never refunded on upstream failure/crash, and never double-charged on idempotent retries; explicit founder approvals account honestly into the same windows while retaining override authority).
-   - Immediately upon transitioning to `executing` inside `BEGIN IMMEDIATE` (re-checking `company.status == 'active'`), `financial` calls reserve `amount_micros` into `budget_windows.financial_committed_micros` for the exact UTC `YYYY-MM` `budget_window_key` (`budget_reserved = 1`).
-   - Network timeouts, connection resets, pause kills after transmit, or crashes leave `external_actions.status = 'unknown'`, keep `budget_reserved = 1`, and atomically upsert an `unresolvable_deadlock` `Proposal` (`action_kind = 'external_action'`). Sourdough **never blind-retries** an `unknown` action. Reserved funds release from the exact persisted `budget_window_key` ONLY upon deterministic upstream failure or founder `reconcile` confirming failure.
+1. **Per-Agent Scope, Connector Allowlist, MCP Tool Pinning & Server-Owned Risk Classification (Fail-Closed):**
+   - Checks `agents.allowed_connectors_json` (`NULL` = all enabled company connectors, `[]` = none, `["slug", ...]` = explicit allowlist) before resolving the connector (`403 connector_not_permitted_for_agent`, re-checked on proposal approval and applied to MCP `ext__*` discovery).
+   - Validates scheme (`https://` in `ENV=production`; explicit non-production `--allow-dev-loopback` / `--allow-private-hosts` opt-ins still unconditionally block cloud metadata and public plain HTTP), exact host, HTTP method, path prefix/glob, or MCP `tool_name`.
+   - For `kind = 'mcp'` connectors using `mcp.client.streamable_http` over the shared SSRF transport, sanitizes tool descriptions (stripping control characters and bounding length) and validates `connectors.pinned_tools_sha256` when configured—failing closed and emitting a deduplicated `critical` `Finding` if upstream tool definitions silently mutate until explicitly re-pinned by the founder.
+   - Classifies `action_risk` (`read | external_write | financial`), `requires_approval`, and integer `amount_micros >= 0` strictly from server-owned `connectors.operation_rules_json`—never trusting agent-claimed risk downgrades. Unclassified mutating calls fail closed to `external_write` + `Proposal`.
+   - In `audit` mode, strictly permits policy-allowlisted `action_risk = 'read'` checks and hard-denies `external_write`/`financial`.
+2. **SSRF DNS-Pinning:** Resolves hostname once on host, unwraps IPv6-mapped IPv4 addresses, rejects loopback, private RFC 1918, link-local/metadata, CGNAT, unspecified, and multicast ranges (except explicit non-production opt-ins), enforces `follow_redirects = False`, connects to the pinned IP with TLS SNI and `Host` pinned to the validated hostname, and bounds timeouts and response size.
+3. **Work-Scoped Idempotency & `read` vs. Write Failure Separation:**
+   - Computes `idempotency_key = sha256(work_id + connector_id + client_call_id)` and `request_sha256` (exact duplicates return stored receipts; payload mismatches return `409 idempotency_conflict`).
+   - **`read` Actions:** Network timeouts, 5xx responses, pause kills, or crashes transition `read` actions to **`failed`** (cleanly retryable by the agent). **`read` actions NEVER enter `unknown`, NEVER trip the write circuit breaker, and NEVER create a founder deadlock `Proposal`.**
+   - **`external_write` & `financial` Actions:** Before dispatching any write/financial call, rejects fail-closed (`409 unknown_action_pending`) if the work has an unreconciled `unknown` write on that connector.
+4. **Atomic Financial Reservation & Commons Quotas:**
+   - Calls exceeding `policy.financial_auto_approve_micros`, remaining `financial_monthly_limit_micros`, or requiring approval persist `status = 'held'` (`budget_reserved = 0`, zero quota debit) + linked `Proposal`.
+   - On transition to `executing` inside `BEGIN IMMEDIATE` (re-checking `company.status = 'active'`), atomically enforces `connectors.rate_limit_policy_json` (`connector_window` + `connector_agent_window` + `p1_reserved_calls`, never refunded on failure/crash) and reserves `amount_micros` into exact UTC `YYYY-MM` `budget_window_key` (`budget_reserved = 1`).
+5. **Query-First Deterministic Reconciliation Before Founder Stop:**
+   - Network timeouts, pause kills after transmit, or crashes transition `executing` writes/financial actions to **`unknown`** with `budget_reserved = 1` intact (**never blind-retrying**).
+   - If the connector defines a declarative read-only `reconcile_rules_json` probe, Sourdough executes **Query-First Reconciliation** first:
+     - Probe confirms upstream committed (`matched_committed`) -> marks `reconciled`, retains financial reservation, wakes `Work` with receipt (**zero founder interrupt**).
+     - Probe confirms upstream rejected/absent (`matched_failed`) -> marks `reconciled`, releases `budget_reserved` from the **exact persisted `budget_window_key`** (safe across month rollovers), wakes `Work` (**zero founder interrupt**).
+     - Probe is inconclusive or unconfigured (`inconclusive`) -> atomically upserts an `unresolvable_deadlock` `Proposal` (`action_kind = 'external_action'`) for founder reconciliation.
 
 ---
 
 ## 4. Deterministic `Policy`, Exact Integer `Budget` & 4 Human Stops
 
-All policy decisions run synchronously in pure code (`domain/policy.py`) backed by SQLite `company.policy_json` and `budget_windows`:
+All policy decisions execute synchronously in pure `domain/policy.py`:
 
-- **Hard Spend Ceilings:** Exact integer `company_daily`, `company_monthly`, `agent_daily`, and `review_daily` (`review_budget_cap_bps` share of `daily_budget_micros`) operating limits (`spent_micros`) plus monthly autonomous financial ceiling (`financial_committed_micros`). Breaching an operating ceiling blocks new sessions (or pauses only `review` sessions when `review_daily` is exhausted while leaving `standard` work running) and records a deduplicated `Finding`.
+- **Hard Ceilings:** Exact integer `company_daily`, `company_monthly`, `agent_daily`, `audit_daily` (`audit_budget_cap_bps`—pauses ONLY `audit` runs on exhaustion while `execute` runs continue), `financial_monthly_limit_micros`, `max_tree_cost_micros`, `peer_post_window`, and `max_company_memory_bytes`.
 - **The 4 Irreducible Human Stops (`proposals`):**
-  1. **`financial_threshold`** — Any `financial` external action exceeding `financial_auto_approve_micros` or monthly autonomous cap.
-  2. **`authority_expansion`** — Any Git submission touching case-normalized protected paths (`COMPANY.md`, `.sourdough/**`, `skills/learning/SKILL.md`, `skills/verification/SKILL.md`, `require_owner_approval_paths`), requiring peer-review fallback when no distinct active peer agent exists, or exceeding `max_review_rounds_per_task`.
-  3. **`irreversible_external`** — Any `external_write` connector call whose server rule requires explicit human approval.
-  4. **`unresolvable_deadlock`** — Explicit agent escalation (`sourdough_request_decision`) or any `unknown` external action requiring founder reconciliation.
-- **Proposal Resolution Contract (`POST /api/v1/proposals/{id}/resolve`):**
-  - Requires `expected_payload_sha256` matching `proposals.payload_sha256` and executes an atomic `WHERE status = 'pending'` CAS update so stale or duplicate approvals fail closed (`409`).
-  - Exact `(action_kind x resolution)` transition truth table:
+  1. **`financial_threshold`** — Any `financial` `Action` exceeding `financial_auto_approve_micros` or monthly autonomous limit.
+  2. **`authority_expansion`** — Any `Changeset` touching case-normalized protected paths (`COMPANY.md`, `.sourdough/**`, meta-skills, `require_owner_approval_paths`), requiring peer-audit fallback when no distinct peer exists, or exceeding `max_audit_rounds_per_work`.
+  3. **`irreversible_external`** — Any `external_write` `Action` whose server rule requires explicit human authorization.
+  4. **`unresolvable_deadlock`** — Voluntary `sourdough_request_decision` or any `unknown` write/financial `Action` after Query-First reconciliation is inconclusive.
+- **Proposal Resolution Contract (`POST /api/v1/proposals/{proposal_id}/resolve`):**
+  - Requires `expected_payload_sha256 == proposals.payload_sha256` and atomic `WHERE status = 'pending'` CAS update (`409` on stale/duplicate resolution).
+  - Any non-empty `resolution_note` is automatically mirrored into `company:memory/company/founder-decisions.md` as a permanent Taste Anchor.
 
 | `action_kind` | `approve` | `steer` | `reject` | `reconcile` |
 |---|---|---|---|---|
-| **`gated_merge`** | Sets `fulfillment_status = 'pending'`; verifies `checked_sha` + `expected_update_seq` + protected paths + `.sourdough/checks.json` against current `main` (bounded timeout; async completion if long-running). On pass -> merges via CAS `update-ref`, `task -> done`, `fulfillment -> completed`. On stale conflict/check failure -> `fulfillment -> failed`, appends diagnostics to `updates_json`, requeues `task -> queued` (**requires a brand-new `Proposal` for any rebased SHA**—never silently rebasing an old approval). | Appends `resolution_note` to `tasks.updates_json`, requeues `task -> queued` for revision. | Marks `proposal -> rejected`, `task -> cancelled`, leaves `main` untouched. | `422 invalid_action` |
-| **`external_action`** *(from `held`)* | Re-verifies `agents.allowed_connectors_json`, overrides autonomous financial and commons rate-limit caps while atomically debiting `budget_windows.financial_committed_micros` and `budget_windows.call_count`, and dispatches exact pinned `external_action_id`; on `succeeded` -> appends receipt to `updates_json` & requeues `task -> queued`; on `unknown` -> opens reconciliation `Proposal`. | Cancels `held` action, appends `resolution_note` to `updates_json`, requeues `task -> queued`. | Cancels `held` action (`cancelled`), appends denial notice to `updates_json`, requeues `task -> queued` so agent can adapt or stop. | `422 invalid_action` |
-| **`external_action`** *(from `unknown`)* | `422 invalid_action` | `422 invalid_action` | `422 invalid_action` | Requires `reconcile_outcome: succeeded \| failed`. Marks action `reconciled`, releases `budget_reserved` from exact `budget_window_key` ONLY if `failed`, appends outcome to `updates_json`, requeues `task -> queued`. |
-| **`decision`** | Appends `resolution_note` (`approved`) to `tasks.updates_json`, requeues `task -> queued`. | Appends `resolution_note` to `tasks.updates_json`, requeues `task -> queued`. | Marks `proposal -> rejected`, `task -> cancelled`. | `422 invalid_action` |
+| **`gated_changeset`** | Sets `fulfillment_status = 'pending'`; verifies pinned `checked_sha` + `expected_update_seq` + protected paths + air-gapped `.sourdough/checks.json` against current `main`. Pass -> 3-step CAS merge (`changeset -> merged`, `work -> done` if `complete`). Stale conflict/check failure -> `fulfillment -> failed`, appends diagnostics, requeues `work -> queued` (**requires a brand-new `Proposal` for any rebased SHA**). | Appends `resolution_note` to `work.updates_json`, requeues `work -> queued`. | Marks `proposal -> rejected`, `changeset -> rejected`, `work -> cancelled`, leaves `main` untouched. | `422 invalid_action` |
+| **`external_action`** *(from `held`)* | Re-verifies `agents.allowed_connectors_json`, overrides autonomous financial and commons limits while debiting `budget_windows`, dispatches pinned `external_action_id`; `succeeded` -> requeues `work -> queued`; timeout -> `unknown` + Query-First probe. | Cancels `held` action, appends `resolution_note`, requeues `work -> queued`. | Cancels `held` action (`cancelled`), appends denial notice, requeues `work -> queued`. | `422 invalid_action` |
+| **`external_action`** *(from `unknown`)* | `422 invalid_action` | `422 invalid_action` | `422 invalid_action` | Requires `reconcile_outcome: succeeded \| failed`. Marks `reconciled`, releases `budget_reserved` from exact `budget_window_key` ONLY if `failed`, appends outcome, requeues `work -> queued`. |
+| **`decision`** | Appends `resolution_note` (`approved`), requeues `work -> queued`. | Appends `resolution_note`, requeues `work -> queued`. | Marks `proposal -> rejected`, `work -> cancelled`. | `422 invalid_action` |
 
 ---
 
 ## 5. Serialized `0ms` Company Pause & Immutable `Audit`
 
 - **`POST /api/v1/company/pause`:**
-  1. Acquires `workspace_git_lock` (preventing any concurrent `main` ref update from racing past pause) and commits `company.status = 'paused'`, `pause_reason`, and an `audit_log` entry in `BEGIN IMMEDIATE`.
-  2. Revokes **every** active `mcp_token` and `llm_proxy_token` in memory immediately (`0ms`).
-  3. Cancels pre-connect `OutboundGateway` tasks cleanly (transitioning already-transmitted interrupted writes to `unknown` + upserting a reconciliation `Proposal`, never falsely `cancelled`), sends `SIGKILL` to every running worker process group, and kills every active worker/check container.
-  4. Transitions killed `running` sessions to `interrupted` (honest `partial_proxy` or `unknown_killed` cost basis) and requeues their `running` tasks to `queued` so `POST /api/v1/company/resume` picks up cleanly.
-  5. While paused, read endpoints, `Briefing`, `Proposal` `reject`/`reconcile`, and `[Undo]` stay operational; all new sessions, trigger fires, merges, and external dispatches fail closed (`409 company_paused`).
-- **Append-Only `audit_log`:** Protected by SQLite `BEFORE UPDATE` and `BEFORE DELETE` abort triggers.
+  1. Acquires `workspace_git_lock` and commits `company.status = 'paused'`, `pause_reason`, and an `audit_log` row inside `BEGIN IMMEDIATE`.
+  2. Revokes **every** active `mcp_token` and `llm_proxy_token` in memory in `0ms`.
+  3. Interrupts in-flight `OutboundGateway` calls (`read -> failed`; already-transmitted writes `-> unknown` + `reconcile_probe_status = 'none'` pending probe on resume), kills every running `SandboxProcess` and air-gapped check process.
+  4. Marks killed `Runs` `interrupted` (`cost_basis = 'unknown_killed'`, `cost_micros = NULL`) and requeues their `running` `Work` to `queued`.
+  5. While paused, read endpoints, `Briefing`, `Proposal` `reject`/`reconcile`, and `Changeset` `[Undo]` remain operational; new `Runs`, trigger fires, merges, and external dispatches fail closed (`409 company_paused`).
+- **Append-Only `audit_log`:** Enforced by SQLite `BEFORE UPDATE` and `BEFORE DELETE` abort triggers.

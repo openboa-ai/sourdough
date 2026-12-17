@@ -1,1049 +1,1177 @@
-"""L2 server-owned outbound classification, financial reservation, and gateway settlement."""
+"""Secrets/Connectors registry, `OutboundGateway`, MCP rug-pull guard, and Query-First reconcile."""
 
 from __future__ import annotations
 
-import asyncio
-import contextlib
+import hashlib
 import json
-import threading
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final, Literal
+import urllib.parse
+from typing import TYPE_CHECKING
 
-from sourdough.company.validators import (
-    assert_agent_connector_allowed_tx,
-    parse_operation_rules,
-    parse_stored_rate_limit_policy,
-    require_running_worker_tx,
-    scrub_json_value,
+from sourdough.company.runtime import (
+    CompanyRuntime,
+    add_budget_window,
+    assert_company_active,
+    get_company_required,
+    read_budget_window,
+    release_financial_window,
+    row_to_agent,
+    row_to_connector,
+    row_to_external_action,
+    row_to_secret,
+    row_to_work,
+    write_audit,
 )
-from sourdough.domain.clock import format_utc, now_utc_str, utc_month_key
+from sourdough.company.work import append_work_update_tx, record_finding
+from sourdough.domain.clock import utc_month_key, utc_window_key
 from sourdough.domain.errors import (
     ConflictError,
+    ExternalGatewayError,
     ForbiddenError,
     InvariantError,
     NotFoundError,
-    PolicyDeniedError,
-    SourdoughError,
+    RateLimitError,
     ValidationError,
 )
-from sourdough.domain.ids import canonical_json_sha256
+from sourdough.domain.ids import new_id
 from sourdough.domain.policy import (
-    classify_connector_operation,
-    compute_task_idempotency_key,
-    evaluate_commons_quota,
-    evaluate_external_action_policy,
-    has_ascii_ctl,
-    rate_limit_bucket_key,
-    validate_http_allowlist,
+    canonical_json_sha256,
+    classify_external_operation,
+    evaluate_financial_stop,
+    extract_json_pointer_micros,
+    is_connector_allowed_for_agent,
+    match_external_operation_rule,
+    validate_slug,
 )
-from sourdough.platform.egress import McpToolListResult
+from sourdough.domain.scheduling import check_commons_quota
+from sourdough.platform.egress.http_client import dispatch_connector_http
+from sourdough.platform.egress.mcp_client import (
+    McpRugPullError,
+    call_mcp_tool,
+    discover_mcp_tools,
+)
 
 if TYPE_CHECKING:
-    from sourdough.company.company import CompanyService
-    from sourdough.domain.types import ActionRisk, ConnectorKind, StopKind
-    from sourdough.platform.db import ReadSqlTx, SqlTx
-    from sourdough.platform.egress import OutboundGateway, OutboundResponse
+    from collections.abc import Mapping, Sequence
 
-_MAX_CALL_ID_LEN: Final[int] = 128
-_MAX_INT64: Final[int] = (1 << 63) - 1
-
-
-def _extract_dotted_field(obj: object, field_path: str) -> object:
-    cur: object = obj
-    for part in field_path.split("."):
-        if not isinstance(cur, dict) or part not in cur:
-            return None
-        cur = cur[part]
-    return cur
-
-
-def _require_nonneg_int64(val: object, code: str, msg: str) -> int:
-    if isinstance(val, bool) or not isinstance(val, int) or val < 0 or val > _MAX_INT64:
-        raise ValidationError(code, msg)
-    return val
+    from sourdough.domain.types import (
+        ActionRisk,
+        AgentRecord,
+        CompanyRecord,
+        ConnectorKind,
+        ConnectorRecord,
+        ExternalActionRecord,
+        OperationRule,
+        ReconcileProbeStatus,
+        SecretRecord,
+        SecretScope,
+        WorkMode,
+        WorkPriority,
+        WorkRecord,
+    )
+    from sourdough.platform.db import WriteTransaction
 
 
-def resolve_financial_amount(
+def upsert_secret(
+    rt: CompanyRuntime,
     *,
-    action_risk: ActionRisk,
-    amount_field: str | None,
-    payload_obj: object,
-    claimed_amount_micros: int | None,
-) -> int | None:
-    """Resolve and strictly validate int64 `amount_micros` for financial calls."""
-    if action_risk != "financial":
-        return None
-    claimed: int | None = None
-    if claimed_amount_micros is not None:
-        claimed = _require_nonneg_int64(
-            claimed_amount_micros,
-            "financial_amount_required",
-            "claimed_amount_micros must be an int64 in 0..2^63-1.",
-        )
-    if amount_field is not None:
-        extracted = _require_nonneg_int64(
-            _extract_dotted_field(payload_obj, amount_field),
-            "financial_amount_required",
-            f"Financial payload missing valid int64 '{amount_field}'.",
-        )
-        if claimed is not None and claimed != extracted:
-            raise ValidationError(
-                "financial_amount_mismatch", "Claimed amount differs from payload amount."
+    slug: str,
+    scope: SecretScope,
+    plaintext: str,
+) -> SecretRecord:
+    """Create or version-rotate a server-side encrypted secret (`connector` or `llm_provider`)."""
+    clean_slug = validate_slug(slug, label="secret_slug")
+    if not plaintext:
+        raise ValidationError("invalid_secret", "Secret plaintext cannot be empty.")
+    now = rt.now_iso()
+    with rt.db.write_tx() as tx:
+        get_company_required(rt, tx=tx)
+        existing = tx.fetchone("SELECT * FROM secrets WHERE slug = ?", (clean_slug,))
+        if existing is None:
+            sid = new_id("secret")
+            version = 1
+            rt.secret_store.put(sid, version, plaintext)
+            tx.execute(
+                """
+                INSERT INTO secrets
+                  (secret_id, slug, scope, version, status, created_at)
+                VALUES (?, ?, ?, 1, 'active', ?)
+                """,
+                (sid, clean_slug, scope, now),
             )
-        return extracted
-    return _require_nonneg_int64(
-        claimed,
-        "financial_amount_required",
-        "Financial actions require integer amount_micros in 0..2^63-1.",
-    )
-
-
-def current_monthly_financial_committed(tx: SqlTx, company_id: str, month_key: str) -> int:
-    """Read current monthly committed financial micros inside a transaction."""
-    row = tx.fetchone(
-        "SELECT financial_committed_micros FROM budget_windows "
-        "WHERE window_kind = 'company_monthly' AND scope_ref = ? AND window_key = ?",
-        (company_id, month_key),
-    )
-    return int(str(row["financial_committed_micros"])) if row is not None else 0
-
-
-def debit_financial_window(
-    tx: SqlTx, *, company_id: str, month_key: str, amount_micros: int, now: str
-) -> None:
-    """Atomically reserve `amount_micros` in the exact UTC `YYYY-MM` window with int64 guard."""
-    amt = _require_nonneg_int64(
-        amount_micros, "financial_amount_overflow", "amount_micros exceeds int64 range."
-    )
-    cur = current_monthly_financial_committed(tx, company_id, month_key)
-    if cur + amt > _MAX_INT64:
-        raise ValidationError(
-            "financial_amount_overflow", "Monthly financial commitment would overflow int64."
+            ev_type = "secret.created"
+        else:
+            prev = row_to_secret(dict(existing))
+            if prev.scope != scope:
+                raise ConflictError(
+                    "secret_scope_mismatch",
+                    f"Secret {clean_slug!r} already bound to scope {prev.scope!r}.",
+                )
+            sid = prev.secret_id
+            version = prev.version + 1
+            rt.secret_store.put(sid, version, plaintext)
+            tx.execute(
+                """
+                UPDATE secrets
+                SET version = ?, status = 'active', rotated_at = ?, revoked_at = NULL
+                WHERE secret_id = ?
+                """,
+                (version, now, sid),
+            )
+            ev_type = "secret.rotated"
+        write_audit(
+            rt,
+            tx,
+            actor_type="founder",
+            actor_id="founder",
+            event_type=ev_type,
+            resource_type="secret",
+            resource_id=sid,
+            detail={"slug": clean_slug, "scope": scope, "version": version},
         )
-    tx.execute(
-        "INSERT INTO budget_windows (window_kind, scope_ref, window_key, spent_micros, "
-        "financial_committed_micros, updated_at) VALUES ('company_monthly', ?, ?, 0, ?, ?) "
-        "ON CONFLICT(window_kind, scope_ref, window_key) DO UPDATE SET "
-        "financial_committed_micros = financial_committed_micros + "
-        "excluded.financial_committed_micros, updated_at = excluded.updated_at",
-        (company_id, month_key, amt, now),
-    )
+        row = tx.fetchone("SELECT * FROM secrets WHERE secret_id = ?", (sid,))
+    rt.scrubber.register_secret(sid, plaintext)
+    if row is None:
+        raise NotFoundError("secret_not_found", "Upserted secret missing.")
+    return row_to_secret(dict(row))
 
 
-def release_financial_window(
-    tx: SqlTx, *, company_id: str, month_key: str, amount_micros: int, now: str
-) -> None:
-    """Release reserved financial micros strictly from the exact persisted `month_key`."""
-    tx.execute(
-        "UPDATE budget_windows SET financial_committed_micros = "
-        "MAX(0, financial_committed_micros - ?), updated_at = ? "
-        "WHERE window_kind = 'company_monthly' AND scope_ref = ? AND window_key = ?",
-        (amount_micros, now, company_id, month_key),
-    )
-
-
-def current_commons_window_calls(
-    tx: SqlTx, *, connector_id: str, agent_id: str, bucket_key: str
-) -> tuple[int, int]:
-    """Read `(connector_window_calls, agent_window_calls)` for one exact integer quota bucket."""
-    win_row = tx.fetchone(
-        "SELECT call_count FROM budget_windows "
-        "WHERE window_kind = 'connector_window' AND scope_ref = ? AND window_key = ?",
-        (connector_id, bucket_key),
-    )
-    ag_row = tx.fetchone(
-        "SELECT call_count FROM budget_windows "
-        "WHERE window_kind = 'connector_agent_window' AND scope_ref = ? AND window_key = ?",
-        (f"{connector_id}:{agent_id}", bucket_key),
-    )
-    return (
-        int(str(win_row["call_count"])) if win_row is not None else 0,
-        int(str(ag_row["call_count"])) if ag_row is not None else 0,
-    )
-
-
-def debit_commons_quota_window(
-    tx: SqlTx, *, connector_id: str, agent_id: str, bucket_key: str, now: str
-) -> None:
-    """Atomically increment connector and per-agent commons call counts for one bucket."""
-    for kind, scope_ref in (
-        ("connector_window", connector_id),
-        ("connector_agent_window", f"{connector_id}:{agent_id}"),
-    ):
+def revoke_secret(rt: CompanyRuntime, secret_id: str) -> SecretRecord:
+    """Immediately delete ciphertext from `SecretStore` while keeping scrubber drain active."""
+    now = rt.now_iso()
+    with rt.db.write_tx() as tx:
+        row = tx.fetchone("SELECT * FROM secrets WHERE secret_id = ?", (secret_id,))
+        if row is None:
+            raise NotFoundError("secret_not_found", f"Secret {secret_id!r} not found.")
         tx.execute(
-            "INSERT INTO budget_windows (window_kind, scope_ref, window_key, spent_micros, "
-            "financial_committed_micros, call_count, updated_at) "
-            "VALUES (?, ?, ?, 0, 0, 1, ?) "
-            "ON CONFLICT(window_kind, scope_ref, window_key) DO UPDATE SET "
-            "call_count = call_count + 1, updated_at = excluded.updated_at",
-            (kind, scope_ref, bucket_key, now),
+            "UPDATE secrets SET status = 'revoked', revoked_at = ? WHERE secret_id = ?",
+            (now, secret_id),
         )
+        write_audit(
+            rt,
+            tx,
+            actor_type="founder",
+            actor_id="founder",
+            event_type="secret.revoked",
+            resource_type="secret",
+            resource_id=secret_id,
+        )
+        updated = tx.fetchone("SELECT * FROM secrets WHERE secret_id = ?", (secret_id,))
+    rt.secret_store.delete(secret_id)
+    rt.scrubber.revoke_secret(secret_id)
+    if updated is None:
+        raise NotFoundError("secret_not_found", f"Secret {secret_id!r} missing.")
+    return row_to_secret(dict(updated))
 
 
-def enforce_and_debit_commons_quota_tx(
-    tx: SqlTx,
+def list_secrets(rt: CompanyRuntime) -> tuple[SecretRecord, ...]:
+    """List server-side secret metadata (never returning plaintext)."""
+    rows = rt.db.fetchall("SELECT * FROM secrets ORDER BY slug LIMIT 200")
+    return tuple(row_to_secret(dict(r)) for r in rows)
+
+
+def _validate_connector_secret_scope(
+    tx_secret_row: Mapping[str, object] | None, *, label: str
+) -> str | None:
+    if tx_secret_row is None:
+        return None
+    sec = row_to_secret(tx_secret_row)
+    if sec.scope != "connector":
+        raise ForbiddenError(
+            "secret_scope_violation",
+            f"Connector {label} must reference a scope='connector' secret (got {sec.scope!r}).",
+        )
+    if sec.status != "active":
+        raise ConflictError("secret_revoked", f"Secret {sec.slug!r} is revoked.")
+    return sec.secret_id
+
+
+def create_connector(
+    rt: CompanyRuntime,
     *,
-    connector: Mapping[str, object],
+    slug: str,
+    kind: ConnectorKind,
+    base_url: str,
+    allowed_hosts: Sequence[str] = (),
+    allowed_methods: Sequence[str] = (),
+    allowed_paths: Sequence[str] = (),
+    allowed_tools: Sequence[str] = (),
+    pinned_tools_sha256: str | None = None,
+    operation_rules: Sequence[Mapping[str, object]] = (),
+    reconcile_rules: Sequence[Mapping[str, object]] = (),
+    rate_limit_policy: Mapping[str, object] | None = None,
+    secret_slug: str | None = None,
+    webhook_secret_slug: str | None = None,
+    auth_injection: Mapping[str, object] | None = None,
+) -> ConnectorRecord:
+    """Register an external HTTP or MCP connector with strict scope & allowlist validation."""
+    clean_slug = validate_slug(slug, label="connector_slug")
+    parsed = urllib.parse.urlsplit(base_url)
+    hosts = list(allowed_hosts) or ([parsed.hostname] if parsed.hostname else [])
+    if not hosts:
+        raise ValidationError("invalid_base_url", f"Cannot extract host from {base_url!r}.")
+    cid = new_id("connector")
+    now = rt.now_iso()
+    with rt.db.write_tx() as tx:
+        get_company_required(rt, tx=tx)
+        sec_id = None
+        if secret_slug is not None:
+            s_row = tx.fetchone("SELECT * FROM secrets WHERE slug = ?", (secret_slug,))
+            if s_row is None:
+                raise NotFoundError("secret_not_found", f"Secret {secret_slug!r} not found.")
+            sec_id = _validate_connector_secret_scope(dict(s_row), label="secret")
+        wh_sec_id = None
+        if webhook_secret_slug is not None:
+            w_row = tx.fetchone("SELECT * FROM secrets WHERE slug = ?", (webhook_secret_slug,))
+            if w_row is None:
+                raise NotFoundError(
+                    "secret_not_found", f"Secret {webhook_secret_slug!r} not found."
+                )
+            wh_sec_id = _validate_connector_secret_scope(dict(w_row), label="webhook_secret")
+        tx.execute(
+            """
+            INSERT INTO connectors (
+              connector_id, slug, kind, base_url, allowed_hosts_json, allowed_methods_json,
+              allowed_paths_json, allowed_tools_json, pinned_tools_sha256, operation_rules_json,
+              reconcile_rules_json, rate_limit_policy_json, secret_id, webhook_secret_id,
+              auth_injection_json, enabled, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            """,
+            (
+                cid,
+                clean_slug,
+                kind,
+                base_url,
+                json.dumps(hosts),
+                json.dumps(list(allowed_methods)),
+                json.dumps(list(allowed_paths)),
+                json.dumps(list(allowed_tools)),
+                pinned_tools_sha256,
+                json.dumps([dict(r) for r in operation_rules]),
+                json.dumps([dict(r) for r in reconcile_rules]),
+                json.dumps(dict(rate_limit_policy)) if rate_limit_policy is not None else None,
+                sec_id,
+                wh_sec_id,
+                json.dumps(dict(auth_injection)) if auth_injection is not None else None,
+                now,
+                now,
+            ),
+        )
+        write_audit(
+            rt,
+            tx,
+            actor_type="founder",
+            actor_id="founder",
+            event_type="connector.created",
+            resource_type="connector",
+            resource_id=cid,
+            detail={"slug": clean_slug, "kind": kind, "pinned": bool(pinned_tools_sha256)},
+        )
+        row = tx.fetchone("SELECT * FROM connectors WHERE connector_id = ?", (cid,))
+    if row is None:
+        raise NotFoundError("connector_not_found", "Inserted connector missing.")
+    return row_to_connector(dict(row))
+
+
+def update_connector(
+    rt: CompanyRuntime,
+    connector_id: str,
+    *,
+    enabled: bool | None = None,
+    pinned_tools_sha256: str | None = None,
+) -> ConnectorRecord:
+    """Enable/disable a connector or re-pin its `pinned_tools_sha256` after founder audit."""
+    now = rt.now_iso()
+    with rt.db.write_tx() as tx:
+        row = tx.fetchone("SELECT * FROM connectors WHERE connector_id = ?", (connector_id,))
+        if row is None:
+            raise NotFoundError("connector_not_found", f"Connector {connector_id!r} not found.")
+        cur = row_to_connector(dict(row))
+        new_en = cur.enabled if enabled is None else enabled
+        new_pin = cur.pinned_tools_sha256 if pinned_tools_sha256 is None else pinned_tools_sha256
+        tx.execute(
+            """
+            UPDATE connectors
+            SET enabled = ?, pinned_tools_sha256 = ?, updated_at = ?
+            WHERE connector_id = ?
+            """,
+            (1 if new_en else 0, new_pin, now, connector_id),
+        )
+        write_audit(
+            rt,
+            tx,
+            actor_type="founder",
+            actor_id="founder",
+            event_type="connector.updated",
+            resource_type="connector",
+            resource_id=connector_id,
+            detail={"enabled": new_en, "pinned_tools_sha256": new_pin},
+        )
+        updated = tx.fetchone("SELECT * FROM connectors WHERE connector_id = ?", (connector_id,))
+    if updated is None:
+        raise NotFoundError("connector_not_found", f"Connector {connector_id!r} missing.")
+    return row_to_connector(dict(updated))
+
+
+def list_connectors(rt: CompanyRuntime) -> tuple[ConnectorRecord, ...]:
+    """List all registered connectors."""
+    rows = rt.db.fetchall("SELECT * FROM connectors ORDER BY slug LIMIT 200")
+    return tuple(row_to_connector(dict(r)) for r in rows)
+
+
+def list_external_actions(
+    rt: CompanyRuntime, *, status: str | None = None, limit: int = 100
+) -> tuple[ExternalActionRecord, ...]:
+    """List recent external actions optionally filtered by status."""
+    bounded = max(1, min(limit, 500))
+    if status is not None:
+        rows = rt.db.fetchall(
+            "SELECT * FROM external_actions WHERE status = ? ORDER BY created_at DESC LIMIT ?",
+            (status, bounded),
+        )
+    else:
+        rows = rt.db.fetchall(
+            "SELECT * FROM external_actions ORDER BY created_at DESC LIMIT ?", (bounded,)
+        )
+    return tuple(row_to_external_action(dict(r)) for r in rows)
+
+
+def _load_connector_secret(rt: CompanyRuntime, connector: ConnectorRecord) -> str | None:
+    if connector.secret_id is None:
+        return None
+    row = rt.db.fetchone("SELECT * FROM secrets WHERE secret_id = ?", (connector.secret_id,))
+    if row is None:
+        raise ForbiddenError("connector_secret_missing", "Connector secret record missing.")
+    sec = row_to_secret(dict(row))
+    if sec.scope != "connector" or sec.status != "active":
+        raise ForbiddenError("connector_secret_invalid", "Connector secret revoked or wrong scope.")
+    return rt.secret_store.get(sec.secret_id, version=sec.version)
+
+
+async def discover_visible_mcp_tools(
+    rt: CompanyRuntime,
+    *,
     agent_id: str,
-    task_priority: int,
-    epoch_seconds: int,
-    now: str,
-    allow_override: bool = False,
-) -> None:
-    """Enforce (unless founder override) and atomically debit connector commons quota."""
-    rate_limit = parse_stored_rate_limit_policy(str(connector.get("rate_limit_policy_json", "{}")))
-    if rate_limit is None:
-        return
-    connector_id = str(connector["connector_id"])
-    bucket_key = rate_limit_bucket_key(epoch_seconds, rate_limit.window_seconds)
-    if not allow_override:
-        win_calls, ag_calls = current_commons_window_calls(
-            tx, connector_id=connector_id, agent_id=agent_id, bucket_key=bucket_key
-        )
-        quota_ev = evaluate_commons_quota(
-            priority=task_priority,
-            window_calls=win_calls,
-            agent_window_calls=ag_calls,
-            rate_limit=rate_limit,
-        )
-        if not quota_ev.allowed:
-            raise PolicyDeniedError(quota_ev.code, quota_ev.reason)
-    debit_commons_quota_window(
-        tx, connector_id=connector_id, agent_id=agent_id, bucket_key=bucket_key, now=now
-    )
+    mode: WorkMode = "execute",
+) -> list[dict[str, object]]:
+    """Discover allowlisted `ext__<connector>__<tool>` descriptors respecting mode containment."""
+    ag_row = rt.db.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
+    if ag_row is None:
+        return []
+    agent = row_to_agent(dict(ag_row))
+    company = get_company_required(rt)
+    rows = rt.db.fetchall("SELECT * FROM connectors WHERE kind = 'mcp' AND enabled = 1")
+    tools_out: list[dict[str, object]] = []
+    for row in rows:
+        conn = row_to_connector(dict(row))
+        if not is_connector_allowed_for_agent(conn.slug, agent.allowed_connectors):
+            continue
+        if mode == "audit" and conn.slug not in company.policy.audit_allowed_read_connectors:
+            continue
+        try:
+            secret = _load_connector_secret(rt, conn)
+            disc = await discover_mcp_tools(
+                conn,
+                secret_plaintext=secret,
+                ssrf_policy=rt.ssrf_policy,
+                scrubber=rt.scrubber,
+            )
+        except McpRugPullError as exc:
+            record_finding(
+                rt,
+                severity="critical",
+                title=f"MCP tool definition drift blocked: {conn.slug}",
+                summary=exc.message,
+                evidence=dict(exc.detail),
+                dedup_key=f"mcp_rug_pull:{conn.connector_id}",
+            )
+            continue
+        except ExternalGatewayError, ForbiddenError, ValidationError:
+            continue
+        for t in disc.tools:
+            if mode in {"audit", "isolated_research"}:
+                risk, _ = classify_external_operation(
+                    "MCP", t.name, conn.operation_rules, is_mcp=True
+                )
+                if risk != "read":
+                    continue
+            tools_out.append(
+                {
+                    "name": f"ext__{conn.slug}__{t.name}",
+                    "description": t.description,
+                    "inputSchema": t.input_schema,
+                }
+            )
+    return tools_out
 
 
-def unblock_task_if_no_open_proposals_tx(tx: SqlTx, *, task_id: str, now: str) -> bool:
-    """Transition `blocked_proposal -> queued` ONLY when zero pending proposals/fulfillments."""
-    open_cnt = tx.fetch_int(
-        "SELECT COUNT(*) FROM proposals WHERE task_id = ? "
-        "AND (status = 'pending' OR fulfillment_status = 'pending')",
-        (task_id,),
-    )
-    if open_cnt > 0:
-        return False
-    cur = tx.execute(
-        "UPDATE tasks SET status = 'queued', updated_at = ? "
-        "WHERE task_id = ? AND status = 'blocked_proposal'",
-        (now, task_id),
-    )
-    return cur.rowcount == 1
+def _compute_idempotency_key(work_id: str, connector_id: str, client_call_id: str) -> str:
+    raw = f"{work_id}:{connector_id}:{client_call_id}".encode()
+    return hashlib.sha256(raw).hexdigest()
 
 
-def assert_no_unknown_blocking_actions_tx(
-    tx: SqlTx, *, task_id: str, connector_id: str, action_risk: str
-) -> None:
-    """Block financial/write dispatch while an `unknown` reconciliation remains unresolved."""
-    if action_risk == "financial" and tx.fetchone(
-        "SELECT 1 FROM external_actions "
-        "WHERE connector_id = ? AND action_risk = 'financial' AND status = 'unknown' LIMIT 1",
-        (connector_id,),
-    ):
-        raise ConflictError("unknown_action_pending", "Reconcile unknown financial first.")
-    if action_risk in {"external_write", "financial"} and tx.fetchone(
-        "SELECT 1 FROM external_actions "
-        "WHERE task_id = ? AND connector_id = ? AND status = 'unknown' LIMIT 1",
-        (task_id, connector_id),
-    ):
-        raise ConflictError("unknown_action_pending", "Reconcile unknown action first.")
-
-
-def upsert_unknown_reconciliation_proposal_tx(
-    company: CompanyService,
-    tx: SqlTx,
+def _create_held_action_proposal_tx(
     *,
-    action_row: Mapping[str, object],
-    reason: str,
-    now: str,
-) -> str:
-    """Idempotently ensure one pending `unresolvable_deadlock` proposal and block the task."""
-    ext_id = str(action_row["external_action_id"])
-    task_id = str(action_row["task_id"])
-    tx.execute(
-        "UPDATE tasks SET status = 'blocked_proposal', updated_at = ? "
-        "WHERE task_id = ? AND status NOT IN ('done', 'failed', 'cancelled')",
-        (now, task_id),
-    )
-    existing = tx.fetchone(
-        "SELECT proposal_id FROM proposals WHERE external_action_id = ? AND status = 'pending'",
-        (ext_id,),
-    )
-    if existing is not None:
-        return str(existing["proposal_id"])
-    prop_id = company.ids.new_id("proposal")
-    agent_id = str(action_row["agent_id"])
-    session_id = str(action_row["session_id"]) if action_row["session_id"] else None
-    clean_reason = company.scrubber.scrub_text(reason)
-    clean_title = company.scrubber.scrub_text(
-        f"Reconcile unknown action ({action_row['method']} {action_row['path']})"
-    )
-    raw_payload: dict[str, object] = {
-        "external_action_id": ext_id,
-        "connector_id": action_row["connector_id"],
-        "action_risk": action_row["action_risk"],
-        "amount_micros": action_row["amount_micros"],
-        "method": action_row["method"],
-        "path": action_row["path"],
-        "budget_window_key": action_row["budget_window_key"],
-        "reason": clean_reason,
+    tx_conn_slug: str,
+    action: ExternalActionRecord,
+    stop_kind: str,
+) -> tuple[str, str]:
+    payload = {
+        "external_action_id": action.external_action_id,
+        "connector_slug": tx_conn_slug,
+        "action_risk": action.action_risk,
+        "amount_micros": action.amount_micros,
+        "method": action.method,
+        "path": action.path,
+        "request_sha256": action.request_sha256,
+        "stop_kind": stop_kind,
     }
-    scrubbed = scrub_json_value(company.scrubber, raw_payload)
-    payload = scrubbed if isinstance(scrubbed, dict) else raw_payload
+    return canonical_json_sha256(payload), json.dumps(payload, sort_keys=True)
+
+
+def _fetch_action_required(tx: WriteTransaction, action_id: str) -> ExternalActionRecord:
+    row = tx.fetchone("SELECT * FROM external_actions WHERE external_action_id = ?", (action_id,))
+    if row is None:
+        raise InvariantError("external_action_missing", f"External action {action_id!r} missing.")
+    return row_to_external_action(dict(row))
+
+
+def _load_call_context_tx(
+    rt: CompanyRuntime,
+    tx: WriteTransaction,
+    *,
+    work_id: str,
+    agent_id: str,
+    connector_slug: str,
+    method: str,
+    path: str,
+    is_mcp_tool: bool,
+) -> tuple[
+    CompanyRecord,
+    WorkRecord,
+    AgentRecord,
+    ConnectorRecord,
+    ActionRisk,
+    bool,
+    OperationRule | None,
+]:
+    company = assert_company_active(rt, tx=tx)
+    w_row = tx.fetchone("SELECT * FROM work WHERE work_id = ?", (work_id,))
+    a_row = tx.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
+    c_row = tx.fetchone(
+        "SELECT * FROM connectors WHERE slug = ? AND enabled = 1", (connector_slug,)
+    )
+    if w_row is None:
+        raise NotFoundError("work_not_found", f"Work {work_id!r} not found.")
+    if a_row is None:
+        raise NotFoundError("agent_not_found", f"Agent {agent_id!r} not found.")
+    if c_row is None:
+        raise NotFoundError("connector_not_found", f"Enabled connector {connector_slug!r} missing.")
+    work = row_to_work(dict(w_row))
+    agent = row_to_agent(dict(a_row))
+    connector = row_to_connector(dict(c_row))
+    if not is_connector_allowed_for_agent(connector.slug, agent.allowed_connectors):
+        raise ForbiddenError(
+            "connector_not_permitted_for_agent",
+            f"Agent {agent.slug!r} is not allowed to call connector {connector.slug!r}.",
+        )
+    matched_rule = match_external_operation_rule(
+        method, path, connector.operation_rules, is_mcp=is_mcp_tool
+    )
+    action_risk, req_approval = classify_external_operation(
+        method, path, connector.operation_rules, is_mcp=is_mcp_tool
+    )
+    if work.mode == "audit":
+        if action_risk != "read":
+            raise ForbiddenError(
+                "audit_external_write_forbidden",
+                "Clean-room audit mode permits policy-allowlisted read calls only.",
+            )
+        if connector.slug not in company.policy.audit_allowed_read_connectors:
+            raise ForbiddenError(
+                "audit_connector_not_allowlisted",
+                f"Connector {connector.slug!r} is not allowlisted for audit reads.",
+            )
+    elif work.mode == "isolated_research" and action_risk != "read":
+        raise ForbiddenError(
+            "isolated_research_write_forbidden",
+            "Isolated research mode permits read-only external calls only.",
+        )
+    return company, work, agent, connector, action_risk, req_approval, matched_rule
+
+
+def _hold_external_action_tx(
+    rt: CompanyRuntime,
+    tx: WriteTransaction,
+    *,
+    action_id: str,
+    idem_key: str,
+    work_id: str,
+    run_id: str,
+    agent_id: str,
+    connector: ConnectorRecord,
+    action_risk: ActionRisk,
+    amount_micros: int | None,
+    method: str,
+    path: str,
+    request_sha: str,
+    request_json: str,
+    stop_kind: str,
+    now: str,
+) -> ExternalActionRecord:
     tx.execute(
-        "INSERT INTO proposals (proposal_id, task_id, session_id, agent_id, external_action_id, "
-        "stop_kind, action_kind, title, summary, base_main_sha, payload_sha256, payload_json, "
-        "status, resolution_note, fulfillment_status, created_at, resolved_at) "
-        "VALUES (?, ?, ?, ?, ?, 'unresolvable_deadlock', 'external_action', ?, ?, NULL, ?, ?, "
-        "'pending', '', 'none', ?, NULL)",
+        """
+        INSERT INTO external_actions (
+          external_action_id, idempotency_key, work_id, run_id, agent_id, connector_id,
+          action_risk, amount_micros, budget_window_key, budget_reserved, method, path,
+          request_sha256, request_json, status, reconcile_probe_status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, 'held', 'none', ?, ?)
+        """,
         (
-            prop_id,
-            task_id,
-            session_id,
+            action_id,
+            idem_key,
+            work_id,
+            run_id,
             agent_id,
-            ext_id,
-            clean_title,
-            clean_reason,
-            canonical_json_sha256(payload),
-            json.dumps(payload, sort_keys=True),
+            connector.connector_id,
+            action_risk,
+            amount_micros,
+            method.upper(),
+            path,
+            request_sha,
+            request_json,
+            now,
             now,
         ),
     )
-    company.record_audit(
+    held_action = _fetch_action_required(tx, action_id)
+    p_sha, p_json = _create_held_action_proposal_tx(
+        tx_conn_slug=connector.slug, action=held_action, stop_kind=stop_kind
+    )
+    pid = new_id("proposal")
+    tx.execute(
+        """
+        INSERT INTO proposals (
+          proposal_id, work_id, run_id, agent_id, external_action_id, stop_kind,
+          action_kind, title, summary, payload_sha256, payload_json, status,
+          fulfillment_status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, 'external_action', ?, ?, ?, ?, 'pending', 'none', ?)
+        """,
+        (
+            pid,
+            work_id,
+            run_id,
+            agent_id,
+            action_id,
+            stop_kind,
+            f"Approve {connector.slug} {method.upper()} {path}",
+            f"Held {action_risk} action requiring founder approval.",
+            p_sha,
+            p_json,
+            now,
+        ),
+    )
+    tx.execute(
+        """
+        UPDATE work SET status = 'blocked', lease_until = NULL, updated_at = ?
+        WHERE work_id = ?
+        """,
+        (now, work_id),
+    )
+    write_audit(
+        rt,
         tx,
         actor_type="system",
-        actor_id="proposals",
-        event_type="proposal.reconciliation_created",
-        resource_type="proposal",
-        resource_id=prop_id,
-        detail={"external_action_id": ext_id, "task_id": task_id},
+        actor_id="outbound_gateway",
+        event_type="external_action.held",
+        resource_type="external_action",
+        resource_id=action_id,
+        detail={"proposal_id": pid, "stop_kind": stop_kind},
     )
-    return prop_id
+    return held_action
 
 
-def _validate_http_connector_allowlist(
-    *, conn: Mapping[str, object], method: str, path: str
-) -> tuple[str, str]:
-    allowed_methods = [str(m) for m in json.loads(str(conn["allowed_methods_json"]))]
-    allowed_paths = [str(p) for p in json.loads(str(conn["allowed_paths_json"])) if str(p).strip()]
-    upper_method, _, _ = validate_http_allowlist(
-        method=method,
-        req_path=path,
-        allowed_methods=allowed_methods,
-        allowed_paths=allowed_paths,
+def _charge_commons_quota_tx(
+    rt: CompanyRuntime,
+    tx: WriteTransaction,
+    *,
+    connector: ConnectorRecord,
+    agent_id: str,
+    priority: WorkPriority,
+    founder_override: bool,
+) -> None:
+    if connector.rate_limit_policy is None:
+        return
+    rl = connector.rate_limit_policy
+    w_key = utc_window_key(rt.clock.now(), rl.window_seconds)
+    _, _, conn_calls = read_budget_window(
+        tx,
+        window_kind="connector_window",
+        scope_ref=connector.connector_id,
+        window_key=w_key,
     )
-    return upper_method, path.strip()
+    _, _, ag_calls = read_budget_window(
+        tx,
+        window_kind="connector_agent_window",
+        scope_ref=f"{connector.connector_id}:{agent_id}",
+        window_key=w_key,
+    )
+    ok_rl, rl_reason = check_commons_quota(
+        connector_calls=conn_calls,
+        agent_calls=ag_calls,
+        priority=priority,
+        policy=rl,
+        founder_override=founder_override,
+    )
+    if not ok_rl:
+        raise RateLimitError(rl_reason, f"Connector quota denied: {rl_reason}")
+    add_budget_window(
+        rt,
+        tx,
+        window_kind="connector_window",
+        scope_ref=connector.connector_id,
+        window_key=w_key,
+        call_delta=1,
+    )
+    add_budget_window(
+        rt,
+        tx,
+        window_kind="connector_agent_window",
+        scope_ref=f"{connector.connector_id}:{agent_id}",
+        window_key=w_key,
+        call_delta=1,
+    )
 
 
-class OutboundExecutor:
-    """Server-owned outbound classification, reservation, dispatch, and 0ms Pause cancellation."""
-
-    def __init__(self, *, company: CompanyService, egress: OutboundGateway) -> None:
-        """Bind `CompanyService` and `OutboundGateway` and register async pause kill hook."""
-        self._company = company
-        self._egress = egress
-        self._lock = threading.Lock()
-        self._inflight: dict[asyncio.Task[object], asyncio.Event] = {}
-        self._company.register_pause_hook(self.cancel_and_drain_inflight_egress)
-
-    async def cancel_and_drain_inflight_egress(self) -> int:
-        """Cancel active outbound gateway tasks and await fail-closed settlement (`0ms` Pause)."""
-        with self._lock:
-            entries = list(self._inflight.items())
-        cancelled = 0
-        for task, _ in entries:
-            if not task.done():
-                task.cancel()
-                cancelled += 1
-        if entries:
-            async with asyncio.timeout(5.0):
-                await asyncio.gather(*(ev.wait() for _, ev in entries), return_exceptions=True)
-        return cancelled
-
-    def load_active_connector_secret(self, tx: ReadSqlTx, secret_id: object) -> str | None:
-        """Load active `scope='connector'` plaintext from `SecretStore` and register scrubber."""
-        if not secret_id:
-            return None
-        sid = str(secret_id)
-        sec = tx.fetchone("SELECT scope, status FROM secrets WHERE secret_id = ?", (sid,))
-        if sec is None or sec["scope"] != "connector" or sec["status"] != "active":
-            raise ForbiddenError("connector_secret_inactive", "Connector secret inactive/revoked.")
-        val = self._company.secret_store.get(sid)
-        self._company.scrubber.register(val)
-        return val
-
-    async def list_connector_mcp_tools(
-        self, connector: Mapping[str, object]
-    ) -> McpToolListResult | None:
-        """Discover allowlisted upstream tools for one enabled `kind='mcp'` connector."""
-        if str(connector.get("kind")) != "mcp":
-            return None
-        allowed_tools = tuple(str(t) for t in json.loads(str(connector["allowed_tools_json"])))
-        if not allowed_tools:
-            return None
-        secret_value: str | None = None
-        if connector.get("secret_id"):
-            with self._company.db.read_tx() as tx:
-                secret_value = self.load_active_connector_secret(tx, connector["secret_id"])
-        allowed_hosts = tuple(str(h) for h in json.loads(str(connector["allowed_hosts_json"])))
-        auth_cfg = json.loads(str(connector.get("auth_injection_json") or "{}")) or None
-        done_ev = asyncio.Event()
-        disc_task: asyncio.Task[object] = asyncio.create_task(
-            self._egress.list_mcp_tools(
-                base_url=str(connector["base_url"]),
-                allowed_hosts=allowed_hosts,
-                allowed_tools=allowed_tools,
-                secret_value=secret_value,
-                auth_injection=auth_cfg,
-            )
+def _admit_new_action_tx(
+    rt: CompanyRuntime,
+    tx: WriteTransaction,
+    *,
+    company: CompanyRecord,
+    work: WorkRecord,
+    agent_id: str,
+    run_id: str,
+    connector: ConnectorRecord,
+    idem_key: str,
+    action_risk: ActionRisk,
+    req_approval: bool,
+    method: str,
+    path: str,
+    amount_micros: int | None,
+    request_sha: str,
+    request_json: str,
+    founder_override: bool,
+    now: str,
+) -> tuple[ExternalActionRecord, bool]:
+    if action_risk != "read":
+        unk = tx.fetchone(
+            """
+            SELECT external_action_id FROM external_actions
+            WHERE work_id = ? AND connector_id = ? AND status = 'unknown' LIMIT 1
+            """,
+            (work.work_id, connector.connector_id),
         )
-        with self._lock:
-            self._inflight[disc_task] = done_ev
-        try:
-            with self._company.db.read_tx() as tx:
-                self._company.require_active_company(tx)
-            res = await disc_task
-            return res if isinstance(res, McpToolListResult) else None
-        except asyncio.CancelledError:
-            disc_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, SourdoughError, OSError, ValueError):
-                await disc_task
-            raise
-        finally:
-            if not disc_task.done():
-                disc_task.cancel()
-                with contextlib.suppress(
-                    asyncio.CancelledError, SourdoughError, OSError, ValueError
-                ):
-                    await disc_task
-            done_ev.set()
-            with self._lock:
-                self._inflight.pop(disc_task, None)
-
-    async def dispatch_via_gateway(
-        self,
-        *,
-        connector: Mapping[str, object],
-        method: str,
-        path: str,
-        tool_name: str | None,
-        body: object | None,
-        arguments: Mapping[str, object] | None,
-        secret_value: str | None,
-    ) -> OutboundResponse:
-        """Dispatch one validated HTTP or MCP connector call via `OutboundGateway`."""
-        allowed_hosts = tuple(json.loads(str(connector["allowed_hosts_json"])))
-        auth_cfg = json.loads(str(connector["auth_injection_json"])) or None
-        if str(connector["kind"]) == "mcp":
-            if not tool_name or not tool_name.strip():
-                raise ValidationError("invalid_mcp_call", "MCP connector call requires tool_name.")
-            return await self._egress.dispatch_mcp_tool(
-                base_url=str(connector["base_url"]),
-                tool_name=tool_name.strip(),
-                arguments=dict(arguments or {}),
-                allowed_hosts=allowed_hosts,
-                allowed_tools=tuple(json.loads(str(connector["allowed_tools_json"]))),
-                secret_value=secret_value,
-                auth_injection=auth_cfg,
+        if unk is not None:
+            raise ConflictError(
+                "unknown_action_pending",
+                f"Reconcile pending unknown action {unk['external_action_id']} first.",
             )
-        return await self._egress.dispatch_http(
-            base_url=str(connector["base_url"]),
+    month_key = utc_month_key(rt.clock.now())
+    _, monthly_committed, _ = read_budget_window(
+        tx,
+        window_kind="company_monthly",
+        scope_ref=company.company_id,
+        window_key=month_key,
+    )
+    stop_kind = (
+        None
+        if founder_override
+        else evaluate_financial_stop(
+            action_risk=action_risk,
+            requires_approval=req_approval,
+            amount_micros=amount_micros,
+            monthly_committed_micros=monthly_committed,
+            policy=company.policy,
+        )
+    )
+    action_id = new_id("external_action")
+    if stop_kind is not None:
+        held = _hold_external_action_tx(
+            rt,
+            tx,
+            action_id=action_id,
+            idem_key=idem_key,
+            work_id=work.work_id,
+            run_id=run_id,
+            agent_id=agent_id,
+            connector=connector,
+            action_risk=action_risk,
+            amount_micros=amount_micros,
             method=method,
             path=path,
-            allowed_hosts=allowed_hosts,
-            allowed_methods=tuple(json.loads(str(connector["allowed_methods_json"]))),
-            allowed_paths=tuple(json.loads(str(connector["allowed_paths_json"]))),
-            body=body,
-            secret_value=secret_value,
-            auth_injection=auth_cfg,
+            request_sha=request_sha,
+            request_json=request_json,
+            stop_kind=stop_kind,
+            now=now,
         )
+        return held, False
 
-    def _apply_settlement_update_tx(
-        self,
-        tx: SqlTx,
-        *,
-        company_id: str,
-        row: Mapping[str, object],
-        outcome: Literal["succeeded", "failed", "unknown"],
-        status_code: int | None,
-        sum_json: str,
-        now: str,
-    ) -> None:
-        ext_id = str(row["external_action_id"])
-        release_budget = outcome == "failed" and int(str(row["budget_reserved"])) == 1
-        sql = (
-            "UPDATE external_actions SET status = ?, budget_reserved = 0, "
-            "response_status = ?, response_summary_json = ?, updated_at = ? "
-            "WHERE external_action_id = ? AND status = 'executing'"
-            if release_budget
-            else "UPDATE external_actions SET status = ?, response_status = ?, "
-            "response_summary_json = ?, updated_at = ? "
-            "WHERE external_action_id = ? AND status = 'executing'"
-        )
-        cur = tx.execute(sql, (outcome, status_code, sum_json, now, ext_id))
-        if cur.rowcount != 1:
-            raise ConflictError("action_not_executing", "Action settled concurrently.")
-        if release_budget and row["budget_window_key"] and row["amount_micros"] is not None:
-            release_financial_window(
-                tx,
-                company_id=company_id,
-                month_key=str(row["budget_window_key"]),
-                amount_micros=int(str(row["amount_micros"])),
-                now=now,
-            )
-
-    def settle_dispatched_action(
-        self,
-        *,
-        company_id: str,
-        ext_id: str,
-        outcome: Literal["succeeded", "failed", "unknown"],
-        status_code: int | None,
-        summary_dict: Mapping[str, object],
-        proposal_id_to_close: str | None = None,
-        append_task_note: bool = False,
-    ) -> dict[str, object]:
-        """Atomically settle one `executing` action, release budget on fail, or open reconcile."""
-        now = now_utc_str(self._company.clock)
-        scrubbed_sum = scrub_json_value(self._company.scrubber, dict(summary_dict))
-        sum_json = json.dumps(scrubbed_sum, sort_keys=True)
-        reconcile_prop_id: str | None = None
-        with self._company.db.write_tx() as tx:
-            row = tx.fetchone(
-                "SELECT * FROM external_actions WHERE external_action_id = ?", (ext_id,)
-            )
-            if row is None:
-                raise InvariantError("missing_external_action", f"Missing action {ext_id}.")
-            if str(row["status"]) != "executing":
-                raise ConflictError(
-                    "action_not_executing", f"External action {ext_id} is {row['status']!r}."
-                )
-            task_id = str(row["task_id"])
-            self._apply_settlement_update_tx(
-                tx,
-                company_id=company_id,
-                row=row,
-                outcome=outcome,
-                status_code=status_code,
-                sum_json=sum_json,
-                now=now,
-            )
-            if proposal_id_to_close is not None:
-                tx.execute(
-                    "UPDATE proposals SET fulfillment_status = ? "
-                    "WHERE proposal_id = ? AND fulfillment_status = 'pending'",
-                    ("completed" if outcome == "succeeded" else "failed", proposal_id_to_close),
-                )
-            if outcome == "unknown":
-                reason = str(summary_dict.get("error_code") or "Upstream outcome ambiguous.")
-                reconcile_prop_id = upsert_unknown_reconciliation_proposal_tx(
-                    self._company, tx, action_row=row, reason=reason, now=now
-                )
-            elif append_task_note:
-                note = f"Approved action {ext_id} {outcome} (http={status_code}): {sum_json[:400]}"
-                self._company.append_task_update(tx, task_id=task_id, source="proposal", text=note)
-                unblock_task_if_no_open_proposals_tx(tx, task_id=task_id, now=now)
-            self._company.record_audit(
-                tx,
-                actor_type="system",
-                actor_id="egress",
-                event_type=f"external_action.{outcome}",
-                resource_type="external_action",
-                resource_id=ext_id,
-                detail={"status_code": status_code, "reconcile_proposal_id": reconcile_prop_id},
-            )
-        if reconcile_prop_id is not None:
-            self._company.emit_event(
-                "proposal.created",
-                {"proposal_id": reconcile_prop_id, "external_action_id": ext_id},
-            )
-        return {
-            "status": outcome,
-            "external_action_id": ext_id,
-            "status_code": status_code,
-            "response_summary": scrubbed_sum,
-            "reconcile_proposal_id": reconcile_prop_id,
-        }
-
-    def _validate_caller_and_connector(
-        self,
-        tx: SqlTx,
-        *,
-        session_id: str,
-        task_id: str,
-        agent_id: str,
-        connector_slug: str,
-        clean_tool: str | None,
-        method: str,
-        path: str,
-    ) -> tuple[dict[str, object], str, str, int]:
-        task = require_running_worker_tx(
+    _charge_commons_quota_tx(
+        rt,
+        tx,
+        connector=connector,
+        agent_id=agent_id,
+        priority=work.priority,
+        founder_override=founder_override,
+    )
+    budget_win = month_key if action_risk == "financial" else None
+    budget_res = 1 if (action_risk == "financial" and (amount_micros or 0) > 0) else 0
+    if budget_res and budget_win is not None and amount_micros is not None:
+        add_budget_window(
+            rt,
             tx,
-            session_id=session_id,
-            task_id=task_id,
-            agent_id=agent_id,
-            forbid_review=True,
-            missing_as_not_found=True,
+            window_kind="company_monthly",
+            scope_ref=company.company_id,
+            window_key=budget_win,
+            financial_delta_micros=amount_micros,
         )
-        task_priority = int(str(task["priority"]))
-        clean_slug = connector_slug.strip()
-        assert_agent_connector_allowed_tx(tx, agent_id=agent_id, connector_slug=clean_slug)
-        conn = tx.fetchone("SELECT * FROM connectors WHERE slug = ? AND enabled = 1", (clean_slug,))
-        if conn is None:
-            raise NotFoundError(
-                "connector_not_found", f"Enabled connector not found: {connector_slug!r}"
-            )
-        if str(conn["kind"]) == "mcp":
-            if not clean_tool:
-                raise ValidationError("invalid_mcp_call", "MCP call requires tool_name.")
-            allowed_tools = {str(t).strip() for t in json.loads(str(conn["allowed_tools_json"]))}
-            if clean_tool not in allowed_tools and "*" not in allowed_tools:
-                raise PolicyDeniedError("tool_not_allowlisted", f"MCP tool {clean_tool!r} denied.")
-            return dict(conn), "POST", f"/mcp/{clean_tool}", task_priority
-        if clean_tool is not None:
-            raise ValidationError("invalid_http_call", "HTTP connector forbids tool_name.")
-        eff_method, eff_path = _validate_http_connector_allowlist(
-            conn=conn, method=method, path=path
-        )
-        return dict(conn), eff_method, eff_path, task_priority
+    tx.execute(
+        """
+        INSERT INTO external_actions (
+          external_action_id, idempotency_key, work_id, run_id, agent_id, connector_id,
+          action_risk, amount_micros, budget_window_key, budget_reserved, method, path,
+          request_sha256, request_json, status, reconcile_probe_status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'executing', 'none', ?, ?)
+        """,
+        (
+            action_id,
+            idem_key,
+            work.work_id,
+            run_id,
+            agent_id,
+            connector.connector_id,
+            action_risk,
+            amount_micros,
+            budget_win,
+            budget_res,
+            method.upper(),
+            path,
+            request_sha,
+            request_json,
+            now,
+            now,
+        ),
+    )
+    return _fetch_action_required(tx, action_id), True
 
-    def _persist_held_action_tx(
-        self,
-        tx: SqlTx,
-        *,
-        ext_id: str,
-        task_id: str,
-        session_id: str,
-        agent_id: str,
-        connector: Mapping[str, object],
-        idem_key: str,
-        risk: ActionRisk,
-        amount: int | None,
-        method: str,
-        path: str,
-        req_sha: str,
-        raw_req_str: str,
-        stop_kind: StopKind,
-        reason: str,
-        now: str,
-    ) -> dict[str, object]:
-        tx.execute(
-            "INSERT INTO external_actions (external_action_id, task_id, session_id, agent_id, "
-            "connector_id, idempotency_key, action_risk, amount_micros, budget_window_key, "
-            "budget_reserved, method, path, request_sha256, request_json, status, "
-            "response_status, response_summary_json, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?, ?, 'held', NULL, '{}', ?, ?)",
-            (
-                ext_id,
-                task_id,
-                session_id,
-                agent_id,
-                str(connector["connector_id"]),
-                idem_key,
-                risk,
-                amount,
-                method,
-                path,
-                req_sha,
-                raw_req_str,
-                now,
-                now,
-            ),
+
+async def execute_external_call(
+    rt: CompanyRuntime,
+    *,
+    work_id: str,
+    run_id: str,
+    agent_id: str,
+    connector_slug: str,
+    client_call_id: str,
+    method: str,
+    path: str,
+    body: object | None = None,
+    headers: Mapping[str, str] | None = None,
+    amount_micros: int | None = None,
+    is_mcp_tool: bool = False,
+    mcp_arguments: Mapping[str, object] | None = None,
+    founder_override: bool = False,
+) -> ExternalActionRecord:
+    """Single-chokepoint `OutboundGateway` enforcing scope, risk, quotas, and Query-First."""
+    now = rt.now_iso()
+    if amount_micros is not None and (
+        not isinstance(amount_micros, int) or isinstance(amount_micros, bool)
+    ):
+        raise ValidationError("invalid_amount_micros", "amount_micros must be an integer.")
+
+    # Step 1: Atomic SQLite admission, server-side amount extraction, idempotency, quota, or hold
+    with rt.db.write_tx() as tx:
+        company, work, _, connector, action_risk, req_approval, matched_rule = (
+            _load_call_context_tx(
+                rt,
+                tx,
+                work_id=work_id,
+                agent_id=agent_id,
+                connector_slug=connector_slug,
+                method=method,
+                path=path,
+                is_mcp_tool=is_mcp_tool,
+            )
         )
-        prop_id = self._company.ids.new_id("proposal")
-        prop_payload: dict[str, object] = {
-            "external_action_id": ext_id,
-            "connector_slug": connector["slug"],
-            "action_risk": risk,
-            "amount_micros": amount,
-            "method": method,
+        effective_amount = amount_micros
+        if matched_rule is not None and matched_rule.amount_json_pointer is not None:
+            payload_source: object = mcp_arguments if is_mcp_tool else body
+            extracted = extract_json_pointer_micros(
+                payload_source, matched_rule.amount_json_pointer
+            )
+            if amount_micros is not None and amount_micros != extracted:
+                raise ValidationError(
+                    "amount_mismatch",
+                    f"Declared amount_micros ({amount_micros}) does not match payload "
+                    f"{matched_rule.amount_json_pointer!r} ({extracted}).",
+                )
+            effective_amount = extracted
+        req_payload = {
+            "method": method.upper(),
             "path": path,
-            "request_sha256": req_sha,
+            "body": body,
+            "mcp_arguments": dict(mcp_arguments) if mcp_arguments is not None else None,
+            "amount_micros": effective_amount,
         }
-        tx.execute(
-            "INSERT INTO proposals (proposal_id, task_id, session_id, agent_id, "
-            "external_action_id, stop_kind, action_kind, title, summary, base_main_sha, "
-            "payload_sha256, payload_json, status, resolution_note, fulfillment_status, "
-            "created_at, resolved_at) VALUES (?, ?, ?, ?, ?, ?, 'external_action', ?, ?, NULL, "
-            "?, ?, 'pending', '', 'none', ?, NULL)",
-            (
-                prop_id,
-                task_id,
-                session_id,
-                agent_id,
-                ext_id,
-                stop_kind,
-                f"Approve {connector['slug']} {method} {path}",
-                reason,
-                canonical_json_sha256(prop_payload),
-                json.dumps(prop_payload, sort_keys=True),
-                now,
-            ),
-        )
-        tx.execute(
-            "UPDATE tasks SET status = 'blocked_proposal', updated_at = ? WHERE task_id = ?",
-            (now, task_id),
-        )
-        self._company.record_audit(
-            tx,
-            actor_type="agent",
-            actor_id=agent_id,
-            event_type="external_action.held",
-            resource_type="external_action",
-            resource_id=ext_id,
-            detail={"proposal_id": prop_id, "stop_kind": stop_kind},
-        )
-        return {"status": "held_for_approval", "external_action_id": ext_id, "proposal_id": prop_id}
+        request_sha = canonical_json_sha256(req_payload)
+        request_json = rt.scrubber.scrub_text(json.dumps(req_payload, sort_keys=True))
 
-    def _replay_idempotent_tx(
-        self, tx: SqlTx, *, idem_key: str, req_sha: str, amount: int | None
-    ) -> dict[str, object] | None:
-        existing = tx.fetchone(
+        idem_key = _compute_idempotency_key(work_id, connector.connector_id, client_call_id)
+        existing_row = tx.fetchone(
             "SELECT * FROM external_actions WHERE idempotency_key = ?", (idem_key,)
         )
-        if existing is None:
-            return None
-        if str(existing["request_sha256"]) != req_sha or existing["amount_micros"] != amount:
-            raise ConflictError("idempotency_conflict", "Idempotency payload mismatch.")
-        ex_status = str(existing["status"])
-        replay_body: dict[str, object] = {
-            "status": "held_for_approval" if ex_status == "held" else ex_status,
-            "external_action_id": str(existing["external_action_id"]),
-            "status_code": existing["response_status"],
-            "response_summary": json.loads(str(existing["response_summary_json"])),
-            "deduplicated": True,
-        }
-        if ex_status == "held":
-            prop = tx.fetchone(
-                "SELECT proposal_id FROM proposals WHERE external_action_id = ? "
-                "AND status = 'pending' ORDER BY created_at DESC LIMIT 1",
-                (str(existing["external_action_id"]),),
+        if existing_row is not None:
+            existing = row_to_external_action(dict(existing_row))
+            if existing.request_sha256 != request_sha:
+                raise ConflictError(
+                    "idempotency_conflict",
+                    "Idempotency key reused with a different request payload.",
+                )
+            if not (existing.action_risk == "read" and existing.status == "failed"):
+                return existing
+            tx.execute(
+                """
+                UPDATE external_actions SET status = 'executing', updated_at = ?
+                WHERE external_action_id = ?
+                """,
+                (now, existing.external_action_id),
             )
-            if prop is not None:
-                replay_body["proposal_id"] = str(prop["proposal_id"])
-        return replay_body
-
-    def _prepare_outbound_tx(
-        self,
-        *,
-        session_id: str,
-        task_id: str,
-        agent_id: str,
-        connector_slug: str,
-        clean_cid: str,
-        clean_read_cid: str | None = None,
-        method: str,
-        path: str,
-        clean_tool: str | None,
-        body: object | None,
-        arguments: Mapping[str, object] | None,
-        claimed_amount_micros: int | None,
-        req_sha: str,
-        raw_req_str: str,
-    ) -> tuple[dict[str, object] | None, str, str, dict[str, object], str, str, str | None]:
-        now_dt = self._company.clock.now_utc()
-        now, month_key = format_utc(now_dt), utc_month_key(now_dt)
-        with self._company.db.write_tx() as tx:
-            comp, policy = self._company.require_active_company(tx)
-            company_id = str(comp["company_id"])
-            conn, eff_method, eff_path, task_priority = self._validate_caller_and_connector(
+            action = _fetch_action_required(tx, existing.external_action_id)
+            should_dispatch = True
+        else:
+            action, should_dispatch = _admit_new_action_tx(
+                rt,
                 tx,
-                session_id=session_id,
-                task_id=task_id,
+                company=company,
+                work=work,
                 agent_id=agent_id,
-                connector_slug=connector_slug,
-                clean_tool=clean_tool,
+                run_id=run_id,
+                connector=connector,
+                idem_key=idem_key,
+                action_risk=action_risk,
+                req_approval=req_approval,
                 method=method,
                 path=path,
-            )
-            connector_id, raw_kind = str(conn["connector_id"]), str(conn["kind"])
-            if raw_kind not in {"http", "mcp"}:
-                raise InvariantError(
-                    "invalid_connector_kind", f"Corrupt connector kind: {raw_kind!r}"
-                )
-            conn_kind: ConnectorKind = "mcp" if raw_kind == "mcp" else "http"
-            risk, req_app, amt_field = classify_connector_operation(
-                connector_kind=conn_kind,
-                rules=parse_operation_rules(str(conn["operation_rules_json"])),
-                method=eff_method,
-                path=eff_path,
-                tool_name=clean_tool,
-            )
-            amount = resolve_financial_amount(
-                action_risk=risk,
-                amount_field=amt_field,
-                payload_obj=arguments if conn_kind == "mcp" else body,
-                claimed_amount_micros=claimed_amount_micros,
-            )
-            effective_cid = (
-                clean_read_cid if (risk == "read" and clean_read_cid is not None) else clean_cid
-            )
-            idem_key = compute_task_idempotency_key(task_id, connector_id, effective_cid)
-            replay = self._replay_idempotent_tx(
-                tx, idem_key=idem_key, req_sha=req_sha, amount=amount
-            )
-            if replay is not None:
-                return replay, company_id, "", conn, eff_method, eff_path, None
-            assert_no_unknown_blocking_actions_tx(
-                tx, task_id=task_id, connector_id=connector_id, action_risk=risk
-            )
-            ev = evaluate_external_action_policy(
-                action_risk=risk,
-                requires_approval=req_app,
-                amount_micros=amount,
-                monthly_financial_committed_micros=current_monthly_financial_committed(
-                    tx, company_id, month_key
-                ),
-                policy=policy,
-            )
-            ext_id = self._company.ids.new_id("external_action")
-            if not ev.allowed:
-                held = self._persist_held_action_tx(
-                    tx,
-                    ext_id=ext_id,
-                    task_id=task_id,
-                    session_id=session_id,
-                    agent_id=agent_id,
-                    connector=conn,
-                    idem_key=idem_key,
-                    risk=risk,
-                    amount=amount,
-                    method=eff_method,
-                    path=eff_path,
-                    req_sha=req_sha,
-                    raw_req_str=raw_req_str,
-                    stop_kind=ev.stop_kind or "irreversible_external",
-                    reason=ev.reason or "Requires founder authorization.",
-                    now=now,
-                )
-                return held, company_id, ext_id, conn, eff_method, eff_path, None
-            secret_value = self.load_active_connector_secret(tx, conn["secret_id"])
-            enforce_and_debit_commons_quota_tx(
-                tx,
-                connector=conn,
-                agent_id=agent_id,
-                task_priority=task_priority,
-                epoch_seconds=int(now_dt.timestamp()),
+                amount_micros=effective_amount,
+                request_sha=request_sha,
+                request_json=request_json,
+                founder_override=founder_override,
                 now=now,
             )
-            budget_res, win_key = (0, None)
-            if risk == "financial" and amount is not None:
-                debit_financial_window(
-                    tx, company_id=company_id, month_key=month_key, amount_micros=amount, now=now
-                )
-                budget_res, win_key = 1, month_key
-            tx.execute(
-                "INSERT INTO external_actions (external_action_id, task_id, session_id, agent_id, "
-                "connector_id, idempotency_key, action_risk, amount_micros, budget_window_key, "
-                "budget_reserved, method, path, request_sha256, request_json, status, "
-                "response_status, response_summary_json, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'executing', NULL, '{}', ?, ?)",
-                (
-                    ext_id,
-                    task_id,
-                    session_id,
-                    agent_id,
-                    connector_id,
-                    idem_key,
-                    risk,
-                    amount,
-                    win_key,
-                    budget_res,
-                    eff_method,
-                    eff_path,
-                    req_sha,
-                    raw_req_str,
-                    now,
-                    now,
-                ),
-            )
-            return None, company_id, ext_id, conn, eff_method, eff_path, secret_value
 
-    def _serialize_request(
-        self,
-        *,
-        clean_tool: str | None,
-        method: str,
-        path: str,
-        body: object | None,
-        arguments: Mapping[str, object] | None,
-    ) -> tuple[str, str, object | None, dict[str, object] | None]:
-        if arguments is not None and not isinstance(arguments, Mapping):
-            raise ValidationError(
-                "invalid_outbound_payload", "MCP arguments must be a JSON object."
-            )
-        req_payload: dict[str, object] = (
-            {"tool_name": clean_tool, "arguments": dict(arguments or {})}
-            if clean_tool is not None
-            else {"method": method.strip().upper(), "path": path.strip(), "body": body}
-        )
-        try:
-            raw = json.dumps(req_payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
-            sha = canonical_json_sha256(req_payload)
-        except (TypeError, ValueError) as exc:
-            raise ValidationError(
-                "invalid_outbound_payload", f"Outbound payload must be finite JSON: {exc}"
-            ) from exc
-        if self._company.scrubber.contains_secret(raw):
-            raise ForbiddenError("secret_in_outbound_request", "Outbound body contains secret.")
-        snap = json.loads(raw)
-        snap_args = snap.get("arguments") if clean_tool is not None else None
-        snap_body = None if clean_tool is not None else snap.get("body")
-        return raw, sha, snap_body, snap_args if isinstance(snap_args, dict) else None
+    if not should_dispatch:
+        return action
 
-    async def execute_outbound_action(
-        self,
-        *,
-        session_id: str,
-        task_id: str,
-        agent_id: str,
-        connector_slug: str,
-        client_call_id: str,
-        read_client_call_id: str | None = None,
-        method: str = "POST",
-        path: str = "/",
-        tool_name: str | None = None,
-        body: object | None = None,
-        arguments: Mapping[str, object] | None = None,
-        claimed_amount_micros: int | None = None,
-    ) -> dict[str, object]:
-        """Classify, gate, reserve, and dispatch one server-controlled outbound call."""
-        clean_cid = client_call_id.strip()
-        if not clean_cid or len(clean_cid) > _MAX_CALL_ID_LEN or has_ascii_ctl(clean_cid):
-            raise ValidationError("invalid_client_call_id", "Invalid client_call_id.")
-        clean_read_cid: str | None = None
-        if read_client_call_id is not None:
-            clean_read_cid = read_client_call_id.strip()
-            if (
-                not clean_read_cid
-                or len(clean_read_cid) > _MAX_CALL_ID_LEN
-                or has_ascii_ctl(clean_read_cid)
-            ):
-                raise ValidationError("invalid_client_call_id", "Invalid read_client_call_id.")
-        clean_tool = tool_name.strip() if tool_name is not None else None
-        raw_req_str, req_sha, snap_body, snap_args = self._serialize_request(
-            clean_tool=clean_tool, method=method, path=path, body=body, arguments=arguments
-        )
-        short, company_id, ext_id, conn, eff_method, eff_path, secret_val = (
-            self._prepare_outbound_tx(
-                session_id=session_id,
-                task_id=task_id,
-                agent_id=agent_id,
-                connector_slug=connector_slug,
-                clean_cid=clean_cid,
-                clean_read_cid=clean_read_cid,
-                method=method,
-                path=path,
-                clean_tool=clean_tool,
-                body=snap_body,
-                arguments=snap_args,
-                claimed_amount_micros=claimed_amount_micros,
-                req_sha=req_sha,
-                raw_req_str=raw_req_str,
-            )
-        )
-        if short is not None:
-            if short.get("status") == "held_for_approval" and not short.get("deduplicated"):
-                self._company.emit_event(
-                    "proposal.created",
-                    {"proposal_id": short["proposal_id"], "external_action_id": ext_id},
-                )
-            return short
-        return await self.dispatch_and_settle_executing(
-            company_id=company_id,
-            ext_id=ext_id,
-            connector=conn,
-            method=eff_method,
-            path=eff_path,
-            tool_name=clean_tool,
-            body=snap_body,
-            arguments=snap_args,
-            secret_value=secret_val,
-        )
+    # Step 2: Dispatch strictly outside open SQLite transaction
+    return await _dispatch_and_settle_action(
+        rt,
+        connector=connector,
+        action=action,
+        body=body,
+        headers=headers,
+        is_mcp_tool=is_mcp_tool,
+        mcp_arguments=mcp_arguments,
+    )
 
-    async def dispatch_and_settle_executing(
-        self,
-        *,
-        company_id: str,
-        ext_id: str,
-        connector: Mapping[str, object],
-        method: str,
-        path: str,
-        tool_name: str | None,
-        body: object | None,
-        arguments: Mapping[str, object] | None,
-        secret_value: str | None,
-        proposal_id_to_close: str | None = None,
-        append_task_note: bool = False,
-    ) -> dict[str, object]:
-        """Dispatch an `executing` action in an isolated child task and settle fail-closed."""
-        settled = asyncio.Event()
-        child: asyncio.Task[OutboundResponse] = asyncio.create_task(
-            self.dispatch_via_gateway(
-                connector=connector,
-                method=method,
-                path=path,
-                tool_name=tool_name,
-                body=body,
-                arguments=arguments,
-                secret_value=secret_value,
+
+async def _dispatch_and_settle_action(
+    rt: CompanyRuntime,
+    *,
+    connector: ConnectorRecord,
+    action: ExternalActionRecord,
+    body: object | None,
+    headers: Mapping[str, str] | None,
+    is_mcp_tool: bool,
+    mcp_arguments: Mapping[str, object] | None,
+) -> ExternalActionRecord:
+    try:
+        secret_plain = _load_connector_secret(rt, connector)
+        if is_mcp_tool:
+            mcp_res = await call_mcp_tool(
+                connector,
+                tool_name=action.path,
+                arguments=mcp_arguments or {},
+                secret_plaintext=secret_plain,
+                ssrf_policy=rt.ssrf_policy,
+                scrubber=rt.scrubber,
             )
-        )
-        with self._lock:
-            self._inflight[child] = settled
-        try:
-            resp = await child
-        except (PolicyDeniedError, ForbiddenError, ValidationError) as exc:
-            self.settle_dispatched_action(
-                company_id=company_id,
-                ext_id=ext_id,
-                outcome="failed",
-                status_code=None,
-                summary_dict={"error_code": exc.code, "message": exc.message},
-                proposal_id_to_close=proposal_id_to_close,
-                append_task_note=append_task_note,
-            )
-            raise
-        except asyncio.CancelledError:
-            if not child.done():
-                child.cancel()
-                with contextlib.suppress(
-                    asyncio.CancelledError, SourdoughError, OSError, RuntimeError, ValueError
-                ):
-                    await child
-            self.settle_dispatched_action(
-                company_id=company_id,
-                ext_id=ext_id,
-                outcome="unknown",
-                status_code=None,
-                summary_dict={"error_code": "cancelled_in_flight"},
-                proposal_id_to_close=proposal_id_to_close,
-            )
-            raise
-        except Exception as exc:
-            self.settle_dispatched_action(
-                company_id=company_id,
-                ext_id=ext_id,
-                outcome="unknown",
-                status_code=None,
-                summary_dict={"error_code": type(exc).__name__, "message": str(exc)},
-                proposal_id_to_close=proposal_id_to_close,
-            )
-            raise
+            status_code = 500 if mcp_res.get("is_error") else 200
+            summary_json = json.dumps(mcp_res, sort_keys=True)
         else:
-            return self.settle_dispatched_action(
-                company_id=company_id,
-                ext_id=ext_id,
-                outcome=resp.outcome,
-                status_code=resp.status_code,
-                summary_dict={
-                    "body": resp.body_text,
-                    "truncated": resp.truncated,
-                    "error_code": resp.error_code,
-                },
-                proposal_id_to_close=proposal_id_to_close,
-                append_task_note=append_task_note,
+            http_res = await dispatch_connector_http(
+                connector,
+                method=action.method,
+                path=action.path,
+                body=body,
+                headers=headers,
+                secret_plaintext=secret_plain,
+                ssrf_policy=rt.ssrf_policy,
+                scrubber=rt.scrubber,
             )
-        finally:
-            with self._lock:
-                self._inflight.pop(child, None)
-            settled.set()
+            status_code = http_res.status_code
+            summary_json = json.dumps(
+                {
+                    "status_code": http_res.status_code,
+                    "body": http_res.body_text,
+                    "truncated": http_res.truncated,
+                },
+                sort_keys=True,
+            )
+    except McpRugPullError as exc:
+        record_finding(
+            rt,
+            severity="critical",
+            title=f"MCP rug-pull blocked on {connector.slug}",
+            summary=exc.message,
+            evidence=dict(exc.detail),
+            work_id=action.work_id,
+            run_id=action.run_id,
+            agent_id=action.agent_id,
+            dedup_key=f"mcp_rug_pull:{connector.connector_id}",
+        )
+        return _mark_action_terminal_failed(rt, action, reason=exc.message)
+    except (ForbiddenError, ValidationError, NotFoundError) as exc:
+        _mark_action_terminal_failed(rt, action, reason=exc.message)
+        raise
+    except ExternalGatewayError as exc:
+        if action.action_risk == "read":
+            return _mark_action_terminal_failed(rt, action, reason=exc.message)
+        return await mark_write_unknown_and_probe(rt, action.external_action_id)
+
+    now = rt.now_iso()
+    final_status = "succeeded" if 200 <= status_code < 400 else "failed"
+    with rt.db.write_tx() as tx:
+        company = get_company_required(rt, tx=tx)
+        live_act = _fetch_action_required(tx, action.external_action_id)
+        if live_act.status in {"succeeded", "failed", "reconciled", "cancelled"}:
+            return live_act
+        if (
+            final_status == "failed"
+            and live_act.budget_reserved
+            and live_act.budget_window_key
+            and live_act.amount_micros
+        ):
+            release_financial_window(
+                rt,
+                tx,
+                scope_ref=company.company_id,
+                window_key=live_act.budget_window_key,
+                amount_micros=live_act.amount_micros,
+            )
+        tx.execute(
+            """
+            UPDATE external_actions
+            SET status = ?,
+                budget_reserved = CASE WHEN ? = 'failed' THEN 0 ELSE budget_reserved END,
+                response_status = ?, response_summary_json = ?, updated_at = ?
+            WHERE external_action_id = ?
+            """,
+            (final_status, final_status, status_code, summary_json, now, action.external_action_id),
+        )
+        return _fetch_action_required(tx, action.external_action_id)
+
+
+def _mark_action_terminal_failed(
+    rt: CompanyRuntime, action: ExternalActionRecord, *, reason: str
+) -> ExternalActionRecord:
+    now = rt.now_iso()
+    with rt.db.write_tx() as tx:
+        company = get_company_required(rt, tx=tx)
+        live_act = _fetch_action_required(tx, action.external_action_id)
+        if live_act.status in {"succeeded", "failed", "reconciled", "cancelled"}:
+            return live_act
+        if live_act.budget_reserved and live_act.budget_window_key and live_act.amount_micros:
+            release_financial_window(
+                rt,
+                tx,
+                scope_ref=company.company_id,
+                window_key=live_act.budget_window_key,
+                amount_micros=live_act.amount_micros,
+            )
+        tx.execute(
+            """
+            UPDATE external_actions
+            SET status = 'failed', budget_reserved = 0, response_summary_json = ?, updated_at = ?
+            WHERE external_action_id = ?
+            """,
+            (json.dumps({"error": rt.scrubber.scrub_text(reason)}), now, action.external_action_id),
+        )
+        return _fetch_action_required(tx, action.external_action_id)
+
+
+async def mark_write_unknown_and_probe(
+    rt: CompanyRuntime, external_action_id: str
+) -> ExternalActionRecord:
+    """Mark uncertain write `unknown` and run Query-First read probe before founder Proposal."""
+    now = rt.now_iso()
+    is_read_timeout = False
+    connector: ConnectorRecord | None = None
+    with rt.db.write_tx() as tx:
+        row = tx.fetchone(
+            "SELECT * FROM external_actions WHERE external_action_id = ?", (external_action_id,)
+        )
+        if row is None:
+            raise NotFoundError("action_not_found", f"Action {external_action_id!r} not found.")
+        action = row_to_external_action(dict(row))
+        if action.status in {"succeeded", "failed", "reconciled", "cancelled"}:
+            return action
+        if action.action_risk == "read":
+            is_read_timeout = True
+        else:
+            tx.execute(
+                """
+                UPDATE external_actions SET status = 'unknown', updated_at = ?
+                WHERE external_action_id = ? AND status IN ('executing', 'unknown')
+                """,
+                (now, external_action_id),
+            )
+            c_row = tx.fetchone(
+                "SELECT * FROM connectors WHERE connector_id = ?", (action.connector_id,)
+            )
+            connector = row_to_connector(dict(c_row)) if c_row is not None else None
+
+    if is_read_timeout:
+        return _mark_action_terminal_failed(rt, action, reason="Read timeout")
+
+    probe_outcome: ReconcileProbeStatus = "inconclusive"
+    if connector is not None and connector.reconcile_rules:
+        probe_outcome = await _run_query_first_probe(rt, connector, action)
+
+    with rt.db.write_tx() as tx:
+        company = get_company_required(rt, tx=tx)
+        live_act = _fetch_action_required(tx, external_action_id)
+        if live_act.status != "unknown":
+            return live_act
+        if probe_outcome in {"matched_committed", "matched_failed"}:
+            if (
+                probe_outcome == "matched_failed"
+                and live_act.budget_reserved
+                and live_act.budget_window_key
+                and live_act.amount_micros
+            ):
+                release_financial_window(
+                    rt,
+                    tx,
+                    scope_ref=company.company_id,
+                    window_key=live_act.budget_window_key,
+                    amount_micros=live_act.amount_micros,
+                )
+            tx.execute(
+                """
+                UPDATE external_actions
+                SET status = 'reconciled', reconcile_probe_status = ?,
+                    budget_reserved = CASE WHEN ? = 'matched_failed' THEN 0
+                                           ELSE budget_reserved END,
+                    updated_at = ?
+                WHERE external_action_id = ? AND status = 'unknown'
+                """,
+                (probe_outcome, probe_outcome, now, external_action_id),
+            )
+            append_work_update_tx(
+                rt,
+                tx,
+                work_id=live_act.work_id,
+                actor_type="system",
+                actor_id="outbound_gateway",
+                kind="query_first_reconciled",
+                note=f"Action {external_action_id} auto-reconciled: {probe_outcome}.",
+                requeue_if_waiting_or_blocked=True,
+            )
+        else:
+            tx.execute(
+                """
+                UPDATE external_actions
+                SET reconcile_probe_status = 'inconclusive', updated_at = ?
+                WHERE external_action_id = ? AND status = 'unknown'
+                """,
+                (now, external_action_id),
+            )
+            existing_prop = tx.fetchone(
+                """
+                SELECT proposal_id FROM proposals
+                WHERE external_action_id = ? AND status = 'pending'
+                """,
+                (external_action_id,),
+            )
+            if existing_prop is None:
+                p_payload = {
+                    "external_action_id": external_action_id,
+                    "reconcile_probe_status": "inconclusive",
+                    "budget_window_key": live_act.budget_window_key,
+                    "amount_micros": live_act.amount_micros,
+                }
+                tx.execute(
+                    """
+                    INSERT INTO proposals (
+                      proposal_id, work_id, run_id, agent_id, external_action_id, stop_kind,
+                      action_kind, title, summary, payload_sha256, payload_json, status,
+                      fulfillment_status, created_at
+                    ) VALUES (
+                      ?, ?, ?, ?, ?, 'unresolvable_deadlock', 'external_action',
+                      ?, ?, ?, ?, 'pending', 'none', ?
+                    )
+                    """,
+                    (
+                        new_id("proposal"),
+                        live_act.work_id,
+                        live_act.run_id,
+                        live_act.agent_id,
+                        external_action_id,
+                        f"Reconcile uncertain external action {external_action_id}",
+                        "Query-First probe was inconclusive; founder reconciliation required.",
+                        canonical_json_sha256(p_payload),
+                        json.dumps(p_payload, sort_keys=True),
+                        now,
+                    ),
+                )
+            tx.execute(
+                """
+                UPDATE work SET status = 'blocked', lease_until = NULL, updated_at = ?
+                WHERE work_id = ? AND status NOT IN ('done', 'failed', 'cancelled')
+                """,
+                (now, live_act.work_id),
+            )
+        return _fetch_action_required(tx, external_action_id)
+
+
+async def _run_query_first_probe(
+    rt: CompanyRuntime,
+    connector: ConnectorRecord,
+    action: ExternalActionRecord,
+) -> ReconcileProbeStatus:
+    rule = connector.reconcile_rules[0]
+    probe_path = rule.path_template.replace("{idempotency_key}", action.idempotency_key)
+    try:
+        secret = _load_connector_secret(rt, connector)
+        res = await dispatch_connector_http(
+            connector,
+            method=rule.method,
+            path=probe_path,
+            body=None,
+            headers=None,
+            secret_plaintext=secret,
+            ssrf_policy=rt.ssrf_policy,
+            scrubber=rt.scrubber,
+            timeout_seconds=15.0,
+        )
+        if res.status_code == 404:
+            return "matched_failed"
+        parsed = json.loads(res.body_text)
+        if isinstance(parsed, dict):
+            observed = str(parsed.get(rule.committed_field, "")).lower()
+            if observed in {v.lower() for v in rule.committed_values}:
+                return "matched_committed"
+            if observed in {v.lower() for v in rule.failed_values}:
+                return "matched_failed"
+    except ExternalGatewayError, ForbiddenError, json.JSONDecodeError, ValueError:
+        return "inconclusive"
+    return "inconclusive"

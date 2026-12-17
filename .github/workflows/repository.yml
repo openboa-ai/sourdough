@@ -294,10 +294,14 @@ jobs:
           python-version-file: .python-version
           cache: pip
           cache-dependency-path: requirements-dev.lock
-      - name: Install locked Python dependencies and candidate package
+      - name: Install locked Python dependencies, bubblewrap, and candidate package
         shell: bash
         run: |
           set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          bwrap --unshare-pid --unshare-ipc --unshare-uts --unshare-net --ro-bind / / --dev /dev --proc /proc -- /bin/true
           python -m pip install --require-hashes -r requirements-dev.lock
           python -m pip install --no-build-isolation --no-deps .
       - name: Download and verify pinned Quint CLI and Rust evaluator

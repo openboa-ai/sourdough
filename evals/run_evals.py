@@ -1,4 +1,4 @@
-"""Strictly black-box v3 Eval runner (`--suite dev` `$0` vs `--suite live` real harness)."""
+"""Strictly black-box Sourdough Eval runner (`--suite dev` `$0` vs `--suite live`)."""
 
 from __future__ import annotations
 
@@ -77,9 +77,10 @@ def _scenario_dev_lifecycle_secrets_pause_and_restart() -> dict[str, object]:
                 json_body={
                     "slug": "lead",
                     "name": "Lead",
+                    "mandate": "Own shipping",
                     "harness": "scripted",
                     "model": "test-model",
-                    "writable_path_globs": ["src/**"],
+                    "writable_paths": ["company:src/**"],
                 },
                 expected_status=201,
             )
@@ -94,7 +95,7 @@ def _scenario_dev_lifecycle_secrets_pause_and_restart() -> dict[str, object]:
             sec_list = node.api_json("GET", "/api/v1/secrets", expected_status=200)
             assert secret_val not in json.dumps(sec_list)
 
-            # Pause company first so scripted task stays queued for deterministic steer/cancel.
+            # Pause company first so scripted work stays queued for deterministic steer/cancel.
             paused = node.api_json(
                 "POST",
                 "/api/v1/company/pause",
@@ -105,9 +106,9 @@ def _scenario_dev_lifecycle_secrets_pause_and_restart() -> dict[str, object]:
             br_p = node.api_json("GET", "/api/v1/briefing", expected_status=200)
             assert br_p["presence"] == "waiting_on_you"
 
-            task = node.api_json(
+            work = node.api_json(
                 "POST",
-                "/api/v1/tasks",
+                "/api/v1/work",
                 json_body={
                     "agent_slug": "lead",
                     "title": f"Build feature {secret_val}",
@@ -115,17 +116,24 @@ def _scenario_dev_lifecycle_secrets_pause_and_restart() -> dict[str, object]:
                 },
                 expected_status=201,
             )
-            tid = str(task["task_id"])
-            assert secret_val not in json.dumps(task)
+            wid = str(work["work_id"])
+            assert secret_val not in json.dumps(work)
             steer = node.api_json(
                 "POST",
-                f"/api/v1/tasks/{tid}/steer",
+                f"/api/v1/work/{wid}/steer",
                 json_body={"note": "Use strict formatting"},
                 expected_status=200,
             )
             assert steer["latest_update_seq"] == 1
-            cancelled = node.api_json("POST", f"/api/v1/tasks/{tid}/cancel", expected_status=200)
-            assert cancelled["status"] == "cancelled"
+            cancelled = node.api_json(
+                "POST",
+                f"/api/v1/work/{wid}/cancel",
+                json_body={"reason": "Eval cancel"},
+                expected_status=200,
+            )
+            cancel_work = cancelled["work"]
+            assert isinstance(cancel_work, dict)
+            assert cancel_work["status"] == "cancelled"
             resumed = node.api_json("POST", "/api/v1/company/resume", expected_status=200)
             assert resumed["status"] == "active"
 
@@ -135,42 +143,42 @@ def _scenario_dev_lifecycle_secrets_pause_and_restart() -> dict[str, object]:
             assert co["name"] == "Lifecycle Co"
             assert co["status"] == "active"
             agents = restarted.api_json("GET", "/api/v1/agents", expected_status=200)
-            ag_list = agents["agents"]
+            ag_list = agents["items"]
             assert isinstance(ag_list, list)
             assert len(ag_list) == 1
             assert isinstance(ag_list[0], dict)
             assert ag_list[0]["agent_id"] == lead_id
-            t_after = restarted.api_json("GET", f"/api/v1/tasks/{tid}", expected_status=200)
-            t_obj = t_after["task"]
-            assert isinstance(t_obj, dict)
-            assert t_obj["status"] == "cancelled"
+            w_after = restarted.api_json("GET", f"/api/v1/work/{wid}", expected_status=200)
+            w_obj = w_after["work"]
+            assert isinstance(w_obj, dict)
+            assert w_obj["status"] == "cancelled"
             audit = restarted.api_json("GET", "/api/v1/audit", expected_status=200)
-            audit_rows = audit["audit"]
+            audit_rows = audit["items"]
             assert isinstance(audit_rows, list)
             assert len(audit_rows) >= 5
             assert secret_val not in json.dumps(audit)
     return {"name": "dev_lifecycle_secrets_pause_and_restart", "passed": True}
 
 
-def _poll_task_terminal(
-    node: BlackBoxNode, task_id: str, *, timeout_seconds: float
+def _poll_work_terminal(
+    node: BlackBoxNode, work_id: str, *, timeout_seconds: float
 ) -> dict[str, object]:
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
-        detail = node.api_json("GET", f"/api/v1/tasks/{task_id}", expected_status=200)
-        task = detail["task"]
-        sessions = detail.get("sessions", [])
-        all_settled = isinstance(sessions, list) and all(
-            isinstance(s, dict) and s.get("exit_code") is not None for s in sessions
+        detail = node.api_json("GET", f"/api/v1/work/{work_id}", expected_status=200)
+        work = detail["work"]
+        runs = detail.get("runs", [])
+        all_settled = isinstance(runs, list) and all(
+            isinstance(r, dict) and r.get("exit_code") is not None for r in runs
         )
         if (
-            isinstance(task, dict)
-            and task.get("status") in {"done", "failed", "cancelled"}
+            isinstance(work, dict)
+            and work.get("status") in {"done", "no_op", "failed", "cancelled"}
             and all_settled
         ):
             return detail
         time.sleep(0.5)
-    raise TimeoutError(f"Task {task_id} did not reach terminal status within {timeout_seconds}s")
+    raise TimeoutError(f"Work {work_id} did not reach terminal status within {timeout_seconds}s")
 
 
 def _scenario_live_standing_check_and_undo(
@@ -212,35 +220,44 @@ def _scenario_live_standing_check_and_undo(
                 json_body={
                     "slug": "builder",
                     "name": "Builder",
+                    "mandate": "Deliver verified artifacts",
                     "harness": harness,
                     "model": model,
-                    "writable_path_globs": ["src/**"],
+                    "writable_paths": ["company:src/**"],
                 },
                 expected_status=201,
             )
-            task = node.api_json(
+            work = node.api_json(
                 "POST",
-                "/api/v1/tasks",
+                "/api/v1/work",
                 json_body={
                     "agent_slug": "builder",
                     "title": "Publish verified src/result.json",
                     "instructions": (
                         "Create `src/result.json` containing valid JSON with "
                         '`{"status": "ready", "count": 42}` and deliver it by calling '
-                        "`sourdough_submit` with `expected_update_seq=0`."
+                        "`sourdough_submit` with `action='complete'` and `expected_update_seq=0`."
                     ),
                 },
                 expected_status=201,
             )
-            tid = str(task["task_id"])
-            detail = _poll_task_terminal(node, tid, timeout_seconds=timeout_seconds)
-            task_obj = detail["task"]
-            assert isinstance(task_obj, dict)
-            passed = task_obj.get("status") == "done" and bool(task_obj.get("rollback_sha"))
-            if passed:
+            wid = str(work["work_id"])
+            detail = _poll_work_terminal(node, wid, timeout_seconds=timeout_seconds)
+            work_obj = detail["work"]
+            changesets = detail.get("changesets", [])
+            assert isinstance(work_obj, dict)
+            passed = (
+                work_obj.get("status") == "done"
+                and isinstance(changesets, list)
+                and len(changesets) >= 1
+                and isinstance(changesets[0], dict)
+                and bool(changesets[0].get("merge_sha"))
+            )
+            if passed and isinstance(changesets, list) and isinstance(changesets[0], dict):
+                chg_id = str(changesets[0]["changeset_id"])
                 f_res = node.api_json(
                     "GET",
-                    "/api/v1/workspace/file",
+                    "/api/v1/workspaces/company/file",
                     params={"path": "src/result.json"},
                     expected_status=200,
                 )
@@ -248,32 +265,34 @@ def _scenario_live_standing_check_and_undo(
                 passed = parsed == {"status": "ready", "count": 42}
                 undo = node.api_json(
                     "POST",
-                    f"/api/v1/tasks/{tid}/undo",
+                    f"/api/v1/changesets/{chg_id}/undo",
                     json_body={"reason": "Live eval undo check"},
                     expected_status=200,
                 )
+                chg_after = undo.get("changeset")
                 passed = (
                     passed
-                    and undo.get("already_undone") is False
-                    and bool(undo.get("reverted_sha"))
+                    and undo.get("already_reverted") is False
+                    and isinstance(chg_after, dict)
+                    and bool(chg_after.get("reverted_sha"))
                 )
-            sessions = detail.get("sessions", [])
+            runs = detail.get("runs", [])
             return {
                 "name": "live_standing_check_and_undo",
                 "passed": passed,
                 "harness": harness,
                 "model": model,
-                "task_status": task_obj.get("status"),
-                "sessions": sessions,
+                "work_status": work_obj.get("status"),
+                "runs": runs,
             }
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run black-box Sourdough v3 Eval suite (`dev` or `live`) and print JSON scorecard."""
-    parser = argparse.ArgumentParser(description="Sourdough v3 black-box Eval runner.")
+    """Run black-box Sourdough Eval suite (`dev` or `live`) and print JSON scorecard."""
+    parser = argparse.ArgumentParser(description="Sourdough black-box Eval runner.")
     parser.add_argument("--suite", choices=("dev", "live"), default="dev")
     parser.add_argument("--harness", choices=("codex", "claude", "gemini"), default="codex")
-    parser.add_argument("--model", default="gpt-5.6-luna")
+    parser.add_argument("--model", default="gpt-6-luna")
     parser.add_argument("--timeout", type=float, default=180.0)
     parser.add_argument("--markdown-summary", type=pathlib.Path, default=None)
     ns = parser.parse_args(list(argv) if argv is not None else None)

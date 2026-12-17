@@ -106,7 +106,7 @@ def build_steps(*, run_all: bool, python_exe: str = sys.executable) -> list[Veri
             VerifyStep(
                 name="Formal protocol & live MBT checks",
                 command=(python_exe, "scripts/verify_formal.py", "--all"),
-                timeout_seconds=300.0,
+                timeout_seconds=600.0,
             )
         )
         steps.append(
@@ -119,7 +119,13 @@ def build_steps(*, run_all: bool, python_exe: str = sys.executable) -> list[Veri
         steps.append(
             VerifyStep(
                 name="Python architecture guard",
-                command=(python_exe, "-m", "pytest", "-q", "tests/unit/test_architecture.py"),
+                command=(
+                    python_exe,
+                    "-m",
+                    "pytest",
+                    "-q",
+                    "tests/architecture/test_architecture.py",
+                ),
                 timeout_seconds=120.0,
             )
         )

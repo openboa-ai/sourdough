@@ -1,3 +1,3 @@
-"""Pure domain kernel (L0) for Sourdough: zero I/O, zero network, exact types."""
+"""Pure, zero-I/O L0 domain contracts, invariants, and swappable port protocols."""
 
 from __future__ import annotations

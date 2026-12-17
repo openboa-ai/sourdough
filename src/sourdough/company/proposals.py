@@ -1,912 +1,601 @@
-"""L2 Proposals (4 Human Stops) resolution truth table and startup recovery."""
+"""4 Irreducible Human Stops (`proposals`), `payload_sha256` CAS, Taste Anchor auto-mirror."""
 
 from __future__ import annotations
 
+import hashlib
 import json
-from typing import TYPE_CHECKING, Final, Literal, get_args
+import pathlib
+from typing import TYPE_CHECKING, Literal
 
-from pydantic import ValidationError as PydanticValidationError
-from pydantic import field_validator
-
-from sourdough.company.outbound import (
-    OutboundExecutor,
-    assert_no_unknown_blocking_actions_tx,
-    debit_financial_window,
-    enforce_and_debit_commons_quota_tx,
+from sourdough.company.memory import mirror_founder_resolution_note
+from sourdough.company.outbound import execute_external_call
+from sourdough.company.runtime import (
+    CompanyRuntime,
+    assert_company_active,
+    get_company_required,
     release_financial_window,
-    unblock_task_if_no_open_proposals_tx,
-    upsert_unknown_reconciliation_proposal_tx,
+    row_to_changeset,
+    row_to_connector,
+    row_to_external_action,
+    row_to_proposal,
+    write_audit,
 )
-from sourdough.company.validators import (
-    NonNegInt,
-    StrictModel,
-    assert_agent_connector_allowed_tx,
-    assert_no_inflight_task_work_tx,
-    require_non_blank,
-    require_row,
-    require_running_worker_tx,
-    supersede_task_proposals_and_held_actions_tx,
-    validate_page_bounds,
+from sourdough.company.verification_gate import (
+    land_changeset_three_step,
+    run_standing_checks_on_commit,
 )
-from sourdough.domain import policy as kp
-from sourdough.domain.clock import format_utc, now_utc_str, utc_month_key
+from sourdough.company.work import append_work_update_tx, cancel_work_cascade
+from sourdough.company.workspaces import get_workspace_by_id
 from sourdough.domain.errors import (
     ConflictError,
     InvariantError,
     NotFoundError,
     PausedError,
+    SourdoughError,
     ValidationError,
-    format_pydantic_errors,
 )
-from sourdough.domain.ids import canonical_json_sha256
+from sourdough.platform.git_cli import resolve_ref_sha
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from sourdough.domain.types import ExternalActionRecord, ProposalRecord
+    from sourdough.platform.db import WriteTransaction
 
-    from sourdough.company.company import CompanyService
-    from sourdough.company.merge_gate import MergeGate
-    from sourdough.platform.db import SqlTx
-
-ProposalAction = Literal["approve", "steer", "reject", "reconcile"]
+ResolutionAction = Literal["approve", "steer", "reject", "reconcile"]
 ReconcileOutcome = Literal["succeeded", "failed"]
-_VALID_PROPOSAL_ACTIONS: Final[frozenset[str]] = frozenset(get_args(ProposalAction))
-_VALID_RECONCILE_OUTCOMES: Final[frozenset[str]] = frozenset(get_args(ReconcileOutcome))
 
 
-class _GatedMergePayload(StrictModel):
-    model_config = StrictModel.model_config | {"extra": "ignore"}
-
-    checked_sha: str
-    expected_update_seq: NonNegInt
-    summary: str | None = None
-
-    @field_validator("checked_sha")
-    @classmethod
-    def _v_sha(cls, value: str) -> str:
-        return require_non_blank(value).strip()
-
-
-class ProposalService:
-    """Authoritative L2 manager for the 4 Human Stops, outbound orchestration, and recovery."""
-
-    def __init__(
-        self,
-        *,
-        company: CompanyService,
-        merge_gate: MergeGate,
-        outbound: OutboundExecutor,
-    ) -> None:
-        """Bind `CompanyService`, `MergeGate`, and `OutboundExecutor`."""
-        self._company = company
-        self._merge_gate = merge_gate
-        self._outbound = outbound
-
-    def list_proposals(
-        self, *, status: str | None = None, limit: int = 200, offset: int = 0
-    ) -> dict[str, object]:
-        """List proposals optionally filtered by lifecycle status with bounded pagination."""
-        lim, off = validate_page_bounds(limit, offset)
-        with self._company.db.read_tx() as tx:
-            if status is not None:
-                rows, truncated = tx.fetch_bounded(
-                    "SELECT * FROM proposals WHERE status = ? "
-                    "ORDER BY created_at DESC, proposal_id ASC LIMIT ? OFFSET ?",
-                    (status, lim + 1, off),
-                    limit=lim,
-                )
-            else:
-                rows, truncated = tx.fetch_bounded(
-                    "SELECT * FROM proposals "
-                    "ORDER BY created_at DESC, proposal_id ASC LIMIT ? OFFSET ?",
-                    (lim + 1, off),
-                    limit=lim,
-                )
-        return {"proposals": rows, "truncated": truncated, "limit": lim, "offset": off}
-
-    def list_external_actions(
-        self,
-        *,
-        task_id: str | None = None,
-        status: str | None = None,
-        limit: int = 200,
-        offset: int = 0,
-    ) -> dict[str, object]:
-        """List external actions optionally filtered by `task_id` and/or `status`."""
-        lim, off = validate_page_bounds(limit, offset)
-        clauses: list[str] = []
-        params: list[object] = []
-        if task_id is not None:
-            clauses.append("task_id = ?")
-            params.append(task_id)
-        if status is not None:
-            clauses.append("status = ?")
-            params.append(status)
-        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
-        params.extend((lim + 1, off))
-        with self._company.db.read_tx() as tx:
-            rows, truncated = tx.fetch_bounded(
-                f"SELECT * FROM external_actions {where}"
-                "ORDER BY created_at DESC, external_action_id ASC LIMIT ? OFFSET ?",
-                tuple(params),
-                limit=lim,
-            )
-        return {"external_actions": rows, "truncated": truncated, "limit": lim, "offset": off}
-
-    def request_decision(
-        self,
-        *,
-        session_id: str,
-        task_id: str,
-        agent_id: str,
-        title: str,
-        summary: str,
-        options: tuple[str, ...] = (),
-        dedup_key: str | None = None,
-    ) -> dict[str, object]:
-        """Create a deduplicated, capped voluntary `decision` Proposal and block the task."""
-        clean_title = self._company.scrubber.scrub_text(title.strip())
-        clean_summary = self._company.scrubber.scrub_text(summary.strip())
-        if not clean_title or not clean_summary:
-            raise ValidationError("invalid_decision", "Decision title and summary are required.")
-        if dedup_key is not None and self._company.scrubber.contains_secret(dedup_key):
-            raise ValidationError(
-                "secret_leak_detected", "Proposal dedup_key cannot contain secret."
-            )
-        try:
-            clean_dedup = kp.normalize_claim_key(dedup_key)
-        except ValidationError as exc:
-            raise ValidationError("invalid_dedup_key", exc.message) from exc
-        if clean_dedup is not None and self._company.scrubber.contains_secret(clean_dedup):
-            raise ValidationError(
-                "secret_leak_detected", "Proposal dedup_key cannot contain secret."
-            )
-        clean_opts = [
-            self._company.scrubber.scrub_text(o.strip()) for o in options if o and o.strip()
-        ]
-        payload = {"title": clean_title, "summary": clean_summary, "options": clean_opts}
-        prop_id, now = self._company.ids.new_id("proposal"), now_utc_str(self._company.clock)
-        with self._company.db.write_tx() as tx:
-            _, policy = self._company.require_active_company(tx)
-            require_running_worker_tx(
-                tx,
-                session_id=session_id,
-                task_id=task_id,
-                agent_id=agent_id,
-                expected_mode="standard",
-                missing_as_not_found=True,
-            )
-            if clean_dedup is not None:
-                existing = tx.fetchone(
-                    "SELECT * FROM proposals WHERE dedup_key = ? "
-                    "AND action_kind = 'decision' AND status = 'pending'",
-                    (clean_dedup,),
-                )
-                if existing is not None:
-                    if str(existing["task_id"]) == task_id:
-                        tx.execute(
-                            "UPDATE tasks SET status = 'blocked_proposal', updated_at = ? "
-                            "WHERE task_id = ?",
-                            (now, task_id),
-                        )
-                        return dict(existing)
-                    raise ConflictError(
-                        "decision_proposal_exists",
-                        f"Pending decision proposal {existing['proposal_id']} already exists "
-                        f"for dedup_key {clean_dedup!r}.",
-                    )
-            pending_decisions = tx.fetch_int(
-                "SELECT COUNT(*) FROM proposals WHERE status = 'pending' "
-                "AND action_kind = 'decision'"
-            )
-            if pending_decisions >= policy.max_pending_decision_proposals:
-                raise ConflictError(
-                    "decision_proposal_cap_reached",
-                    f"Pending voluntary decision proposals reached cap "
-                    f"({pending_decisions}/{policy.max_pending_decision_proposals}); "
-                    "proceed with available facts or wait for founder resolution.",
-                )
-            tx.execute(
-                "INSERT INTO proposals (proposal_id, task_id, session_id, agent_id, "
-                "external_action_id, dedup_key, stop_kind, action_kind, title, summary, "
-                "base_main_sha, payload_sha256, payload_json, status, resolution_note, "
-                "fulfillment_status, created_at, resolved_at) VALUES (?, ?, ?, ?, NULL, ?, "
-                "'unresolvable_deadlock', 'decision', ?, ?, NULL, ?, ?, 'pending', '', 'none', "
-                "?, NULL)",
-                (
-                    prop_id,
-                    task_id,
-                    session_id,
-                    agent_id,
-                    clean_dedup,
-                    clean_title,
-                    clean_summary,
-                    canonical_json_sha256(payload),
-                    json.dumps(payload, sort_keys=True),
-                    now,
-                ),
-            )
-            tx.execute(
-                "UPDATE tasks SET status = 'blocked_proposal', updated_at = ? WHERE task_id = ?",
-                (now, task_id),
-            )
-            self._company.record_audit(
-                tx,
-                actor_type="agent",
-                actor_id=agent_id,
-                event_type="proposal.decision_requested",
-                resource_type="proposal",
-                resource_id=prop_id,
-                detail={"task_id": task_id, "title": clean_title, "dedup_key": clean_dedup},
-            )
-            created = tx.fetchone("SELECT * FROM proposals WHERE proposal_id = ?", (prop_id,))
-        self._company.emit_event("proposal.created", {"proposal_id": prop_id, "task_id": task_id})
-        return require_row(created, "proposal")
-
-    def _cas_proposal_tx(
-        self,
-        tx: SqlTx,
-        *,
-        proposal_id: str,
-        expected_sha: str,
-        new_status: str,
-        resolution_note: str,
-        fulfillment_status: str,
-        now: str,
-    ) -> None:
-        cur = tx.execute(
-            "UPDATE proposals SET status = ?, resolution_note = ?, fulfillment_status = ?, "
-            "resolved_at = ? WHERE proposal_id = ? AND status = 'pending' AND payload_sha256 = ?",
-            (new_status, resolution_note, fulfillment_status, now, proposal_id, expected_sha),
+def list_proposals(
+    rt: CompanyRuntime, *, status: str | None = None, limit: int = 100
+) -> tuple[ProposalRecord, ...]:
+    """List proposals optionally filtered by `status`."""
+    bounded = max(1, min(limit, 500))
+    if status is not None:
+        rows = rt.db.fetchall(
+            "SELECT * FROM proposals WHERE status = ? ORDER BY created_at DESC LIMIT ?",
+            (status, bounded),
         )
-        if cur.rowcount != 1:
+    else:
+        rows = rt.db.fetchall(
+            "SELECT * FROM proposals ORDER BY created_at DESC LIMIT ?", (bounded,)
+        )
+    return tuple(row_to_proposal(dict(r)) for r in rows)
+
+
+def _validate_proposal_action(
+    prop: ProposalRecord,
+    action: ResolutionAction,
+    reconcile_outcome: ReconcileOutcome | None,
+    *,
+    ext_action_status: str | None,
+) -> None:
+    if prop.action_kind == "external_action" and ext_action_status == "unknown":
+        if action != "reconcile" or reconcile_outcome not in {"succeeded", "failed"}:
+            raise ValidationError(
+                "invalid_action",
+                "Unknown action needs action='reconcile' with outcome='succeeded'|'failed'.",
+            )
+        return
+    if action == "reconcile":
+        raise ValidationError(
+            "invalid_action", "reconcile is valid only for unknown external actions."
+        )
+
+
+async def resolve_proposal(
+    rt: CompanyRuntime,
+    *,
+    proposal_id: str,
+    action: ResolutionAction,
+    expected_payload_sha256: str,
+    resolution_note: str = "",
+    reconcile_outcome: ReconcileOutcome | None = None,
+) -> ProposalRecord:
+    """Resolve one pending `Proposal` pinned by `payload_sha256` and auto-mirror founder note."""
+    now = rt.now_iso()
+    clean_note = rt.scrubber.scrub_text(resolution_note.strip())
+
+    # Phase 1: Atomic CAS check and status transition
+    with rt.db.write_tx() as tx:
+        p_row = tx.fetchone("SELECT * FROM proposals WHERE proposal_id = ?", (proposal_id,))
+        if p_row is None:
+            raise NotFoundError("proposal_not_found", f"Proposal {proposal_id!r} not found.")
+        prop = row_to_proposal(dict(p_row))
+        if prop.status != "pending":
+            raise ConflictError("proposal_already_resolved", f"Proposal is already {prop.status}.")
+        if prop.payload_sha256 != expected_payload_sha256:
             raise ConflictError(
-                "proposal_not_pending",
-                "Proposal was already resolved or payload_sha256 did not match.",
+                "stale_payload_sha256",
+                "Proposal payload_sha256 mismatch; re-read proposal before resolving.",
             )
-
-    def _require_active_agent_and_blocked_task_tx(
-        self, tx: SqlTx, *, agent_id: str, task_id: str
-    ) -> None:
-        ag = tx.fetchone("SELECT status FROM agents WHERE agent_id = ?", (agent_id,))
-        if ag is None:
-            raise NotFoundError("agent_not_found", f"Agent not found: {agent_id}")
-        if str(ag["status"]) != "active":
-            raise ConflictError("agent_not_active", "Resume agent before approving its proposal.")
-        task = tx.fetchone("SELECT status FROM tasks WHERE task_id = ?", (task_id,))
-        if task is None:
-            raise NotFoundError("task_not_found", f"Task not found: {task_id}")
-        if str(task["status"]) != "blocked_proposal":
-            raise ConflictError("task_not_blocked", f"Task {task_id} is {task['status']!r}.")
-
-    def _resolve_simple_proposal(
-        self,
-        *,
-        prop: Mapping[str, object],
-        action: ProposalAction,
-        expected_sha: str,
-        note: str,
-        now: str,
-    ) -> dict[str, object]:
-        if action == "reconcile":
-            raise ValidationError(
-                "invalid_action", "This proposal kind does not support reconcile."
+        ext_status: str | None = None
+        if prop.external_action_id is not None:
+            ea_row = tx.fetchone(
+                "SELECT status FROM external_actions WHERE external_action_id = ?",
+                (prop.external_action_id,),
             )
-        prop_id, task_id, kind = (
-            str(prop["proposal_id"]),
-            str(prop["task_id"]),
-            str(prop["action_kind"]),
+            ext_status = str(ea_row["status"]) if ea_row is not None else None
+        _validate_proposal_action(prop, action, reconcile_outcome, ext_action_status=ext_status)
+        if action in {"approve", "steer"}:
+            assert_company_active(rt, tx=tx)
+
+        status_map: dict[ResolutionAction, str] = {
+            "approve": "approved",
+            "steer": "steered",
+            "reject": "rejected",
+            "reconcile": "reconciled",
+        }
+        needs_fulfill = action == "approve" and prop.action_kind in {
+            "gated_changeset",
+            "external_action",
+        }
+        fulfill_state = "pending" if needs_fulfill else "completed"
+        cur = tx.execute(
+            """
+            UPDATE proposals
+            SET status = ?, resolution_note = ?, fulfillment_status = ?, resolved_at = ?
+            WHERE proposal_id = ? AND status = 'pending'
+            """,
+            (status_map[action], clean_note or None, fulfill_state, now, proposal_id),
         )
-        new_status = {"approve": "approved", "steer": "steered", "reject": "rejected"}[action]
-        with self._company.db.write_tx() as tx:
-            if action in {"approve", "steer"}:
-                self._company.require_active_company(tx)
-            self._cas_proposal_tx(
-                tx,
-                proposal_id=prop_id,
-                expected_sha=expected_sha,
-                new_status=new_status,
-                resolution_note=note,
-                fulfillment_status="none",
-                now=now,
-            )
-            if action == "reject":
-                child_row = tx.fetchone(
-                    "SELECT task_id, parent_task_id, mode, pending_merge_id "
-                    "FROM tasks WHERE task_id = ?",
-                    (task_id,),
-                )
-                assert_no_inflight_task_work_tx(
-                    tx,
-                    task_id=task_id,
-                    pending_merge_id=(
-                        child_row["pending_merge_id"] if child_row is not None else None
-                    ),
-                    verb="reject proposal",
-                )
-                supersede_task_proposals_and_held_actions_tx(
-                    tx, task_id=task_id, now=now, exclude_proposal_id=prop_id
-                )
-                cur = tx.execute(
-                    "UPDATE tasks SET status = 'cancelled', completed_at = ?, updated_at = ? "
-                    "WHERE task_id = ? AND status = 'blocked_proposal'",
-                    (now, now, task_id),
-                )
-                if cur.rowcount == 1 and child_row is not None:
-                    self._company.notify_parent_task_tx(
-                        tx,
-                        child_row=child_row,
-                        outcome_text="cancelled (proposal rejected)",
-                        now=now,
-                    )
-            else:
-                self._company.append_task_update(
-                    tx,
-                    task_id=task_id,
-                    source="proposal",
-                    text=f"Founder {new_status}: {note or 'proceed'}",
-                )
-                unblock_task_if_no_open_proposals_tx(tx, task_id=task_id, now=now)
-            self._company.record_audit(
-                tx,
-                actor_type="founder",
-                actor_id="founder",
-                event_type=f"proposal.{action}",
-                resource_type="proposal",
-                resource_id=prop_id,
-                detail={"action_kind": kind},
-            )
-            res = require_row(
-                tx.fetchone("SELECT * FROM proposals WHERE proposal_id = ?", (prop_id,)), "proposal"
-            )
-        self._company.emit_event("proposal.resolved", {"proposal_id": prop_id, "action": action})
-        return res
-
-    def _parse_gated_merge_payload(self, prop: Mapping[str, object]) -> tuple[str, int, str]:
-        try:
-            raw = json.loads(str(prop["payload_json"]))
-            parsed = _GatedMergePayload.model_validate(raw)
-        except (TypeError, ValueError, PydanticValidationError) as exc:
-            msg = (
-                format_pydantic_errors(exc)
-                if isinstance(exc, PydanticValidationError)
-                else "Malformed gated_merge payload."
-            )
-            raise InvariantError("invalid_proposal_payload", msg) from exc
-        return (
-            parsed.checked_sha,
-            parsed.expected_update_seq,
-            str(parsed.summary or prop["summary"]),
+        if cur.rowcount == 0:
+            raise ConflictError("proposal_race", "Proposal was resolved concurrently.")
+        write_audit(
+            rt,
+            tx,
+            actor_type="founder",
+            actor_id="founder",
+            event_type="proposal.resolved",
+            resource_type="proposal",
+            resource_id=proposal_id,
+            detail={"action": action, "action_kind": prop.action_kind},
         )
+        resolved_row = tx.fetchone("SELECT * FROM proposals WHERE proposal_id = ?", (proposal_id,))
 
-    def _recover_failed_gated_merge_tx(self, *, prop_id: str, task_id: str, reason: str) -> None:
-        now = now_utc_str(self._company.clock)
-        with self._company.db.write_tx() as tx:
-            task = tx.fetchone(
-                "SELECT status, pending_merge_id FROM tasks WHERE task_id = ?", (task_id,)
-            )
-            if task is not None and (task["status"] == "done" or task["pending_merge_id"]):
-                return
-            cur = tx.execute(
-                "UPDATE proposals SET fulfillment_status = 'failed' "
-                "WHERE proposal_id = ? AND fulfillment_status = 'pending'",
-                (prop_id,),
-            )
-            if cur.rowcount == 1 and task is not None:
-                self._company.append_task_update(
-                    tx,
-                    task_id=task_id,
-                    source="proposal",
-                    text=f"Approved gated_merge {prop_id} did not complete: {reason[:300]}",
-                )
-                unblock_task_if_no_open_proposals_tx(tx, task_id=task_id, now=now)
+    if resolved_row is None:
+        raise InvariantError("proposal_missing", f"Proposal {proposal_id!r} missing.")
+    resolved = row_to_proposal(dict(resolved_row))
 
-    async def _approve_gated_merge(
-        self,
-        *,
-        comp_status: str,
-        prop: Mapping[str, object],
-        expected_sha: str,
-        note: str,
-        now: str,
-    ) -> dict[str, object]:
-        if comp_status != "active":
-            raise PausedError("company_paused", "Cannot approve gated_merge while paused.")
-        prop_id, task_id, agent_id = (
-            str(prop["proposal_id"]),
-            str(prop["task_id"]),
-            str(prop["agent_id"]),
-        )
-        checked_sha, expected_seq, summary = self._parse_gated_merge_payload(prop)
-        with self._company.db.write_tx() as tx:
-            self._company.require_active_company(tx)
-            self._require_active_agent_and_blocked_task_tx(tx, agent_id=agent_id, task_id=task_id)
-            self._cas_proposal_tx(
-                tx,
-                proposal_id=prop_id,
-                expected_sha=expected_sha,
-                new_status="approved",
-                resolution_note=note,
-                fulfillment_status="pending",
-                now=now,
-            )
-            self._company.record_audit(
-                tx,
-                actor_type="founder",
-                actor_id="founder",
-                event_type="proposal.approve",
-                resource_type="proposal",
-                resource_id=prop_id,
-                detail={"action_kind": "gated_merge"},
-            )
-        try:
-            merge_res = await self._merge_gate.fulfill_approved_gated_merge(
-                proposal_id=prop_id,
-                task_id=task_id,
-                checked_sha=checked_sha,
-                expected_update_seq=expected_seq,
-                summary=summary,
-            )
-        except BaseException as exc:
-            self._recover_failed_gated_merge_tx(
-                prop_id=prop_id,
-                task_id=task_id,
-                reason=self._company.scrubber.scrub_text(f"{type(exc).__name__}: {exc}"),
-            )
-            raise
-        with self._company.db.read_tx() as tx:
-            updated = require_row(
-                tx.fetchone("SELECT * FROM proposals WHERE proposal_id = ?", (prop_id,)), "proposal"
-            )
-        self._company.emit_event(
-            "proposal.resolved",
-            {"proposal_id": prop_id, "action": "approve", "merge": merge_res.status},
-        )
-        return {**updated, "merge_status": merge_res.status, "merge_sha": merge_res.merge_sha}
+    # Phase 2: Execute deterministic fulfillment FIRST (so company.git base_main_sha matches)
+    final = await _apply_resolution_effect(
+        rt, resolved, action=action, note=clean_note, reconcile_outcome=reconcile_outcome
+    )
 
-    def _resolve_unknown_reconcile(
-        self,
-        *,
-        company_id: str,
-        prop: Mapping[str, object],
-        ext_id: str,
-        expected_sha: str,
-        note: str,
-        reconcile_outcome: ReconcileOutcome | None,
-        now: str,
-    ) -> dict[str, object]:
-        if reconcile_outcome not in _VALID_RECONCILE_OUTCOMES:
-            raise ValidationError(
-                "invalid_reconcile_outcome",
-                "Reconciling requires reconcile_outcome='succeeded'|'failed'.",
-            )
-        prop_id, task_id = str(prop["proposal_id"]), str(prop["task_id"])
-        with self._company.db.write_tx() as tx:
-            ext_row = tx.fetchone(
-                "SELECT * FROM external_actions WHERE external_action_id = ?", (ext_id,)
-            )
-            if ext_row is None or str(ext_row["status"]) != "unknown":
-                raise ConflictError("action_not_unknown", "External action is no longer unknown.")
-            self._cas_proposal_tx(
-                tx,
-                proposal_id=prop_id,
-                expected_sha=expected_sha,
-                new_status="reconciled",
-                resolution_note=note,
-                fulfillment_status="none",
-                now=now,
-            )
-            new_reserved = int(str(ext_row["budget_reserved"]))
-            if reconcile_outcome == "failed" and new_reserved == 1:
-                if ext_row["budget_window_key"] and ext_row["amount_micros"] is not None:
-                    release_financial_window(
-                        tx,
-                        company_id=company_id,
-                        month_key=str(ext_row["budget_window_key"]),
-                        amount_micros=int(str(ext_row["amount_micros"])),
-                        now=now,
-                    )
-                new_reserved = 0
-            sum_json = json.dumps(
-                {"reconcile_outcome": reconcile_outcome, "note": note}, sort_keys=True
-            )
-            cur = tx.execute(
-                "UPDATE external_actions SET status = 'reconciled', budget_reserved = ?, "
-                "response_summary_json = ?, updated_at = ? "
-                "WHERE external_action_id = ? AND status = 'unknown'",
-                (new_reserved, sum_json, now, ext_id),
-            )
-            if cur.rowcount != 1:
-                raise ConflictError("action_not_unknown", "External action is no longer unknown.")
-            self._company.append_task_update(
-                tx,
-                task_id=task_id,
-                source="proposal",
-                text=f"Founder reconciled unknown action {ext_id} as {reconcile_outcome}: {note}",
-            )
-            unblock_task_if_no_open_proposals_tx(tx, task_id=task_id, now=now)
-            self._company.record_audit(
-                tx,
-                actor_type="founder",
-                actor_id="founder",
-                event_type="proposal.reconcile",
-                resource_type="proposal",
-                resource_id=prop_id,
-                detail={"reconcile_outcome": reconcile_outcome, "external_action_id": ext_id},
-            )
-            res = require_row(
-                tx.fetchone("SELECT * FROM proposals WHERE proposal_id = ?", (prop_id,)), "proposal"
-            )
-        self._company.emit_event(
-            "proposal.resolved", {"proposal_id": prop_id, "action": "reconcile"}
-        )
-        return res
-
-    def _prepare_approved_held_tx(
-        self, *, prop: Mapping[str, object], ext_id: str, expected_sha: str, note: str
-    ) -> tuple[str, dict[str, object], dict[str, object], dict[str, object], str | None]:
-        prop_id, task_id, agent_id = (
-            str(prop["proposal_id"]),
-            str(prop["task_id"]),
-            str(prop["agent_id"]),
-        )
-        now_dt = self._company.clock.now_utc()
-        now, month_key = format_utc(now_dt), utc_month_key(now_dt)
-        with self._company.db.write_tx() as tx:
-            comp, _ = self._company.require_active_company(tx)
-            company_id = str(comp["company_id"])
-            self._require_active_agent_and_blocked_task_tx(tx, agent_id=agent_id, task_id=task_id)
-            ext_row = tx.fetchone(
-                "SELECT * FROM external_actions WHERE external_action_id = ?", (ext_id,)
-            )
-            if ext_row is None or str(ext_row["status"]) != "held":
-                raise ConflictError("action_not_held", "External action is no longer held.")
-            risk = str(ext_row["action_risk"])
-            connector_id = str(ext_row["connector_id"])
-            assert_no_unknown_blocking_actions_tx(
-                tx, task_id=task_id, connector_id=connector_id, action_risk=risk
-            )
-            conn = tx.fetchone(
-                "SELECT * FROM connectors WHERE connector_id = ? AND enabled = 1",
-                (str(ext_row["connector_id"]),),
-            )
-            if conn is None:
-                raise ConflictError("connector_disabled", "Connector is disabled or missing.")
-            connector_row = dict(conn)
-            assert_agent_connector_allowed_tx(
-                tx, agent_id=agent_id, connector_slug=str(connector_row["slug"])
-            )
-            secret_val = self._outbound.load_active_connector_secret(tx, connector_row["secret_id"])
-            enforce_and_debit_commons_quota_tx(
-                tx,
-                connector=connector_row,
-                agent_id=agent_id,
-                task_priority=1,
-                epoch_seconds=int(now_dt.timestamp()),
-                now=now,
-                allow_override=True,
-            )
-            self._cas_proposal_tx(
-                tx,
-                proposal_id=prop_id,
-                expected_sha=expected_sha,
-                new_status="approved",
-                resolution_note=note,
-                fulfillment_status="pending",
-                now=now,
-            )
-            budget_res, win_key = (0, None)
-            if str(ext_row["action_risk"]) == "financial" and ext_row["amount_micros"] is not None:
-                debit_financial_window(
-                    tx,
-                    company_id=company_id,
-                    month_key=month_key,
-                    amount_micros=int(str(ext_row["amount_micros"])),
-                    now=now,
-                )
-                budget_res, win_key = 1, month_key
-            cur = tx.execute(
-                "UPDATE external_actions SET status = 'executing', budget_window_key = ?, "
-                "budget_reserved = ?, updated_at = ? "
-                "WHERE external_action_id = ? AND status = 'held' AND budget_reserved = 0",
-                (win_key, budget_res, now, ext_id),
-            )
-            if cur.rowcount != 1:
-                raise ConflictError("action_not_held", "External action is no longer held.")
-            self._company.record_audit(
-                tx,
-                actor_type="founder",
-                actor_id="founder",
-                event_type="proposal.approve",
-                resource_type="proposal",
-                resource_id=prop_id,
-                detail={"external_action_id": ext_id},
-            )
-            req_data = json.loads(str(ext_row["request_json"]))
-            return company_id, dict(ext_row), connector_row, dict(req_data), secret_val
-
-    async def _approve_held_external_action(
-        self, *, prop: Mapping[str, object], ext_id: str, expected_sha: str, note: str
-    ) -> dict[str, object]:
-        prop_id = str(prop["proposal_id"])
-        company_id, ext_row, connector_row, req_data, secret_val = self._prepare_approved_held_tx(
-            prop=prop, ext_id=ext_id, expected_sha=expected_sha, note=note
-        )
-        raw_tool = req_data.get("tool_name")
-        clean_tool = raw_tool.strip() if isinstance(raw_tool, str) and raw_tool.strip() else None
-        raw_args = req_data.get("arguments")
-        dispatch_result = await self._outbound.dispatch_and_settle_executing(
-            company_id=company_id,
-            ext_id=ext_id,
-            connector=connector_row,
-            method=str(ext_row["method"]),
-            path=str(ext_row["path"]),
-            tool_name=clean_tool,
-            body=req_data.get("body"),
-            arguments=raw_args if isinstance(raw_args, dict) else None,
-            secret_value=secret_val,
-            proposal_id_to_close=prop_id,
-            append_task_note=True,
-        )
-        with self._company.db.read_tx() as tx:
-            updated = require_row(
-                tx.fetchone("SELECT * FROM proposals WHERE proposal_id = ?", (prop_id,)), "proposal"
-            )
-        self._company.emit_event("proposal.resolved", {"proposal_id": prop_id, "action": "approve"})
-        return {**updated, "dispatch": dispatch_result}
-
-    def _cancel_held_external_action(
-        self,
-        *,
-        prop: Mapping[str, object],
-        ext_id: str,
-        action: Literal["steer", "reject"],
-        expected_sha: str,
-        note: str,
-        now: str,
-    ) -> dict[str, object]:
-        prop_id, task_id = str(prop["proposal_id"]), str(prop["task_id"])
-        new_status = "steered" if action == "steer" else "rejected"
-        verb = "steered" if action == "steer" else "denied"
-        with self._company.db.write_tx() as tx:
-            if action == "steer":
-                self._company.require_active_company(tx)
-            self._cas_proposal_tx(
-                tx,
-                proposal_id=prop_id,
-                expected_sha=expected_sha,
-                new_status=new_status,
-                resolution_note=note,
-                fulfillment_status="none",
-                now=now,
-            )
-            cur = tx.execute(
-                "UPDATE external_actions SET status = 'cancelled', updated_at = ? "
-                "WHERE external_action_id = ? AND status = 'held'",
-                (now, ext_id),
-            )
-            if cur.rowcount != 1:
-                raise ConflictError("action_not_held", "External action is no longer held.")
-            self._company.append_task_update(
-                tx,
-                task_id=task_id,
-                source="proposal",
-                text=f"Founder {verb} held external action {ext_id}: {note}",
-            )
-            unblock_task_if_no_open_proposals_tx(tx, task_id=task_id, now=now)
-            self._company.record_audit(
-                tx,
-                actor_type="founder",
-                actor_id="founder",
-                event_type=f"proposal.{action}",
-                resource_type="proposal",
-                resource_id=prop_id,
-                detail={"external_action_id": ext_id},
-            )
-            res = require_row(
-                tx.fetchone("SELECT * FROM proposals WHERE proposal_id = ?", (prop_id,)), "proposal"
-            )
-        self._company.emit_event("proposal.resolved", {"proposal_id": prop_id, "action": action})
-        return res
-
-    async def _resolve_external_action_proposal(
-        self,
-        *,
-        comp_status: str,
-        company_id: str,
-        prop: Mapping[str, object],
-        ext_row: Mapping[str, object],
-        action: ProposalAction,
-        expected_sha: str,
-        note: str,
-        reconcile_outcome: ReconcileOutcome | None,
-        now: str,
-    ) -> dict[str, object]:
-        ext_id, ext_status = str(ext_row["external_action_id"]), str(ext_row["status"])
-        if ext_status == "unknown":
-            if action != "reconcile":
-                raise ValidationError("invalid_action", "Unknown actions require 'reconcile'.")
-            return self._resolve_unknown_reconcile(
-                company_id=company_id,
-                prop=prop,
-                ext_id=ext_id,
-                expected_sha=expected_sha,
-                note=note,
-                reconcile_outcome=reconcile_outcome,
-                now=now,
-            )
-        if ext_status != "held":
-            raise ConflictError("action_not_resolvable", f"External action status={ext_status!r}.")
-        if action == "reconcile":
-            raise ValidationError("invalid_action", "Held external actions cannot be reconciled.")
-        if action == "approve":
-            if comp_status != "active":
-                raise PausedError("company_paused", "Cannot approve external_action while paused.")
-            return await self._approve_held_external_action(
-                prop=prop, ext_id=ext_id, expected_sha=expected_sha, note=note
-            )
-        return self._cancel_held_external_action(
-            prop=prop, ext_id=ext_id, action=action, expected_sha=expected_sha, note=note, now=now
-        )
-
-    async def resolve_proposal(
-        self,
-        *,
-        proposal_id: str,
-        action: ProposalAction,
-        expected_payload_sha256: str,
-        resolution_note: str = "",
-        reconcile_outcome: ReconcileOutcome | None = None,
-    ) -> dict[str, object]:
-        """Resolve one pending `Proposal` following the exact `(action_kind x action)` matrix."""
-        if action not in _VALID_PROPOSAL_ACTIONS:
-            raise ValidationError("invalid_action", f"Unsupported proposal action: {action!r}")
-        clean_note = self._company.scrubber.scrub_text(resolution_note.strip())
-        now = now_utc_str(self._company.clock)
-        with self._company.db.read_tx() as tx:
-            comp = self._company.require_company_row(tx)
-            company_id, comp_status = str(comp["company_id"]), str(comp["status"])
-            prop = tx.fetchone("SELECT * FROM proposals WHERE proposal_id = ?", (proposal_id,))
-            if prop is None:
-                raise NotFoundError("proposal_not_found", f"Proposal not found: {proposal_id}")
-            if str(prop["status"]) != "pending":
-                raise ConflictError("proposal_not_pending", "Proposal is already resolved.")
-            if str(prop["payload_sha256"]) != expected_payload_sha256:
-                raise ConflictError("payload_sha256_mismatch", "Pinned payload_sha256 mismatch.")
-            ext_row = (
-                tx.fetchone(
-                    "SELECT * FROM external_actions WHERE external_action_id = ?",
-                    (str(prop["external_action_id"]),),
-                )
-                if prop["external_action_id"]
-                else None
-            )
-        kind = str(prop["action_kind"])
-        if kind == "decision" or (kind == "gated_merge" and action != "approve"):
-            return self._resolve_simple_proposal(
-                prop=prop,
-                action=action,
-                expected_sha=expected_payload_sha256,
-                note=clean_note,
-                now=now,
-            )
-        if kind == "gated_merge":
-            return await self._approve_gated_merge(
-                comp_status=comp_status,
-                prop=prop,
-                expected_sha=expected_payload_sha256,
-                note=clean_note,
-                now=now,
-            )
-        if kind != "external_action" or ext_row is None:
-            raise InvariantError("invalid_proposal_state", f"Malformed proposal {proposal_id}.")
-        return await self._resolve_external_action_proposal(
-            comp_status=comp_status,
-            company_id=company_id,
-            prop=prop,
-            ext_row=ext_row,
+    # Mirror non-empty founder judgment into Company Memory Taste Anchors AFTER fulfillment
+    if clean_note:
+        await mirror_founder_resolution_note(
+            rt,
+            proposal_id=proposal_id,
+            title=resolved.title,
             action=action,
-            expected_sha=expected_payload_sha256,
-            note=clean_note,
-            reconcile_outcome=reconcile_outcome,
-            now=now,
+            resolution_note=clean_note,
+        )
+    rt.events.publish(
+        "proposal.resolved", rt.now_iso(), {"proposal_id": proposal_id, "status": final.status}
+    )
+    rt.signal_wakeup()
+    return final
+
+
+async def _apply_resolution_effect(
+    rt: CompanyRuntime,
+    prop: ProposalRecord,
+    *,
+    action: ResolutionAction,
+    note: str,
+    reconcile_outcome: ReconcileOutcome | None,
+) -> ProposalRecord:
+    if prop.action_kind == "decision":
+        await _settle_decision(rt, prop, action=action, note=note)
+    elif prop.action_kind == "gated_changeset":
+        await _settle_gated_changeset(rt, prop, action=action, note=note)
+    elif prop.action_kind == "external_action":
+        await _settle_external_action_proposal(
+            rt, prop, action=action, note=note, reconcile_outcome=reconcile_outcome
+        )
+    row = rt.db.fetchone("SELECT * FROM proposals WHERE proposal_id = ?", (prop.proposal_id,))
+    if row is None:
+        raise InvariantError("proposal_missing", f"Proposal {prop.proposal_id!r} missing.")
+    return row_to_proposal(dict(row))
+
+
+async def _settle_decision(
+    rt: CompanyRuntime, prop: ProposalRecord, *, action: ResolutionAction, note: str
+) -> None:
+    if prop.work_id is None:
+        return
+    if action == "reject":
+        await cancel_work_cascade(rt, work_id=prop.work_id, reason=note or "Decision rejected.")
+        return
+    with rt.db.write_tx() as tx:
+        append_work_update_tx(
+            rt,
+            tx,
+            work_id=prop.work_id,
+            actor_type="founder",
+            actor_id="founder",
+            kind=f"decision_{action}",
+            note=note or f"Founder {action}d decision.",
+            requeue_if_waiting_or_blocked=True,
         )
 
-    def _reconcile_stale_fulfillments_tx(self, tx: SqlTx, now: str) -> None:
-        # Close pending fulfillments whose external_action is no longer executing.
+
+def _complete_gated_changeset_proposal(
+    rt: CompanyRuntime,
+    prop: ProposalRecord,
+    changeset_id: str,
+    *,
+    close_work_done: bool,
+) -> None:
+    with rt.db.write_tx() as tx:
         tx.execute(
-            "UPDATE proposals SET fulfillment_status = CASE "
-            "WHEN (SELECT status FROM external_actions e "
-            "      WHERE e.external_action_id = proposals.external_action_id) = 'succeeded' "
-            "THEN 'completed' ELSE 'failed' END "
-            "WHERE action_kind = 'external_action' AND fulfillment_status = 'pending' "
-            "AND external_action_id IN ("
-            "  SELECT external_action_id FROM external_actions WHERE status != 'executing'"
-            ")"
+            "UPDATE proposals SET fulfillment_status = 'completed' WHERE proposal_id = ?",
+            (prop.proposal_id,),
         )
-        # Recover orphaned pre-Phase-A gated_merge proposals whose task never reached Phase A/done.
-        while True:
-            rows, trunc = tx.fetch_bounded(
-                "SELECT p.proposal_id, p.task_id FROM proposals p "
-                "JOIN tasks t ON t.task_id = p.task_id "
-                "WHERE p.action_kind = 'gated_merge' AND p.status = 'approved' "
-                "AND p.fulfillment_status = 'pending' "
-                "AND t.status != 'done' AND t.pending_merge_id IS NULL "
-                "ORDER BY p.proposal_id ASC",
-                limit=500,
+        if not close_work_done and prop.work_id:
+            append_work_update_tx(
+                rt,
+                tx,
+                work_id=prop.work_id,
+                actor_type="founder",
+                actor_id="founder",
+                kind="checkpoint_merged",
+                note=f"Approved checkpoint {changeset_id} merged; resume remaining work.",
+                requeue_if_waiting_or_blocked=True,
             )
-            for row in rows:
-                pid, tid = str(row["proposal_id"]), str(row["task_id"])
+    if not close_work_done:
+        rt.signal_wakeup()
+
+
+def _mark_gated_proposal_failed(
+    rt: CompanyRuntime,
+    prop: ProposalRecord,
+    changeset_id: str,
+    *,
+    kind: str,
+    reason: str,
+) -> None:
+    now = rt.now_iso()
+    with rt.db.write_tx() as tx:
+        tx.execute(
+            "UPDATE proposals SET fulfillment_status = 'failed' WHERE proposal_id = ?",
+            (prop.proposal_id,),
+        )
+        tx.execute(
+            "UPDATE changesets SET status = 'rejected', updated_at = ? WHERE changeset_id = ?",
+            (now, changeset_id),
+        )
+        if prop.work_id:
+            append_work_update_tx(
+                rt,
+                tx,
+                work_id=prop.work_id,
+                actor_type="system",
+                actor_id="proposals",
+                kind=kind,
+                note=reason,
+                requeue_if_waiting_or_blocked=True,
+            )
+
+
+async def _settle_gated_changeset(
+    rt: CompanyRuntime, prop: ProposalRecord, *, action: ResolutionAction, note: str
+) -> None:
+    now = rt.now_iso()
+    if prop.changeset_id is None:
+        return
+    if action == "reject":
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                "UPDATE changesets SET status = 'rejected', updated_at = ? WHERE changeset_id = ?",
+                (now, prop.changeset_id),
+            )
+        if prop.work_id:
+            await cancel_work_cascade(
+                rt, work_id=prop.work_id, reason=note or "Changeset rejected."
+            )
+        return
+    if action == "steer":
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                "UPDATE changesets SET status = 'rejected', updated_at = ? WHERE changeset_id = ?",
+                (now, prop.changeset_id),
+            )
+            if prop.work_id:
+                append_work_update_tx(
+                    rt,
+                    tx,
+                    work_id=prop.work_id,
+                    actor_type="founder",
+                    actor_id="founder",
+                    kind="proposal_steered",
+                    note=note or "Founder steered changeset.",
+                    requeue_if_waiting_or_blocked=True,
+                )
+        return
+
+    c_row = rt.db.fetchone("SELECT * FROM changesets WHERE changeset_id = ?", (prop.changeset_id,))
+    if c_row is None:
+        raise NotFoundError("changeset_not_found", f"Changeset {prop.changeset_id!r} missing.")
+    chg = row_to_changeset(dict(c_row))
+    ws = get_workspace_by_id(rt, chg.workspace_id)
+    current_head = await resolve_ref_sha(
+        pathlib.Path(ws.root_path), f"refs/heads/{ws.default_branch}"
+    )
+    payload = json.loads(prop.payload_json or "{}")
+    stale = prop.base_main_sha is not None and current_head != prop.base_main_sha
+    checks_ok, _ = (
+        (False, [])
+        if stale
+        else await run_standing_checks_on_commit(rt, ws, commit_sha=chg.checked_sha)
+    )
+    if stale or not checks_ok:
+        reason = (
+            "Base main advanced since proposal was created; rebase and submit a new proposal."
+            if stale
+            else "Standing checks failed during proposal fulfillment."
+        )
+        _mark_gated_proposal_failed(
+            rt, prop, chg.changeset_id, kind="proposal_fulfillment_failed", reason=reason
+        )
+        return
+
+    close_work_done = payload.get("action", "complete") == "complete"
+    try:
+        await land_changeset_three_step(
+            rt,
+            changeset_id=chg.changeset_id,
+            expected_branch_sha=prop.base_main_sha,
+            audited_by="founder_approved",
+            close_work_done=close_work_done,
+        )
+        _complete_gated_changeset_proposal(
+            rt, prop, chg.changeset_id, close_work_done=close_work_done
+        )
+    except PausedError:
+        raise
+    except ConflictError as exc:
+        _mark_gated_proposal_failed(
+            rt, prop, chg.changeset_id, kind="proposal_merge_conflict", reason=exc.message
+        )
+
+
+async def _dispatch_approved_external_action(
+    rt: CompanyRuntime,
+    prop: ProposalRecord,
+    ea: ExternalActionRecord,
+    now: str,
+) -> None:
+    c_row = rt.db.fetchone("SELECT * FROM connectors WHERE connector_id = ?", (ea.connector_id,))
+    if c_row is None:
+        raise NotFoundError("connector_not_found", f"Connector {ea.connector_id!r} missing.")
+    conn = row_to_connector(dict(c_row))
+    req = json.loads(ea.request_json or "{}")
+    with rt.db.write_tx() as tx:
+        tx.execute(
+            """
+            UPDATE external_actions SET status = 'cancelled', updated_at = ?
+            WHERE external_action_id = ?
+            """,
+            (now, ea.external_action_id),
+        )
+    try:
+        dispatched = await execute_external_call(
+            rt,
+            work_id=ea.work_id,
+            run_id=ea.run_id,
+            agent_id=ea.agent_id,
+            connector_slug=conn.slug,
+            client_call_id=f"approved:{prop.proposal_id}",
+            method=ea.method,
+            path=ea.path,
+            body=req.get("body"),
+            amount_micros=ea.amount_micros,
+            is_mcp_tool=(conn.kind == "mcp"),
+            mcp_arguments=req.get("mcp_arguments"),
+            founder_override=True,
+        )
+    except SourdoughError as exc:
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                "UPDATE proposals SET fulfillment_status = 'failed' WHERE proposal_id = ?",
+                (prop.proposal_id,),
+            )
+            if prop.work_id:
+                append_work_update_tx(
+                    rt,
+                    tx,
+                    work_id=prop.work_id,
+                    actor_type="system",
+                    actor_id="proposals",
+                    kind="action_approval_failed",
+                    note=f"Approved action dispatch failed: {exc.message}",
+                    requeue_if_waiting_or_blocked=True,
+                )
+        raise
+    with rt.db.write_tx() as tx:
+        tx.execute(
+            "UPDATE proposals SET fulfillment_status = 'completed' WHERE proposal_id = ?",
+            (prop.proposal_id,),
+        )
+        if prop.work_id and dispatched.status in {"succeeded", "failed", "reconciled"}:
+            disp_note = (
+                f"Approved action dispatched: status={dispatched.status} "
+                f"({dispatched.external_action_id})."
+            )
+            append_work_update_tx(
+                rt,
+                tx,
+                work_id=prop.work_id,
+                actor_type="founder",
+                actor_id="founder",
+                kind="action_approved_dispatched",
+                note=disp_note,
+                requeue_if_waiting_or_blocked=True,
+            )
+
+
+async def _settle_external_action_proposal(
+    rt: CompanyRuntime,
+    prop: ProposalRecord,
+    *,
+    action: ResolutionAction,
+    note: str,
+    reconcile_outcome: ReconcileOutcome | None,
+) -> None:
+    now = rt.now_iso()
+    if prop.external_action_id is None:
+        return
+    ea_row = rt.db.fetchone(
+        "SELECT * FROM external_actions WHERE external_action_id = ?", (prop.external_action_id,)
+    )
+    if ea_row is None:
+        return
+    ea = row_to_external_action(dict(ea_row))
+
+    if action == "reconcile":
+        with rt.db.write_tx() as tx:
+            live_row = tx.fetchone(
+                "SELECT * FROM external_actions WHERE external_action_id = ?",
+                (prop.external_action_id,),
+            )
+            if live_row is None:
+                return
+            live_ea = row_to_external_action(dict(live_row))
+            if live_ea.status != "unknown":
+                return
+            company = get_company_required(rt, tx=tx)
+            if (
+                reconcile_outcome == "failed"
+                and live_ea.budget_reserved
+                and live_ea.budget_window_key
+                and live_ea.amount_micros
+            ):
+                release_financial_window(
+                    rt,
+                    tx,
+                    scope_ref=company.company_id,
+                    window_key=live_ea.budget_window_key,
+                    amount_micros=live_ea.amount_micros,
+                )
+            tx.execute(
+                """
+                UPDATE external_actions
+                SET status = 'reconciled',
+                    budget_reserved = CASE WHEN ? = 'failed' THEN 0 ELSE budget_reserved END,
+                    updated_at = ?
+                WHERE external_action_id = ? AND status = 'unknown'
+                """,
+                (reconcile_outcome, now, live_ea.external_action_id),
+            )
+            if prop.work_id:
+                rec_note = (
+                    f"Action {live_ea.external_action_id} reconciled as {reconcile_outcome}. {note}"
+                ).strip()
+                append_work_update_tx(
+                    rt,
+                    tx,
+                    work_id=prop.work_id,
+                    actor_type="founder",
+                    actor_id="founder",
+                    kind="action_reconciled",
+                    note=rec_note,
+                    requeue_if_waiting_or_blocked=True,
+                )
+        return
+
+    if action in {"reject", "steer"}:
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                """
+                UPDATE external_actions SET status = 'cancelled', updated_at = ?
+                WHERE external_action_id = ?
+                """,
+                (now, ea.external_action_id),
+            )
+            if prop.work_id:
+                append_work_update_tx(
+                    rt,
+                    tx,
+                    work_id=prop.work_id,
+                    actor_type="founder",
+                    actor_id="founder",
+                    kind=f"action_{action}",
+                    note=note or f"Held action {action}ed by founder.",
+                    requeue_if_waiting_or_blocked=True,
+                )
+        return
+
+    await _dispatch_approved_external_action(rt, prop, ea, now)
+
+
+def _inspect_pending_fulfillment_tx(
+    tx: WriteTransaction, prop: ProposalRecord
+) -> Literal["completed", "awaiting_reconcile", "failed"]:
+    if prop.action_kind == "gated_changeset" and prop.changeset_id:
+        c_row = tx.fetchone(
+            "SELECT status FROM changesets WHERE changeset_id = ?", (prop.changeset_id,)
+        )
+        if c_row is not None and str(c_row["status"]) == "merged":
+            return "completed"
+        return "failed"
+    if prop.action_kind == "external_action" and prop.external_action_id:
+        ea_row = tx.fetchone(
+            "SELECT work_id, connector_id FROM external_actions WHERE external_action_id = ?",
+            (prop.external_action_id,),
+        )
+        if ea_row is not None:
+            idem_raw = (
+                f"{ea_row['work_id']}:{ea_row['connector_id']}:approved:{prop.proposal_id}"
+            ).encode()
+            idem_key = hashlib.sha256(idem_raw).hexdigest()
+            disp_row = tx.fetchone(
+                "SELECT status FROM external_actions WHERE idempotency_key = ?", (idem_key,)
+            )
+            if disp_row is not None:
+                disp_status = str(disp_row["status"])
+                if disp_status in {"succeeded", "reconciled"}:
+                    return "completed"
+                if disp_status == "unknown":
+                    return "awaiting_reconcile"
+    return "failed"
+
+
+async def settle_pending_fulfillments(rt: CompanyRuntime) -> int:
+    """Crash recovery (`start == recover`): converge landed/succeeded vs unfinished proposals."""
+    rows = rt.db.fetchall(
+        "SELECT * FROM proposals WHERE status = 'approved' AND fulfillment_status = 'pending'"
+    )
+    settled = 0
+    for row in rows:
+        prop = row_to_proposal(dict(row))
+        with rt.db.write_tx() as tx:
+            verdict = _inspect_pending_fulfillment_tx(tx, prop)
+            if verdict == "awaiting_reconcile":
+                continue
+            if verdict == "completed":
+                tx.execute(
+                    "UPDATE proposals SET fulfillment_status = 'completed' WHERE proposal_id = ?",
+                    (prop.proposal_id,),
+                )
+            else:
                 tx.execute(
                     "UPDATE proposals SET fulfillment_status = 'failed' WHERE proposal_id = ?",
-                    (pid,),
+                    (prop.proposal_id,),
                 )
-                self._company.append_task_update(
-                    tx,
-                    task_id=tid,
-                    source="system",
-                    text=f"Recovered orphaned approved gated_merge {pid} on startup; resubmit.",
-                )
-                unblock_task_if_no_open_proposals_tx(tx, task_id=tid, now=now)
-            if not trunc:
-                break
-
-    def reconcile_executing_actions_on_startup(self) -> int:
-        """Crash recovery (`start == recover`): settle orphaned `executing` actions to `unknown`."""
-        now = now_utc_str(self._company.clock)
-        count = 0
-        sum_json = json.dumps({"error_code": "server_restarted_while_executing"}, sort_keys=True)
-        with self._company.db.write_tx() as tx:
-            while True:
-                executing, trunc = tx.fetch_bounded(
-                    "SELECT * FROM external_actions WHERE status = 'executing' "
-                    "ORDER BY external_action_id ASC",
-                    limit=500,
-                )
-                for row in executing:
-                    ext_id = str(row["external_action_id"])
-                    tx.execute(
-                        "UPDATE external_actions SET status = 'unknown', "
-                        "response_summary_json = ?, updated_at = ? "
-                        "WHERE external_action_id = ? AND status = 'executing'",
-                        (sum_json, now, ext_id),
+                if prop.work_id:
+                    rec_note = (
+                        f"Proposal {prop.proposal_id} interrupted during fulfillment; "
+                        "inspect and resubmit."
                     )
-                    reconcile_pid = upsert_unknown_reconciliation_proposal_tx(
-                        self._company,
+                    append_work_update_tx(
+                        rt,
                         tx,
-                        action_row=row,
-                        reason="Server restarted while external action was executing.",
-                        now=now,
-                    )
-                    self._company.record_audit(
-                        tx,
+                        work_id=prop.work_id,
                         actor_type="system",
-                        actor_id="startup_recovery",
-                        event_type="external_action.unknown",
-                        resource_type="external_action",
-                        resource_id=ext_id,
-                        detail={"reconcile_proposal_id": reconcile_pid},
+                        actor_id="recovery",
+                        kind="proposal_recovery",
+                        note=rec_note,
+                        requeue_if_waiting_or_blocked=True,
                     )
-                    count += 1
-                if not trunc:
-                    break
-            self._reconcile_stale_fulfillments_tx(tx, now)
-            offset = 0
-            while True:
-                unknowns, trunc = tx.fetch_bounded(
-                    "SELECT * FROM external_actions WHERE status = 'unknown' "
-                    "ORDER BY external_action_id ASC LIMIT -1 OFFSET ?",
-                    (offset,),
-                    limit=500,
-                )
-                for row in unknowns:
-                    upsert_unknown_reconciliation_proposal_tx(
-                        self._company,
-                        tx,
-                        action_row=row,
-                        reason="Unreconciled unknown external action recovered at startup.",
-                        now=now,
-                    )
-                if not trunc:
-                    break
-                offset += len(unknowns)
-        return count
+        settled += 1
+    return settled

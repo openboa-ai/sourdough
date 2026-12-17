@@ -1,0 +1,322 @@
+"""`HarnessWorker` implementing `WorkerPort` over `HarnessRegistry` + `SandboxProvider`."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import pathlib
+import shutil
+import tempfile
+import threading
+from typing import TYPE_CHECKING
+
+from sourdough.domain.types import (
+    CostBasis,
+    GuestPaths,
+    SandboxLaunchSpec,
+    TokenUsage,
+    WorkerRunResult,
+    WorkerRunSpec,
+)
+from sourdough.platform.egress.pricing import calculate_cost_micros
+from sourdough.platform.harnesses.acp import AcpHarnessDriver, run_acp_session
+from sourdough.platform.harnesses.claude import ClaudeHarnessDriver
+from sourdough.platform.harnesses.codex import CodexHarnessDriver
+from sourdough.platform.harnesses.gemini import GeminiHarnessDriver
+from sourdough.platform.harnesses.registry import HarnessDriver, HarnessInvocation, HarnessRegistry
+from sourdough.platform.harnesses.scripted import ScriptedHarnessDriver, execute_scripted_run
+from sourdough.platform.harnesses.usage import UsageAccumulator, build_genai_span_attributes
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from sourdough.domain.ports import SandboxProcess, SandboxProvider
+    from sourdough.platform.egress.llm_proxy import LlmBudgetProxy
+    from sourdough.platform.secrets import SecretScrubber
+
+
+def build_default_registry() -> HarnessRegistry:
+    """Create default open `HarnessRegistry` with `codex`, `claude`, `gemini`, `acp`, `scripted`."""
+    reg = HarnessRegistry()
+    reg.register(CodexHarnessDriver())
+    reg.register(ClaudeHarnessDriver())
+    reg.register(GeminiHarnessDriver())
+    reg.register(AcpHarnessDriver())
+    reg.register(ScriptedHarnessDriver())
+    return reg
+
+
+async def _pump_sandbox_process(
+    *,
+    proc: SandboxProcess,
+    driver: HarnessDriver,
+    inv: HarnessInvocation,
+    spec: WorkerRunSpec,
+    guest: GuestPaths,
+    acc: UsageAccumulator,
+    on_log: Callable[[str], None],
+) -> int:
+    if inv.use_acp_stdio:
+        await run_acp_session(proc=proc, spec=spec, guest_paths=guest, acc=acc, on_log=on_log)
+        await proc.kill()
+        return 0
+    await proc.write_stdin_and_close(inv.stdin_payload)
+
+    async def _read_out() -> None:
+        async for line in proc.iter_stdout_lines():
+            driver.parse_output_line(line, acc)
+            on_log(line)
+
+    async def _read_err() -> None:
+        async for line in proc.iter_stderr_lines():
+            on_log(f"[stderr] {line}")
+
+    await asyncio.gather(_read_out(), _read_err())
+    return await proc.wait()
+
+
+class HarnessWorker:
+    """Portable `WorkerPort` delegating containment to `SandboxProvider -> SandboxProcess`."""
+
+    def __init__(
+        self,
+        *,
+        sandbox: SandboxProvider,
+        scrubber: SecretScrubber,
+        registry: HarnessRegistry | None = None,
+        llm_proxy: LlmBudgetProxy | None = None,
+    ) -> None:
+        """Bind `WorkerPort` to swappable `SandboxProvider`, open registry, and scrubber."""
+        self._sandbox = sandbox
+        self._scrubber = scrubber
+        self._registry = registry if registry is not None else build_default_registry()
+        self._llm_proxy = llm_proxy
+        self._lock = threading.RLock()
+        self._active_procs: dict[str, SandboxProcess] = {}
+        self._active_tasks: dict[str, asyncio.Task[object]] = {}
+        self._killed_runs: set[str] = set()
+
+    @property
+    def registry(self) -> HarnessRegistry:
+        """Return the open `HarnessRegistry`."""
+        return self._registry
+
+    def default_provider_for_harness(self, harness: str) -> str | None:
+        """Look up default LLM provider directly from the open `HarnessRegistry`."""
+        return self._registry.get(harness).default_provider
+
+    async def kill_run(self, run_id: str) -> None:
+        """Terminate one active run immediately (`0ms`)."""
+        with self._lock:
+            self._killed_runs.add(run_id)
+            proc = self._active_procs.get(run_id)
+            task = self._active_tasks.get(run_id)
+        if proc is not None:
+            await proc.kill()
+        if task is not None:
+            task.cancel()
+
+    async def kill_all(self) -> None:
+        """Terminate all active runs immediately (`0ms` Company Pause)."""
+        with self._lock:
+            self._killed_runs.update(self._active_procs.keys())
+            self._killed_runs.update(self._active_tasks.keys())
+            procs = tuple(self._active_procs.values())
+            tasks = tuple(self._active_tasks.values())
+        await asyncio.gather(*(p.kill() for p in procs), return_exceptions=True)
+        for task in tasks:
+            task.cancel()
+
+    async def run(self, spec: WorkerRunSpec) -> WorkerRunResult:
+        """Execute one isolated run with scrubbed JSONL logging and lossless token telemetry."""
+        driver = self._registry.get(spec.harness)
+        self._scrubber.register_run(spec.run_id)
+        current_task = asyncio.current_task()
+        if current_task is not None:
+            with self._lock:
+                self._active_tasks[spec.run_id] = current_task
+        try:
+            if driver.driver_id == "scripted":
+                return await self._run_scripted(spec)
+            return await self._run_sandboxed(spec, driver)
+        finally:
+            with self._lock:
+                self._active_tasks.pop(spec.run_id, None)
+                self._active_procs.pop(spec.run_id, None)
+                self._killed_runs.discard(spec.run_id)
+            self._scrubber.finish_run(spec.run_id)
+
+    async def _run_scripted(self, spec: WorkerRunSpec) -> WorkerRunResult:
+        try:
+            async with asyncio.timeout(spec.timeout_seconds):
+                return await execute_scripted_run(spec)
+        except TimeoutError:
+            return WorkerRunResult(
+                exit_code=-9,
+                usage=TokenUsage(),
+                cost_micros=None,
+                cost_basis="unknown_killed",
+                timed_out=True,
+                killed=True,
+                error_message="Scripted run timed out.",
+            )
+        except asyncio.CancelledError:
+            return WorkerRunResult(
+                exit_code=-9,
+                usage=TokenUsage(),
+                cost_micros=None,
+                cost_basis="unknown_killed",
+                killed=True,
+                error_message="Run cancelled.",
+            )
+
+    def _resolve_cost(
+        self,
+        spec: WorkerRunSpec,
+        usage: TokenUsage,
+        *,
+        provider: str | None,
+        killed: bool,
+        saw_usage: bool,
+    ) -> tuple[TokenUsage, int | None, CostBasis]:
+        if self._llm_proxy is not None:
+            p_usage, p_micros, p_unpriced = self._llm_proxy.get_run_telemetry(spec.run_id)
+            if p_usage.input_tokens > 0 or p_usage.output_tokens > 0 or p_unpriced:
+                if p_unpriced or p_micros is None:
+                    return p_usage, None, ("unknown_killed" if killed else "unpriced_tokens")
+                return p_usage, p_micros, ("partial_proxy" if killed else "exact_proxy")
+        if killed and not saw_usage:
+            return TokenUsage(), None, "unknown_killed"
+        if not saw_usage and usage == TokenUsage():
+            return usage, None, ("unknown_killed" if killed else "unpriced_tokens")
+        cost_micros, basis = calculate_cost_micros(
+            model=spec.model, provider=provider, usage=usage, exact_source=False
+        )
+        return usage, cost_micros, basis
+
+    def _stage_invocation_files(self, stage_dir: pathlib.Path, inv: HarnessInvocation) -> None:
+        for rel_name, content in inv.staged_files:
+            target = stage_dir / rel_name
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+
+    async def _run_sandboxed(self, spec: WorkerRunSpec, driver: HarnessDriver) -> WorkerRunResult:
+        stage_dir = pathlib.Path(tempfile.mkdtemp(prefix=f"sd-cfg-{spec.run_id[-8:]}-"))
+        proc: SandboxProcess | None = None
+        acc = UsageAccumulator()
+        spec.log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_lines: list[str] = []
+
+        def _append_log(line: str) -> None:
+            log_lines.append(self._scrubber.scrub_text(line))
+
+        try:
+            guest = self._sandbox.resolve_guest_paths(
+                host_work_dir=spec.work_dir,
+                company_clone_dir=spec.company_clone_dir,
+                staged_config_dir=stage_dir,
+            )
+            inv = driver.prepare_invocation(spec, guest)
+            self._stage_invocation_files(stage_dir, inv)
+            extra_ro: tuple[tuple[pathlib.Path, str], ...] = (
+                ((stage_dir, guest.config_dir),) if guest.config_dir else ()
+            )
+            proc = await self._sandbox.spawn_worker(
+                SandboxLaunchSpec(
+                    run_id=spec.run_id,
+                    work_dir=spec.work_dir,
+                    command=inv.command,
+                    env=inv.env,
+                    writable=spec.writable,
+                    internal_network=spec.internal_network,
+                    company_clone_dir=spec.company_clone_dir,
+                    company_clone_writable=spec.writable and spec.company_clone_dir is not None,
+                    extra_ro_mounts=extra_ro,
+                )
+            )
+            with self._lock:
+                self._active_procs[spec.run_id] = proc
+            exit_code, killed, timed_out = await self._execute_with_timeout(
+                proc=proc,
+                driver=driver,
+                inv=inv,
+                spec=spec,
+                guest=guest,
+                acc=acc,
+                on_log=_append_log,
+            )
+            provider = spec.llm_provider or driver.default_provider
+            usage, cost_micros, basis = self._resolve_cost(
+                spec,
+                acc.to_usage(),
+                provider=provider,
+                killed=killed,
+                saw_usage=acc.saw_usage_event,
+            )
+            span_attrs = build_genai_span_attributes(
+                trace_id=spec.trace_id,
+                run_id=spec.run_id,
+                work_id=spec.work_id,
+                agent_slug=spec.agent_slug,
+                harness=spec.harness,
+                model=spec.model,
+                provider=provider,
+                usage=usage,
+            )
+            _append_log(json.dumps({"event": "otel_genai_span", "attributes": span_attrs}))
+            spec.log_path.write_text("\n".join(log_lines) + "\n", encoding="utf-8")
+            return WorkerRunResult(
+                exit_code=exit_code,
+                usage=usage,
+                cost_micros=cost_micros,
+                cost_basis=basis,
+                summary=self._scrubber.scrub_text(acc.last_summary) if acc.last_summary else None,
+                sandbox_id=proc.sandbox_id,
+                killed=killed,
+                timed_out=timed_out,
+            )
+        finally:
+            if proc is not None:
+                with contextlib.suppress(OSError):
+                    await proc.cleanup()
+            shutil.rmtree(stage_dir, ignore_errors=True)
+
+    async def _execute_with_timeout(
+        self,
+        *,
+        proc: SandboxProcess,
+        driver: HarnessDriver,
+        inv: HarnessInvocation,
+        spec: WorkerRunSpec,
+        guest: GuestPaths,
+        acc: UsageAccumulator,
+        on_log: Callable[[str], None],
+    ) -> tuple[int, bool, bool]:
+        killed = False
+        timed_out = False
+        exit_code = -1
+        try:
+            async with asyncio.timeout(spec.timeout_seconds):
+                exit_code = await _pump_sandbox_process(
+                    proc=proc,
+                    driver=driver,
+                    inv=inv,
+                    spec=spec,
+                    guest=guest,
+                    acc=acc,
+                    on_log=on_log,
+                )
+        except TimeoutError:
+            timed_out = True
+            killed = True
+            exit_code = -9
+            await proc.kill()
+        except asyncio.CancelledError:
+            killed = True
+            exit_code = -9
+            await proc.kill()
+        with self._lock:
+            if spec.run_id in self._killed_runs:
+                killed = True
+        return exit_code, killed, timed_out

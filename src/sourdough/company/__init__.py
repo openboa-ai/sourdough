@@ -1,1 +1,3 @@
-"""L2 Company OS domain services (company, merge_gate, proposals, scheduler, mcp_tools)."""
+"""L2 unique 0->1 Agent-Native Company OS services."""
+
+from __future__ import annotations
