@@ -3536,6 +3536,24 @@ async def test_issue_468_skeptic_edge_cases(
         with pytest.raises(ValidationError):
             update_connector(rt, pay_conn.connector_id, pinned_tools_sha256="   ")
 
+        # 2b) amount_json_pointer preserves significant trailing whitespace verbatim
+        ws_ptr_conn = create_connector(
+            rt,
+            slug="ws_ptr_http",
+            kind="http",
+            base_url="https://api.example.com",
+            operation_rules=(
+                {
+                    "action_risk": "financial",
+                    "requires_approval": False,
+                    "methods": ["POST"],
+                    "path_prefix": "/charge",
+                    "amount_json_pointer": "/amount ",
+                },
+            ),
+        )
+        assert ws_ptr_conn.operation_rules[0].amount_json_pointer == "/amount "
+
         # 3) MCP financial tool with amount_json_pointer deduplicates retries omitting amount_micros
         calls = 0
 
@@ -3643,13 +3661,17 @@ async def test_issue_468_skeptic_edge_cases(
             agent_id=alice.agent_id,
             depends_on=(w_bob_wait.work_id,),
         )
+        monkeypatch.setattr("sourdough.company.company._RETIRE_CANCEL_BATCH_LIMIT", 1)
         update_agent(rt, bob.agent_id, status="retired")
+        r_bc = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_bob_child.work_id,))
         r_bw = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_bob_wait.work_id,))
         r_aq = rt.db.fetchone(
             "SELECT status, depends_on_json FROM work WHERE work_id = ?",
             (w_alice_queued.work_id,),
         )
         r_prp_unk = rt.db.fetchone("SELECT status FROM proposals WHERE proposal_id = 'prp_bob_unk'")
+        assert r_bc is not None
+        assert str(r_bc["status"]) == "cancelled"
         assert r_bw is not None
         assert str(r_bw["status"]) == "cancelled"
         assert r_aq is not None

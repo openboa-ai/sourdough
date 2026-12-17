@@ -36,6 +36,8 @@ from sourdough.platform.git_cli import init_bare_company_repo
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
+    from sourdough.platform.db import WriteTransaction
+
 DEFAULT_LEARNING_SKILL: Final[str] = (
     "---\n"
     "name: learning\n"
@@ -236,6 +238,50 @@ def create_agent(
     return rec
 
 
+_RETIRE_CANCEL_BATCH_LIMIT: Final[int] = 200
+
+
+def _cancel_retired_agent_work_batch_tx(
+    rt: CompanyRuntime,
+    tx: WriteTransaction,
+    *,
+    agent_id: str,
+    now: str,
+    batch_limit: int = _RETIRE_CANCEL_BATCH_LIMIT,
+) -> tuple[str, ...]:
+    owned_rows = tx.fetchall(
+        """
+        SELECT work_id FROM work
+        WHERE agent_id = ? AND status IN ('queued', 'waiting')
+        ORDER BY created_at ASC
+        LIMIT ?
+        """,
+        (agent_id, batch_limit),
+    )
+    batch_ids = tuple(str(r["work_id"]) for r in owned_rows)
+    if not batch_ids:
+        return ()
+    placeholders = ",".join("?" for _ in batch_ids)
+    tx.execute(
+        f"""
+        UPDATE work
+        SET status = 'cancelled', lease_until = NULL, wait_connector_id = NULL,
+            wait_correlation_key = NULL, wait_since_at = NULL,
+            completed_at = ?, updated_at = ?
+        WHERE work_id IN ({placeholders})
+          AND agent_id = ? AND status IN ('queued', 'waiting')
+        """,
+        (now, now, *batch_ids, agent_id),
+    )
+    wake_dependent_works_tx(
+        rt,
+        tx,
+        finished_work_ids=batch_ids,
+        terminal_status="cancelled",
+    )
+    return batch_ids
+
+
 def update_agent(
     rt: CompanyRuntime,
     agent_id: str,
@@ -247,6 +293,7 @@ def update_agent(
 ) -> AgentRecord:
     """Update agent config or retire an agent (disabling triggers and freezing memory)."""
     now = rt.now_iso()
+    first_batch: tuple[str, ...] = ()
     with rt.db.write_tx() as tx:
         row = tx.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
         if row is None:
@@ -265,37 +312,14 @@ def update_agent(
             """,
             (new_status, new_mandate, new_budget, new_conc, now, agent_id),
         )
-        cancelled_ids: tuple[str, ...] = ()
         if new_status == "retired":
             tx.execute(
                 "UPDATE triggers SET enabled = 0, updated_at = ? WHERE agent_id = ?",
                 (now, agent_id),
             )
-            owned_rows = tx.fetchall(
-                """
-                SELECT work_id FROM work
-                WHERE agent_id = ? AND status IN ('queued', 'waiting')
-                """,
-                (agent_id,),
+            first_batch = _cancel_retired_agent_work_batch_tx(
+                rt, tx, agent_id=agent_id, now=now, batch_limit=_RETIRE_CANCEL_BATCH_LIMIT
             )
-            cancelled_ids = tuple(str(r["work_id"]) for r in owned_rows)
-            if cancelled_ids:
-                tx.execute(
-                    """
-                    UPDATE work
-                    SET status = 'cancelled', lease_until = NULL, wait_connector_id = NULL,
-                        wait_correlation_key = NULL, wait_since_at = NULL,
-                        completed_at = ?, updated_at = ?
-                    WHERE agent_id = ? AND status IN ('queued', 'waiting')
-                    """,
-                    (now, now, agent_id),
-                )
-                wake_dependent_works_tx(
-                    rt,
-                    tx,
-                    finished_work_ids=cancelled_ids,
-                    terminal_status="cancelled",
-                )
         write_audit(
             rt,
             tx,
@@ -307,7 +331,15 @@ def update_agent(
             detail={"status": new_status},
         )
         updated = tx.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
-    if cancelled_ids:
+    if new_status == "retired" and len(first_batch) == _RETIRE_CANCEL_BATCH_LIMIT:
+        while True:
+            with rt.db.write_tx() as tx:
+                more = _cancel_retired_agent_work_batch_tx(
+                    rt, tx, agent_id=agent_id, now=now, batch_limit=_RETIRE_CANCEL_BATCH_LIMIT
+                )
+            if len(more) < _RETIRE_CANCEL_BATCH_LIMIT:
+                break
+    if first_batch:
         rt.signal_wakeup()
     if updated is None:
         raise NotFoundError("agent_not_found", f"Agent {agent_id!r} missing.")

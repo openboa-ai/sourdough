@@ -210,6 +210,16 @@ def _validate_optional_str(raw: object, *, label: str) -> str | None:
     return raw.strip()
 
 
+def _validate_amount_pointer(raw: object, *, label: str) -> str | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, str) or not raw.startswith("/"):
+        raise ValidationError(
+            "invalid_connector_config", f"{label} must be a string starting with '/'."
+        )
+    return raw
+
+
 def _validate_operation_rules(raw: object) -> list[dict[str, object]]:
     if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
         raise ValidationError("invalid_connector_config", "operation_rules must be a list.")
@@ -241,14 +251,9 @@ def _validate_operation_rules(raw: object) -> list[dict[str, object]]:
         tool_name = _validate_optional_str(
             rule.get("tool_name"), label=f"operation_rules[{idx}].tool_name"
         )
-        amt_ptr = _validate_optional_str(
+        amt_ptr = _validate_amount_pointer(
             rule.get("amount_json_pointer"), label=f"operation_rules[{idx}].amount_json_pointer"
         )
-        if amt_ptr is not None and not amt_ptr.startswith("/"):
-            raise ValidationError(
-                "invalid_connector_config",
-                f"operation_rules[{idx}].amount_json_pointer must start with '/'.",
-            )
         entry: dict[str, object] = {
             "action_risk": risk,
             "requires_approval": req_app,

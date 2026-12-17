@@ -609,7 +609,7 @@ def wake_dependent_works_tx(
     done_ids = {str(r["work_id"]) for r in done_rows}
     retired_agent_ids = {
         str(r["agent_id"])
-        for r in tx.fetchall("SELECT agent_id FROM agents WHERE status = 'retired'")
+        for r in tx.fetchall("SELECT agent_id FROM agents WHERE status = 'retired' LIMIT 500")
     }
 
     for row in rows:
