@@ -158,14 +158,15 @@ def _work_tree_cost_micros(tx: WriteTransaction, work: WorkRecord) -> int:
     return int(row["total"]) if row is not None and row["total"] is not None else 0
 
 
-def _compute_remaining_budget_micros(
+def _build_shared_budget_scopes(
     rt: CompanyRuntime,
     tx: WriteTransaction,
     *,
     company: CompanyRecord,
     agent: AgentRecord,
     work: WorkRecord,
-) -> int:
+) -> tuple[tuple[str, int, int], ...]:
+    """Return `(scope_key, cap_micros, db_settled_micros)` across all active budget ceilings."""
     now_dt = rt.clock.now()
     day_k, mon_k = utc_day_key(now_dt), utc_month_key(now_dt)
     c_day, _, _ = read_budget_window(
@@ -183,11 +184,19 @@ def _compute_remaining_budget_micros(
         if work.max_tree_cost_micros is not None
         else company.policy.max_tree_cost_micros
     )
-    headrooms = [
-        company.policy.company_daily_limit_micros - c_day,
-        company.policy.company_monthly_limit_micros - c_mon,
-        agent.daily_budget_micros - a_day,
-        effective_tree_cap - tree_cost,
+    scopes: list[tuple[str, int, int]] = [
+        (
+            f"company_daily:{company.company_id}:{day_k}",
+            company.policy.company_daily_limit_micros,
+            c_day,
+        ),
+        (
+            f"company_monthly:{company.company_id}:{mon_k}",
+            company.policy.company_monthly_limit_micros,
+            c_mon,
+        ),
+        (f"agent_daily:{agent.agent_id}:{day_k}", agent.daily_budget_micros, a_day),
+        (f"work_tree:{work.root_work_id}", effective_tree_cap, tree_cost),
     ]
     if work.mode == "audit":
         audit_cap = compute_audit_daily_cap_micros(
@@ -196,8 +205,23 @@ def _compute_remaining_budget_micros(
         audit_spent, _, _ = read_budget_window(
             tx, window_kind="audit_daily", scope_ref=company.company_id, window_key=day_k
         )
-        headrooms.append(audit_cap - audit_spent)
-    return min(headrooms)
+        scopes.append((f"audit_daily:{company.company_id}:{day_k}", audit_cap, audit_spent))
+    return tuple(scopes)
+
+
+def _compute_remaining_budget_micros(
+    rt: CompanyRuntime,
+    tx: WriteTransaction,
+    *,
+    company: CompanyRecord,
+    agent: AgentRecord,
+    work: WorkRecord,
+) -> int:
+    scopes = _build_shared_budget_scopes(rt, tx, company=company, agent=agent, work=work)
+    return min(
+        cap - db_settled - rt.llm_proxy.unsettled_scope_committed(scope_key)
+        for scope_key, cap, db_settled in scopes
+    )
 
 
 def _has_budget_headroom(
@@ -534,9 +558,15 @@ async def execute_claimed_run(
             company = get_company_required(rt, tx=tx)
             ws = get_workspace_by_id(rt, work.workspace_id, tx=tx)
             company_ws = get_workspace_by_slug(rt, "company", tx=tx)
+            shared_scopes = _build_shared_budget_scopes(
+                rt, tx, company=company, agent=agent, work=work
+            )
             budget_remaining = max(
                 0,
-                _compute_remaining_budget_micros(rt, tx, company=company, agent=agent, work=work),
+                min(
+                    cap - db_settled - rt.llm_proxy.unsettled_scope_committed(scope_key)
+                    for scope_key, cap, db_settled in shared_scopes
+                ),
             )
         work, base_sha, work_clone, company_clone, company_base_sha = await _prepare_run_clones(
             rt,
@@ -578,6 +608,7 @@ async def execute_claimed_run(
                     model=agent.model,
                     secret_plaintext=llm_secret,
                     budget_remaining_micros=budget_remaining,
+                    shared_scopes=shared_scopes,
                 )
             )
 
@@ -620,6 +651,7 @@ async def execute_claimed_run(
     finally:
         rt.mcp_tokens.revoke_run(run_id)
         rt.llm_proxy.revoke_run(run_id)
+        rt.llm_proxy.mark_run_settled(run_id)
         shutil.rmtree(run_clone_root, ignore_errors=True)
         rt.signal_wakeup()
 
@@ -778,6 +810,7 @@ def _finalize_run(
             },
             trace_id=trace_id,
         )
+    rt.llm_proxy.mark_run_settled(run_id)
 
 
 class WorkScheduler:

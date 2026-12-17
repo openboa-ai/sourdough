@@ -70,6 +70,7 @@ class RegisteredProxyGrant:
     model: str
     secret_plaintext: str
     budget_remaining_micros: int
+    shared_scopes: tuple[tuple[str, int, int], ...] = ()  # (scope_key, cap_micros, db_settled)
 
 
 @dataclass(frozen=True, slots=True)
@@ -299,6 +300,12 @@ class LlmBudgetProxy:
         self._unpriced_by_run: dict[str, bool] = {}
         self._usage_by_run: dict[str, TokenUsage] = {}
         self._inflight_tasks: dict[str, set[asyncio.Task[object]]] = {}
+        # Shared live budget scopes across concurrently executing unsettled runs:
+        self._run_scopes: dict[str, tuple[str, ...]] = {}
+        self._scope_cap: dict[str, int] = {}
+        self._scope_db_settled: dict[str, int] = {}
+        self._scope_live_spent: dict[str, int] = {}
+        self._scope_live_reserved: dict[str, int] = {}
 
     def register_run(self, grant: RegisteredProxyGrant) -> None:
         """Register an active ephemeral LLM proxy grant for one `Run`."""
@@ -309,6 +316,32 @@ class LlmBudgetProxy:
             self._reserved_by_run[grant.run_id] = 0
             self._unpriced_by_run[grant.run_id] = False
             self._usage_by_run[grant.run_id] = TokenUsage()
+            scope_keys: list[str] = []
+            for scope_key, cap_micros, db_settled in grant.shared_scopes:
+                scope_keys.append(scope_key)
+                self._scope_cap[scope_key] = cap_micros
+                self._scope_db_settled[scope_key] = max(
+                    self._scope_db_settled.get(scope_key, 0), db_settled
+                )
+            self._run_scopes[grant.run_id] = tuple(scope_keys)
+
+    def unsettled_scope_committed(self, scope_key: str) -> int:
+        """Return live unsettled spent + reserved micros across active runs on `scope_key`."""
+        with self._lock:
+            return self._scope_live_spent.get(scope_key, 0) + self._scope_live_reserved.get(
+                scope_key, 0
+            )
+
+    def mark_run_settled(self, run_id: str) -> None:
+        """Move `run_id`'s live spend from unsettled counters into settled baseline after DB tx."""
+        with self._lock:
+            scopes = self._run_scopes.pop(run_id, ())
+            spent = self._spent_by_run.get(run_id, 0)
+            for scope_key in scopes:
+                self._scope_live_spent[scope_key] = max(
+                    0, self._scope_live_spent.get(scope_key, 0) - spent
+                )
+                self._scope_db_settled[scope_key] = self._scope_db_settled.get(scope_key, 0) + spent
 
     def revoke_run(self, run_id: str) -> None:
         """Revoke one run's token and cancel any in-flight upstream requests in `0ms`."""
@@ -382,11 +415,24 @@ class LlmBudgetProxy:
             spent = self._spent_by_run.get(grant.run_id, 0)
             reserved = self._reserved_by_run.get(grant.run_id, 0)
             available = grant.budget_remaining_micros - spent - reserved
+            active_scopes = self._run_scopes.get(grant.run_id, ())
+            for scope_key in active_scopes:
+                s_cap = self._scope_cap.get(scope_key, 0)
+                s_used = (
+                    self._scope_db_settled.get(scope_key, 0)
+                    + self._scope_live_spent.get(scope_key, 0)
+                    + self._scope_live_reserved.get(scope_key, 0)
+                )
+                available = min(available, s_cap - s_used)
             if grant.budget_remaining_micros <= 0 or available <= 0:
                 raise BudgetExceededError("run_budget_exhausted", "Run LLM budget ceiling reached.")
             if in_cost is None or out_1m_cost is None:
                 # Unknown pricing: serialize by reserving full remaining budget until settled.
                 self._reserved_by_run[grant.run_id] = reserved + available
+                for scope_key in active_scopes:
+                    self._scope_live_reserved[scope_key] = (
+                        self._scope_live_reserved.get(scope_key, 0) + available
+                    )
                 return available, raw_body
             input_floor = max(1, in_cost)
             if input_floor > available:
@@ -412,6 +458,10 @@ class LlmBudgetProxy:
                 effective_out = req_out
                 reserve_micros = min(available, input_floor)
             self._reserved_by_run[grant.run_id] = reserved + reserve_micros
+            for scope_key in active_scopes:
+                self._scope_live_reserved[scope_key] = (
+                    self._scope_live_reserved.get(scope_key, 0) + reserve_micros
+                )
         forwarded = _apply_output_cap(
             payload, provider=provider, limit_field=limit_field, max_out=effective_out
         )
@@ -423,6 +473,10 @@ class LlmBudgetProxy:
         with self._lock:
             cur = self._reserved_by_run.get(run_id, 0)
             self._reserved_by_run[run_id] = max(0, cur - reserve_micros)
+            for scope_key in self._run_scopes.get(run_id, ()):
+                self._scope_live_reserved[scope_key] = max(
+                    0, self._scope_live_reserved.get(scope_key, 0) - reserve_micros
+                )
 
     def _record_usage(
         self,
@@ -441,9 +495,14 @@ class LlmBudgetProxy:
                 model=grant.model, provider=grant.provider, usage=usage, exact_source=True
             )
         with self._lock:
+            active_scopes = self._run_scopes.get(grant.run_id, ())
             if release_reserved_micros > 0:
                 cur_res = self._reserved_by_run.get(grant.run_id, 0)
                 self._reserved_by_run[grant.run_id] = max(0, cur_res - release_reserved_micros)
+                for scope_key in active_scopes:
+                    self._scope_live_reserved[scope_key] = max(
+                        0, self._scope_live_reserved.get(scope_key, 0) - release_reserved_micros
+                    )
             prev = self._usage_by_run.get(grant.run_id, TokenUsage())
             self._usage_by_run[grant.run_id] = TokenUsage(
                 input_tokens=prev.input_tokens + usage.input_tokens,
@@ -454,6 +513,10 @@ class LlmBudgetProxy:
                 self._spent_by_run[grant.run_id] = (
                     self._spent_by_run.get(grant.run_id, 0) + cost_micros
                 )
+                for scope_key in active_scopes:
+                    self._scope_live_spent[scope_key] = (
+                        self._scope_live_spent.get(scope_key, 0) + cost_micros
+                    )
             else:
                 self._unpriced_by_run[grant.run_id] = True
         if self._on_usage is not None:

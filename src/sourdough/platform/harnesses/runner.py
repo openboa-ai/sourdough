@@ -58,9 +58,29 @@ async def _pump_sandbox_process(
     acc: UsageAccumulator,
     on_log: Callable[[str], None],
 ) -> int:
+    async def _read_err() -> None:
+        async for line in proc.iter_stderr_lines():
+            on_log(f"[stderr] {line}")
+
     if inv.use_acp_stdio:
-        await run_acp_session(proc=proc, spec=spec, guest_paths=guest, acc=acc, on_log=on_log)
-        await proc.kill()
+        err_task = asyncio.create_task(_read_err())
+        try:
+            await run_acp_session(proc=proc, spec=spec, guest_paths=guest, acc=acc, on_log=on_log)
+        finally:
+            try:
+                await proc.kill()
+            finally:
+                try:
+                    await asyncio.wait_for(err_task, timeout=2.0)
+                except TimeoutError:
+                    err_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await err_task
+                except BaseException:
+                    err_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await err_task
+                    raise
         return 0
     await proc.write_stdin_and_close(inv.stdin_payload)
 
@@ -68,10 +88,6 @@ async def _pump_sandbox_process(
         async for line in proc.iter_stdout_lines():
             driver.parse_output_line(line, acc)
             on_log(line)
-
-    async def _read_err() -> None:
-        async for line in proc.iter_stderr_lines():
-            on_log(f"[stderr] {line}")
 
     await asyncio.gather(_read_out(), _read_err())
     return await proc.wait()

@@ -915,12 +915,17 @@ async def _dispatch_and_settle_action(
             status_code = 500 if mcp_res.get("is_error") else 200
             summary_json = json.dumps(mcp_res, sort_keys=True)
         else:
+            dispatch_headers: dict[str, str] = {
+                k: v for k, v in (headers or {}).items() if k.lower() != "idempotency-key"
+            }
+            if action.action_risk != "read":
+                dispatch_headers["Idempotency-Key"] = action.idempotency_key
             http_res = await dispatch_connector_http(
                 connector,
                 method=action.method,
                 path=action.path,
                 body=body,
-                headers=headers,
+                headers=dispatch_headers,
                 secret_plaintext=secret_plain,
                 ssrf_policy=rt.ssrf_policy,
                 scrubber=rt.scrubber,

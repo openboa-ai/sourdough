@@ -22,6 +22,7 @@ from sourdough.company.triggers import create_trigger
 from sourdough.company.verification_gate import record_audit_verdict, submit_work
 from sourdough.company.work import (
     claim_open_work,
+    complete_isolated_research_work,
     create_work,
     list_active_agents_roster,
     list_work,
@@ -275,65 +276,79 @@ async def _handle_submit_tool(
     )
 
 
-async def _handle_wait_tool(
-    rt: CompanyRuntime, ctx: ActiveRunContext, args: Mapping[str, object]
-) -> dict[str, object]:
-    ctx = rt.mcp_tokens.get_by_run(ctx.run_id) or ctx
-    raw_deps = args.get("wait_for_work_ids", [])
-    deps = [str(x) for x in raw_deps] if isinstance(raw_deps, list) else []
+async def _checkpoint_run_clones_wip(
+    rt: CompanyRuntime, ctx: ActiveRunContext
+) -> tuple[str | None, str | None, bool, bool]:
+    """Persist dirty primary and company clones into WIP refs (or clear when clean)."""
+    live_ctx = rt.mcp_tokens.get_by_run(ctx.run_id) or ctx
     wip_ref: str | None = None
     company_wip_ref: str | None = None
     clear_wip_ref = False
     clear_company_wip_ref = False
-    if ctx.mode == "execute":
+    if live_ctx.mode != "execute":
+        return wip_ref, company_wip_ref, clear_wip_ref, clear_company_wip_ref
 
-        def _scan_wip_secrets(stage_dir: pathlib.Path, changed: tuple[str, ...]) -> None:
-            for rel in changed:
-                path = stage_dir / rel
-                if path.is_file() and rt.scrubber.contains_secret(
-                    path.read_bytes().decode("utf-8", errors="ignore")
-                ):
-                    raise ForbiddenError(
-                        "secret_leak_detected", f"Active secret detected in WIP file {rel!r}."
-                    )
+    def _scan_wip_secrets(stage_dir: pathlib.Path, changed: tuple[str, ...]) -> None:
+        for rel in changed:
+            path = stage_dir / rel
+            if path.is_file() and rt.scrubber.contains_secret(
+                path.read_bytes().decode("utf-8", errors="ignore")
+            ):
+                raise ForbiddenError(
+                    "secret_leak_detected", f"Active secret detected in WIP file {rel!r}."
+                )
 
-        if ctx.work_clone_dir.is_dir():
-            ws = get_workspace_by_id(rt, ctx.workspace_id)
-            candidate_ref = f"refs/wip/{ctx.work_id}"
-            _, changed = await stage_mirror_commit(
-                pathlib.Path(ws.root_path),
-                ctx.work_clone_dir,
-                rt.staging_dir,
-                base_sha=ctx.base_sha,
-                target_ref=candidate_ref,
-                commit_message=f"WIP checkpoint for {ctx.work_id}",
-                validate_staged=_scan_wip_secrets,
-            )
-            if changed:
-                wip_ref = candidate_ref
-            else:
-                clear_wip_ref = True
+    if live_ctx.work_clone_dir.is_dir():
+        ws = get_workspace_by_id(rt, live_ctx.workspace_id)
+        candidate_ref = f"refs/wip/{live_ctx.work_id}"
+        _, changed = await stage_mirror_commit(
+            pathlib.Path(ws.root_path),
+            live_ctx.work_clone_dir,
+            rt.staging_dir,
+            base_sha=live_ctx.base_sha,
+            target_ref=candidate_ref,
+            commit_message=f"WIP checkpoint for {live_ctx.work_id}",
+            validate_staged=_scan_wip_secrets,
+        )
+        if changed:
+            wip_ref = candidate_ref
+        else:
+            clear_wip_ref = True
 
-        if (
-            ctx.company_clone_dir is not None
-            and ctx.company_clone_dir.is_dir()
-            and ctx.company_base_sha is not None
-        ):
-            company_ws = get_workspace_by_slug(rt, "company")
-            company_candidate_ref = f"refs/wip/{ctx.work_id}-company"
-            _, co_changed = await stage_mirror_commit(
-                pathlib.Path(company_ws.root_path),
-                ctx.company_clone_dir,
-                rt.staging_dir,
-                base_sha=ctx.company_base_sha,
-                target_ref=company_candidate_ref,
-                commit_message=f"Company WIP checkpoint for {ctx.work_id}",
-                validate_staged=_scan_wip_secrets,
-            )
-            if co_changed:
-                company_wip_ref = company_candidate_ref
-            else:
-                clear_company_wip_ref = True
+    if (
+        live_ctx.company_clone_dir is not None
+        and live_ctx.company_clone_dir.is_dir()
+        and live_ctx.company_base_sha is not None
+    ):
+        company_ws = get_workspace_by_slug(rt, "company")
+        company_candidate_ref = f"refs/wip/{live_ctx.work_id}-company"
+        _, co_changed = await stage_mirror_commit(
+            pathlib.Path(company_ws.root_path),
+            live_ctx.company_clone_dir,
+            rt.staging_dir,
+            base_sha=live_ctx.company_base_sha,
+            target_ref=company_candidate_ref,
+            commit_message=f"Company WIP checkpoint for {live_ctx.work_id}",
+            validate_staged=_scan_wip_secrets,
+        )
+        if co_changed:
+            company_wip_ref = company_candidate_ref
+        else:
+            clear_company_wip_ref = True
+    return wip_ref, company_wip_ref, clear_wip_ref, clear_company_wip_ref
+
+
+async def _handle_wait_tool(
+    rt: CompanyRuntime, ctx: ActiveRunContext, args: Mapping[str, object]
+) -> dict[str, object]:
+    raw_deps = args.get("wait_for_work_ids", [])
+    deps = [str(x) for x in raw_deps] if isinstance(raw_deps, list) else []
+    (
+        wip_ref,
+        company_wip_ref,
+        clear_wip_ref,
+        clear_company_wip_ref,
+    ) = await _checkpoint_run_clones_wip(rt, ctx)
     status, detail = wait_work(
         rt,
         work_id=ctx.work_id,
@@ -370,11 +385,17 @@ async def _handle_external_call_tool(
     return asdict(action)
 
 
-def _handle_decision_tool(
+async def _handle_decision_tool(
     rt: CompanyRuntime, ctx: ActiveRunContext, args: Mapping[str, object]
 ) -> dict[str, object]:
     raw_opts = args.get("options", [])
     opts = [str(x) for x in raw_opts] if isinstance(raw_opts, list) else []
+    (
+        wip_ref,
+        company_wip_ref,
+        clear_wip_ref,
+        clear_company_wip_ref,
+    ) = await _checkpoint_run_clones_wip(rt, ctx)
     prop = request_decision_proposal(
         rt,
         work_id=ctx.work_id,
@@ -384,6 +405,10 @@ def _handle_decision_tool(
         summary=str(args.get("summary", "")),
         dedup_key=str(args["dedup_key"]) if args.get("dedup_key") else None,
         options=opts,
+        wip_ref=wip_ref,
+        company_wip_ref=company_wip_ref,
+        clear_wip_ref=clear_wip_ref,
+        clear_company_wip_ref=clear_company_wip_ref,
     )
     return asdict(prop)
 
@@ -426,11 +451,12 @@ async def _dispatch_tool_call(
     sync_handlers = {
         "sourdough_company_state": lambda: _company_state_snapshot(rt, ctx),
         "sourdough_work": lambda: _handle_sourdough_work(rt, ctx, args),
-        "sourdough_request_decision": lambda: _handle_decision_tool(rt, ctx, args),
         "sourdough_trigger": lambda: _handle_trigger_tool(rt, ctx, args),
     }
     if tool_name in sync_handlers:
         return sync_handlers[tool_name]()
+    if tool_name == "sourdough_request_decision":
+        return await _handle_decision_tool(rt, ctx, args)
     if tool_name == "sourdough_wait":
         return await _handle_wait_tool(rt, ctx, args)
     if tool_name == "sourdough_submit":
@@ -522,6 +548,15 @@ async def _handle_record_finding(
             str(args["supersedes_finding_id"]) if args.get("supersedes_finding_id") else None
         ),
     )
+    if ctx.mode == "isolated_research":
+        complete_isolated_research_work(
+            rt,
+            work_id=ctx.work_id,
+            run_id=ctx.run_id,
+            agent_id=ctx.agent_id,
+            finding_id=finding.finding_id,
+            trace_id=ctx.trace_id,
+        )
     return asdict(finding)
 
 

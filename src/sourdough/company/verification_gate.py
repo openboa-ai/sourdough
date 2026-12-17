@@ -19,6 +19,8 @@ from sourdough.company.runtime import (
     write_audit,
 )
 from sourdough.company.work import (
+    _ancestor_work_ids,
+    _check_owned_paths_disjoint,
     append_work_update_tx,
     create_work,
     record_finding,
@@ -464,12 +466,14 @@ def _validate_submission_files(
             f"Agent {agent.slug!r} cannot modify paths: {list(denied)}.",
             detail={"denied_paths": list(denied)},
         )
-    if work.owned_paths:
-        scoped_changed = tuple(f"{target_ws.slug}:{p}" for p in changed_paths)
-        if not all(paths_overlap([sc], work.owned_paths) for sc in scoped_changed):
-            raise ForbiddenError(
-                "outside_owned_paths", "Edited files fall outside work.owned_paths."
-            )
+    scoped_changed = tuple(f"{target_ws.slug}:{p}" for p in changed_paths)
+    if work.owned_paths and not all(paths_overlap([sc], work.owned_paths) for sc in scoped_changed):
+        raise ForbiddenError("outside_owned_paths", "Edited files fall outside work.owned_paths.")
+    with rt.db.write_tx() as lease_tx:
+        excluded = frozenset({work.work_id}) | _ancestor_work_ids(lease_tx, work.parent_work_id)
+        _check_owned_paths_disjoint(
+            lease_tx, candidate_paths=scoped_changed, exclude_work_ids=excluded
+        )
     validate_memory_and_skill_changes(
         agent_slug=agent.slug,
         retired_agent_slugs=retired_slugs,
@@ -1082,9 +1086,21 @@ async def record_audit_verdict(
             tx=tx,
         )
         if outcome == "changes_requested":
+            w_ws_row = tx.fetchone(
+                "SELECT workspace_id FROM work WHERE work_id = ?", (chg.work_id,)
+            )
+            wip_col = (
+                "wip_ref"
+                if (w_ws_row is not None and str(w_ws_row["workspace_id"]) == chg.workspace_id)
+                else "company_wip_ref"
+            )
             tx.execute(
-                "UPDATE work SET audit_rounds = audit_rounds + 1, updated_at = ? WHERE work_id = ?",
-                (now, chg.work_id),
+                f"""
+                UPDATE work
+                SET audit_rounds = audit_rounds + 1, {wip_col} = ?, updated_at = ?
+                WHERE work_id = ?
+                """,
+                (f"refs/changesets/{chg.changeset_id}", now, chg.work_id),
             )
             append_work_update_tx(
                 rt,

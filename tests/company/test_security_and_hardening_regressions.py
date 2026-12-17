@@ -111,7 +111,8 @@ from tests.formal_mbt.itf_loader import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    import asyncio
+    from collections.abc import AsyncIterator, Callable
 
 
 def _start_stub_http(
@@ -2615,3 +2616,481 @@ async def test_codex_pr467_round3_review_regressions(tmp_path: pathlib.Path) -> 
         assert props["state"]["description"] == "Status withnoise"
     finally:
         rt.db.close()
+
+
+@pytest.mark.asyncio
+async def test_codex_pr467_round4_review_regressions(tmp_path: pathlib.Path) -> None:
+    """Lock PR #467 Round-4 findings: renames, Idempotency-Key, shared budget, research, etc."""
+    import asyncio
+    import time
+
+    from sourdough.company.mcp_tools import _handle_decision_tool, _handle_record_finding
+    from sourdough.company.triggers import create_trigger, evaluate_due_triggers
+    from sourdough.domain.errors import BudgetExceededError
+    from sourdough.platform.egress.llm_proxy import LlmBudgetProxy, RegisteredProxyGrant
+    from sourdough.platform.egress.ssrf import SsrfPolicy
+    from sourdough.platform.git_cli import clone_standalone, resolve_ref_sha
+
+    rt, clock = make_mbt_runtime(tmp_path / "codex_r4_co", allow_loopback=True)
+    seen_idem_headers: list[str | None] = []
+
+    class _IdemHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length:
+                self.rfile.read(length)
+            seen_idem_headers.append(self.headers.get("Idempotency-Key"))
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            raw = b'{"ok":true}'
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def log_message(self, format: str, *args: object) -> None:
+            _ = (format, args)
+
+    idem_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _IdemHandler)
+    idem_port = int(idem_srv.server_address[1])
+    threading.Thread(target=idem_srv.serve_forever, daemon=True).start()
+    try:
+        await init_company(
+            rt,
+            name="Round4 Co",
+            policy=CompanyPolicy(audit_required_paths=("company:audited/**",)),
+        )
+        alice = create_agent(
+            rt,
+            slug="alice",
+            name="Alice",
+            mandate="Build",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:work/**", "company:audited/**"),
+        )
+        bob = create_agent(
+            rt,
+            slug="bob",
+            name="Bob",
+            mandate="Review",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:**",),
+        )
+
+        # 1) Renaming non-writable `COMPANY.md` -> `work/copied.md` MUST fail `path_not_writable`
+        w_ren = create_work(
+            rt,
+            title="Rename bypass attempt",
+            instructions="Rename COMPANY.md",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        ctx_ren = await bind_running_run_ctx(
+            rt, work_id=w_ren.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        (ctx_ren.work_clone_dir / "work").mkdir(parents=True, exist_ok=True)
+        (ctx_ren.work_clone_dir / "COMPANY.md").rename(ctx_ren.work_clone_dir / "work/copied.md")
+        with pytest.raises(ForbiddenError) as exc_ren:
+            await submit_work(
+                rt, ctx=ctx_ren, action="complete", summary="Renamed", expected_update_seq=0
+            )
+        assert exc_ren.value.code == "path_not_writable"
+
+        # 2) HTTP write transmits server-authoritative `Idempotency-Key` header
+        create_connector(
+            rt,
+            slug="idem_http",
+            kind="http",
+            base_url=f"http://127.0.0.1:{idem_port}",
+            allowed_methods=("POST",),
+            allowed_paths=("/v1/orders",),
+            operation_rules=(
+                {
+                    "action_risk": "external_write",
+                    "requires_approval": False,
+                    "methods": ["POST"],
+                    "path_prefix": "/v1/orders",
+                },
+            ),
+        )
+        act_w = await execute_external_call(
+            rt,
+            work_id=w_ren.work_id,
+            run_id=ctx_ren.run_id,
+            agent_id=alice.agent_id,
+            connector_slug="idem_http",
+            client_call_id="ord-1",
+            method="POST",
+            path="/v1/orders",
+            body={"qty": 1},
+            headers={"Idempotency-Key": "spoofed-by-caller"},
+        )
+        assert act_w.status == "succeeded"
+        assert seen_idem_headers == [act_w.idempotency_key]
+
+        # 3) Shared live inference budget across concurrent runs (`run_a` & `run_b`)
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def _slow_shared(_m: str, _p: str, _body: bytes) -> tuple[int, str, bytes]:
+            entered.set()
+            gate.wait(timeout=3.0)
+            return (
+                200,
+                "application/json",
+                b'{"id":"r","usage":{"input_tokens":10,"output_tokens":8}}',
+            )
+
+        llm_srv, llm_base = _start_stub_http(_slow_shared)
+        try:
+            proxy = LlmBudgetProxy(
+                ssrf_policy=SsrfPolicy(is_production=False, allow_dev_loopback=True),
+                scrubber=rt.scrubber,
+                base_url_overrides={"openai": llm_base},
+            )
+            shared = (("company_daily:cmp:2026-06-15", 100, 0),)
+            for rid, tok in (("run_a", "tok-a"), ("run_b", "tok-b")):
+                proxy.register_run(
+                    RegisteredProxyGrant(
+                        token=tok,
+                        run_id=rid,
+                        work_id=w_ren.work_id,
+                        agent_id=alice.agent_id,
+                        provider="openai",
+                        model="gpt-4o",
+                        secret_plaintext="dummy-shared-cred",
+                        budget_remaining_micros=100,
+                        shared_scopes=shared,
+                    )
+                )
+            req = b'{"model":"gpt-4o","input":"hi"}'
+            t_a = asyncio.create_task(
+                proxy.forward(
+                    bearer_token="tok-a",
+                    provider="openai",
+                    inference_path="v1/responses",
+                    body_bytes=req,
+                )
+            )
+            for _ in range(50):
+                if entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert entered.is_set()
+            # While run_a holds shared reservation, run_b MUST be rejected immediately!
+            with pytest.raises(BudgetExceededError):
+                await proxy.forward(
+                    bearer_token="tok-b",
+                    provider="openai",
+                    inference_path="v1/responses",
+                    body_bytes=req,
+                )
+            gate.set()
+            await t_a
+            proxy.mark_run_settled("run_a")
+            assert proxy.unsettled_scope_committed("company_daily:cmp:2026-06-15") == 0
+        finally:
+            gate.set()
+            time.sleep(0.01)
+            llm_srv.shutdown()
+            llm_srv.server_close()
+
+        # 4) `isolated_research` settles to `done` and wakes dependent work after recording finding
+        w_res = create_work(
+            rt,
+            title="Research",
+            instructions="Investigate",
+            origin="founder",
+            trust_level="founder",
+            agent_id=bob.agent_id,
+            mode="isolated_research",
+        )
+        w_dep = create_work(
+            rt,
+            title="Depends on research",
+            instructions="Wait for research",
+            origin="founder",
+            trust_level="founder",
+            agent_id=bob.agent_id,
+            depends_on=(w_res.work_id,),
+        )
+        with rt.db.write_tx() as tx:
+            tx.execute("UPDATE work SET status = 'waiting' WHERE work_id = ?", (w_dep.work_id,))
+        ctx_res = await bind_running_run_ctx(
+            rt,
+            work_id=w_res.work_id,
+            agent_id=bob.agent_id,
+            agent_slug="bob",
+            mode="isolated_research",
+        )
+        await _handle_record_finding(
+            rt,
+            ctx_res,
+            {"title": "Found root cause", "summary": "Evidence attached", "evidence": {"x": 1}},
+        )
+        r_res = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_res.work_id,))
+        r_dep = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_dep.work_id,))
+        assert r_res is not None
+        assert str(r_res["status"]) == "done"
+        assert r_dep is not None
+        assert str(r_dep["status"]) == "queued"
+
+        # 5) Invalid trigger `work_template` rejected at creation; failing trigger isolated
+        with pytest.raises(ValidationError) as exc_tpl:
+            create_trigger(
+                rt,
+                agent_id=bob.agent_id,
+                kind="timer",
+                schedule_expr="60",
+                work_template={"priority": "high"},
+            )
+        assert exc_tpl.value.code == "invalid_work_template"
+        trg_bad = create_trigger(
+            rt,
+            agent_id=bob.agent_id,
+            kind="timer",
+            schedule_expr="60",
+            work_template={"title": "Corrupt later"},
+        )
+        trg_ok = create_trigger(
+            rt,
+            agent_id=bob.agent_id,
+            kind="timer",
+            schedule_expr="60",
+            work_template={"title": "Healthy trigger"},
+        )
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                'UPDATE triggers SET work_template_json = \'{"priority":"bad"}\' '
+                "WHERE trigger_id = ?",
+                (trg_bad.trigger_id,),
+            )
+        clock.advance(61)
+        assert await evaluate_due_triggers(rt) == 1
+        bad_row = rt.db.fetchone(
+            "SELECT consecutive_failures FROM triggers WHERE trigger_id = ?", (trg_bad.trigger_id,)
+        )
+        assert bad_row is not None
+        assert int(bad_row["consecutive_failures"]) == 1
+        assert trg_ok.trigger_id != trg_bad.trigger_id
+
+        # 6) `_handle_decision_tool` checkpoints dirty clone into `wip_ref` before stopping
+        w_dec = create_work(
+            rt,
+            title="Decision WIP",
+            instructions="Edit then escalate",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        ctx_dec = await bind_running_run_ctx(
+            rt, work_id=w_dec.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        (ctx_dec.work_clone_dir / "work").mkdir(parents=True, exist_ok=True)
+        (ctx_dec.work_clone_dir / "work/wip_dec.txt").write_text(
+            "saved-before-stop\n", encoding="utf-8"
+        )
+        await _handle_decision_tool(
+            rt, ctx_dec, {"title": "Pick option", "summary": "Need input", "options": ["A", "B"]}
+        )
+        dec_row = rt.db.fetchone(
+            "SELECT status, wip_ref FROM work WHERE work_id = ?", (w_dec.work_id,)
+        )
+        assert dec_row is not None
+        assert str(dec_row["status"]) == "blocked"
+        assert str(dec_row["wip_ref"]) == f"refs/wip/{w_dec.work_id}"
+
+        # 7) Foreign active `owned_paths` lease enforced on unleased submit;
+        #    audit `changes_requested` preserves rejected candidate in `work.wip_ref`
+        w_lease = create_work(
+            rt,
+            title="Leased subtree",
+            instructions="Own work/leased/**",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+            owned_paths=("company:work/leased/**",),
+        )
+        w_unleased = create_work(
+            rt,
+            title="Unleased intruder",
+            instructions="Try editing work/leased/a.txt",
+            origin="founder",
+            trust_level="founder",
+            agent_id=bob.agent_id,
+        )
+        ctx_unl = await bind_running_run_ctx(
+            rt, work_id=w_unleased.work_id, agent_id=bob.agent_id, agent_slug="bob"
+        )
+        (ctx_unl.work_clone_dir / "work/leased").mkdir(parents=True, exist_ok=True)
+        (ctx_unl.work_clone_dir / "work/leased/a.txt").write_text("intrude\n", encoding="utf-8")
+        with pytest.raises(ConflictError) as exc_lease:
+            await submit_work(
+                rt, ctx=ctx_unl, action="complete", summary="Intrude", expected_update_seq=0
+            )
+        assert exc_lease.value.code == "owned_paths_conflict"
+        assert w_lease.work_id != w_unleased.work_id
+
+        # Audit changes_requested restores submitted candidate into author's `wip_ref`
+        w_aud = create_work(
+            rt,
+            title="Audited rework",
+            instructions="Submit then revise",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        ctx_a = await bind_running_run_ctx(
+            rt, work_id=w_aud.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        (ctx_a.work_clone_dir / "audited").mkdir(parents=True, exist_ok=True)
+        (ctx_a.work_clone_dir / "audited/draft.txt").write_text("draft-v1\n", encoding="utf-8")
+        sub_a = await submit_work(
+            rt, ctx=ctx_a, action="complete", summary="Draft v1", expected_update_seq=0
+        )
+        chg_a_id = str(sub_a["changeset_id"])
+        aud_w_row = rt.db.fetchone(
+            "SELECT work_id FROM work WHERE mode = 'audit' AND target_changeset_id = ?",
+            (chg_a_id,),
+        )
+        assert aud_w_row is not None
+        ctx_rev = await bind_running_run_ctx(
+            rt,
+            work_id=str(aud_w_row["work_id"]),
+            agent_id=bob.agent_id,
+            agent_slug="bob",
+            mode="audit",
+        )
+        await record_audit_verdict(
+            rt,
+            ctx=ctx_rev,
+            audited_changeset_id=chg_a_id,
+            outcome="changes_requested",
+            title="Fix draft",
+            summary="Needs tweak",
+            evidence={"observations": ["audited/draft.txt:1 needs revision"]},
+        )
+        rework_row = rt.db.fetchone(
+            "SELECT status, wip_ref FROM work WHERE work_id = ?", (w_aud.work_id,)
+        )
+        assert rework_row is not None
+        assert str(rework_row["status"]) == "queued"
+        assert str(rework_row["wip_ref"]) == f"refs/changesets/{chg_a_id}"
+        co_repo = rt.company_dir / "company.git"
+        co_head = await resolve_ref_sha(co_repo, "refs/heads/main")
+        restored = tmp_path / "restored_audit_draft"
+        assert not await clone_standalone(
+            co_repo, restored, commit_sha=co_head, wip_ref=str(rework_row["wip_ref"])
+        )
+        assert (restored / "audited/draft.txt").read_text(encoding="utf-8") == "draft-v1\n"
+    finally:
+        rt.db.close()
+        idem_srv.shutdown()
+        idem_srv.server_close()
+
+
+class _FakeAcpProc:
+    def __init__(self) -> None:
+        self.killed = False
+
+    @property
+    def sandbox_id(self) -> str:
+        return "fake-acp-1"
+
+    @property
+    def stdin(self) -> asyncio.StreamWriter | None:
+        return None
+
+    @property
+    def stdout(self) -> asyncio.StreamReader | None:
+        return None
+
+    @property
+    def stderr(self) -> asyncio.StreamReader | None:
+        return None
+
+    async def write_stdin_and_close(self, data: bytes) -> None:
+        _ = data
+
+    async def iter_stdout_lines(self) -> AsyncIterator[str]:
+        empty: tuple[str, ...] = ()
+        for line in empty:
+            yield line
+
+    async def iter_stderr_lines(self) -> AsyncIterator[str]:
+        yield "noisy-acp-warning-1"
+        yield "noisy-acp-warning-2"
+
+    async def wait(self) -> int:
+        return 0
+
+    async def kill(self) -> None:
+        self.killed = True
+
+    async def cleanup(self) -> None:
+        return None
+
+
+@pytest.mark.asyncio
+async def test_acp_pump_drains_stderr_concurrently(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """ACP pump must drain stderr concurrently while `run_acp_session` is active."""
+    import asyncio
+
+    from sourdough.domain.types import GuestPaths, WorkerRunSpec
+    from sourdough.platform.harnesses import runner as runner_mod
+    from sourdough.platform.harnesses.acp import AcpHarnessDriver
+    from sourdough.platform.harnesses.registry import HarnessInvocation
+    from sourdough.platform.harnesses.usage import UsageAccumulator
+
+    stderr_drained = asyncio.Event()
+    logs: list[str] = []
+    proc = _FakeAcpProc()
+
+    async def _fake_acp_session(**kwargs: object) -> None:
+        _ = kwargs
+        # Would deadlock/timeout if `_pump_sandbox_process` didn't drain stderr concurrently.
+        await asyncio.wait_for(stderr_drained.wait(), timeout=2.0)
+
+    def _on_log(line: str) -> None:
+        logs.append(line)
+        if line == "[stderr] noisy-acp-warning-2":
+            stderr_drained.set()
+
+    monkeypatch.setattr(runner_mod, "run_acp_session", _fake_acp_session)
+    spec = WorkerRunSpec(
+        run_id="run_acp",
+        work_id="wrk_acp",
+        agent_id="agt_acp",
+        agent_slug="alice",
+        harness="acp",
+        harness_options=(),
+        model="acp-v1",
+        mode="execute",
+        prompt="hello",
+        work_dir=tmp_path,
+        company_clone_dir=None,
+        worker_plane_url="http://127.0.0.1:1",
+        mcp_token="tok",
+        llm_proxy_token=None,
+        llm_provider=None,
+        log_path=tmp_path / "acp.log",
+        timeout_seconds=30,
+        trace_id="trace_acp",
+    )
+    rc = await runner_mod._pump_sandbox_process(
+        proc=proc,
+        driver=AcpHarnessDriver(),
+        inv=HarnessInvocation(command=("acp",), env=(), use_acp_stdio=True),
+        spec=spec,
+        guest=GuestPaths(work_dir=str(tmp_path)),
+        acc=UsageAccumulator(),
+        on_log=_on_log,
+    )
+    assert rc == 0
+    assert proc.killed is True
+    assert "[stderr] noisy-acp-warning-1" in logs
+    assert "[stderr] noisy-acp-warning-2" in logs

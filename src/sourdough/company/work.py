@@ -855,6 +855,53 @@ def record_finding(
     return rec
 
 
+def complete_isolated_research_work(
+    rt: CompanyRuntime,
+    *,
+    work_id: str,
+    run_id: str,
+    agent_id: str,
+    finding_id: str,
+    trace_id: str | None = None,
+) -> None:
+    """Settle an `isolated_research` Work to `done` after recording its evidence-backed Finding."""
+    now = rt.now_iso()
+    with rt.db.write_tx() as tx:
+        cur = tx.execute(
+            """
+            UPDATE work
+            SET status = 'done', lease_until = NULL, wip_ref = NULL, company_wip_ref = NULL,
+                completed_at = ?, updated_at = ?
+            WHERE work_id = ? AND mode = 'isolated_research' AND status = 'running'
+            """,
+            (now, now, work_id),
+        )
+        if cur.rowcount == 0:
+            return
+        tx.execute(
+            """
+            UPDATE runs SET status = 'completed', finished_at = ?
+            WHERE run_id = ? AND status = 'running'
+            """,
+            (now, run_id),
+        )
+        wake_dependent_works_tx(rt, tx, finished_work_ids=(work_id,), terminal_status="done")
+        write_audit(
+            rt,
+            tx,
+            actor_type="agent",
+            actor_id=agent_id,
+            event_type="work.done",
+            resource_type="work",
+            resource_id=work_id,
+            detail={"mode": "isolated_research", "finding_id": finding_id, "run_id": run_id},
+            trace_id=trace_id,
+        )
+    rt.schedule_run_termination(run_id)
+    rt.events.publish("work.done", now, {"work_id": work_id, "finding_id": finding_id})
+    rt.signal_wakeup()
+
+
 def request_decision_proposal(
     rt: CompanyRuntime,
     *,
@@ -865,6 +912,10 @@ def request_decision_proposal(
     summary: str,
     dedup_key: str | None = None,
     options: Sequence[str] = (),
+    wip_ref: str | None = None,
+    company_wip_ref: str | None = None,
+    clear_wip_ref: bool = False,
+    clear_company_wip_ref: bool = False,
 ) -> ProposalRecord:
     """Open a bounded voluntary `unresolvable_deadlock` `Proposal` and block `work`."""
     now = rt.now_iso()
@@ -918,10 +969,21 @@ def request_decision_proposal(
         )
         tx.execute(
             """
-            UPDATE work SET status = 'blocked', lease_until = NULL, updated_at = ?
+            UPDATE work
+            SET status = 'blocked', lease_until = NULL,
+                wip_ref = CASE WHEN ? THEN NULL ELSE COALESCE(?, wip_ref) END,
+                company_wip_ref = CASE WHEN ? THEN NULL ELSE COALESCE(?, company_wip_ref) END,
+                updated_at = ?
             WHERE work_id = ?
             """,
-            (now, work_id),
+            (
+                1 if clear_wip_ref else 0,
+                wip_ref,
+                1 if clear_company_wip_ref else 0,
+                company_wip_ref,
+                now,
+                work_id,
+            ),
         )
         tx.execute(
             """

@@ -375,8 +375,16 @@ async def stage_mirror_commit(
         await run_git(("checkout", "--detach", base), cwd=stage_dir)
         mirror_untrusted_tree(untrusted_clone, stage_dir)
         await run_git(("add", "-A"), cwd=stage_dir)
-        _, diff_out, _ = await run_git(("diff", "--cached", "--name-only"), cwd=stage_dir)
-        changed = tuple(sorted(line.strip() for line in diff_out.splitlines() if line.strip()))
+        raw_names = await _run_git_stdout_bytes(
+            ("-C", str(stage_dir), "diff", "--cached", "--name-only", "--no-renames", "-z")
+        )
+        if raw_names is None:
+            raise InvariantError(
+                "git_stage_diff_failed", "Failed to enumerate staged submission paths."
+            )
+        changed = tuple(
+            sorted(p.decode("utf-8", errors="strict") for p in raw_names.split(b"\x00") if p)
+        )
         if not changed:
             return base, ()
         if validate_staged is not None:

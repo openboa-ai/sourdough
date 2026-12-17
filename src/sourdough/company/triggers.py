@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import logging
 import pathlib
 import shutil
 import tempfile
@@ -83,6 +84,27 @@ def compute_next_fire_at(
     return format_utc(first)
 
 
+def _validate_work_template(raw: Mapping[str, object] | None) -> dict[str, object]:
+    """Validate trigger `work_template` fields at creation so firing cannot crash the scheduler."""
+    tpl = dict(raw or {})
+    if "priority" in tpl:
+        prio = tpl["priority"]
+        if not isinstance(prio, int) or isinstance(prio, bool) or prio not in (1, 2, 3):
+            raise ValidationError(
+                "invalid_work_template",
+                "work_template.priority must be integer 1, 2, or 3.",
+            )
+    for key in ("title", "instructions", "workspace_slug", "partition_key", "claim_key"):
+        if key in tpl:
+            val = tpl[key]
+            if not isinstance(val, str) or not val.strip():
+                raise ValidationError(
+                    "invalid_work_template",
+                    f"work_template.{key} must be a non-empty string.",
+                )
+    return tpl
+
+
 def create_trigger(
     rt: CompanyRuntime,
     *,
@@ -97,6 +119,7 @@ def create_trigger(
     actor_id: str = "founder",
 ) -> TriggerRecord:
     """Register a `$0`-idle trigger enforcing per-agent caps and precheck policy."""
+    validated_tpl = _validate_work_template(work_template)
     now = rt.now_iso()
     tid = new_id("trigger")
     with rt.db.write_tx() as tx:
@@ -152,7 +175,7 @@ def create_trigger(
                 connector_id,
                 json.dumps(dict(signal_filter)) if signal_filter is not None else None,
                 json.dumps(list(precheck_cmd)) if precheck_cmd else None,
-                json.dumps(dict(work_template or {})),
+                json.dumps(validated_tpl),
                 next_fire,
                 now,
                 now,
@@ -228,10 +251,27 @@ async def evaluate_due_triggers(rt: CompanyRuntime) -> int:
     fired = 0
     for row in due_rows:
         trg = row_to_trigger(dict(row))
-        if await _fire_single_trigger(
-            rt, trg, now_dt=now_dt, min_interval=company.policy.min_trigger_interval_seconds
-        ):
-            fired += 1
+        try:
+            if await _fire_single_trigger(
+                rt, trg, now_dt=now_dt, min_interval=company.policy.min_trigger_interval_seconds
+            ):
+                fired += 1
+        except Exception as exc:
+            logging.getLogger(__name__).exception(
+                "Trigger %s failed during evaluation; isolating failure.", trg.trigger_id
+            )
+            try:
+                fallback_next = compute_next_fire_at(
+                    kind=trg.kind,
+                    schedule_expr=trg.schedule_expr,
+                    base_time=now_dt,
+                    min_interval_seconds=company.policy.min_trigger_interval_seconds,
+                )
+            except ValidationError, ValueError, OverflowError:
+                fallback_next = None
+            _record_trigger_precheck_failure(
+                rt, trg, next_fire=fallback_next, detail=f"Trigger execution error: {exc}"
+            )
     return fired
 
 
