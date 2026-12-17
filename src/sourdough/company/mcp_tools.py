@@ -283,6 +283,8 @@ async def _handle_wait_tool(
     deps = [str(x) for x in raw_deps] if isinstance(raw_deps, list) else []
     wip_ref: str | None = None
     company_wip_ref: str | None = None
+    clear_wip_ref = False
+    clear_company_wip_ref = False
     if ctx.mode == "execute":
 
         def _scan_wip_secrets(stage_dir: pathlib.Path, changed: tuple[str, ...]) -> None:
@@ -309,6 +311,8 @@ async def _handle_wait_tool(
             )
             if changed:
                 wip_ref = candidate_ref
+            else:
+                clear_wip_ref = True
 
         if (
             ctx.company_clone_dir is not None
@@ -328,6 +332,8 @@ async def _handle_wait_tool(
             )
             if co_changed:
                 company_wip_ref = company_candidate_ref
+            else:
+                clear_company_wip_ref = True
     status, detail = wait_work(
         rt,
         work_id=ctx.work_id,
@@ -339,6 +345,8 @@ async def _handle_wait_tool(
         wait_for_work_ids=deps,
         wip_ref=wip_ref,
         company_wip_ref=company_wip_ref,
+        clear_wip_ref=clear_wip_ref,
+        clear_company_wip_ref=clear_company_wip_ref,
     )
     return {"status": status, **detail}
 

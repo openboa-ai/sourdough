@@ -26,8 +26,10 @@ if TYPE_CHECKING:
     from sourdough.platform.secrets import SecretScrubber
 
 MAX_MCP_TOOLS: Final[int] = 256
+MAX_MCP_TOOL_PAGES: Final[int] = 32
 MAX_MCP_SCHEMA_BYTES: Final[int] = 256 * 1024
 DEFAULT_MCP_TIMEOUT_SECONDS: Final[float] = 20.0
+_DESCRIPTIVE_SCHEMA_KEYS: Final[frozenset[str]] = frozenset({"description", "title", "$comment"})
 
 
 class McpRugPullError(ForbiddenError):
@@ -68,16 +70,26 @@ def _sanitize_schema_value(
     scrubber: SecretScrubber,
     *,
     depth: int = 0,
+    descriptive: bool = False,
 ) -> object:
     if depth > 20:
         raise ValidationError("mcp_schema_too_deep", "MCP tool schema nesting exceeds limit.")
     if isinstance(value, str):
-        return sanitize_tool_description(scrubber.scrub_text(value))
+        scrubbed = scrubber.scrub_text(value)
+        return sanitize_tool_description(scrubbed) if descriptive else scrubbed
     if isinstance(value, list):
-        return [_sanitize_schema_value(item, scrubber, depth=depth + 1) for item in value]
+        return [
+            _sanitize_schema_value(item, scrubber, depth=depth + 1, descriptive=descriptive)
+            for item in value
+        ]
     if isinstance(value, dict):
         return {
-            scrubber.scrub_text(str(k)): _sanitize_schema_value(v, scrubber, depth=depth + 1)
+            scrubber.scrub_text(str(k)): _sanitize_schema_value(
+                v,
+                scrubber,
+                depth=depth + 1,
+                descriptive=(str(k) in _DESCRIPTIVE_SCHEMA_KEYS),
+            )
             for k, v in value.items()
         }
     return value
@@ -146,6 +158,41 @@ def _unwrap_deterministic_error(exc: BaseException) -> SourdoughError | None:
     return None
 
 
+async def _list_all_tools_bounded(
+    session: mcp.ClientSession, *, connector_slug: str
+) -> list[mcp.types.Tool]:
+    """Collect paginated MCP `tools/list` results with strict page, cycle, and tool count caps."""
+    collected: list[mcp.types.Tool] = []
+    seen_cursors: set[str] = set()
+    cursor: str | None = None
+    for _ in range(MAX_MCP_TOOL_PAGES):
+        listed = (
+            await session.list_tools(cursor=cursor)
+            if cursor is not None
+            else await session.list_tools()
+        )
+        collected.extend(listed.tools)
+        if len(collected) > MAX_MCP_TOOLS:
+            raise ValidationError(
+                "mcp_too_many_tools",
+                f"MCP connector {connector_slug!r} returned more than {MAX_MCP_TOOLS} tools.",
+            )
+        next_cursor = listed.nextCursor
+        if not next_cursor:
+            return collected
+        if next_cursor in seen_cursors:
+            raise ValidationError(
+                "mcp_pagination_loop",
+                f"MCP connector {connector_slug!r} repeated pagination cursor {next_cursor!r}.",
+            )
+        seen_cursors.add(next_cursor)
+        cursor = next_cursor
+    raise ValidationError(
+        "mcp_too_many_tool_pages",
+        f"MCP connector {connector_slug!r} exceeded {MAX_MCP_TOOL_PAGES} tools/list pages.",
+    )
+
+
 async def discover_mcp_tools(
     connector: ConnectorRecord,
     *,
@@ -171,7 +218,7 @@ async def discover_mcp_tools(
                 mcp.ClientSession(read_stream, write_stream) as session,
             ):
                 await session.initialize()
-                listed = await session.list_tools()
+                raw_tools = await _list_all_tools_bounded(session, connector_slug=connector.slug)
         except Exception as exc:
             det = _unwrap_deterministic_error(exc)
             if det is not None:
@@ -180,7 +227,7 @@ async def discover_mcp_tools(
                 "mcp_discovery_failed",
                 scrubber.scrub_text(f"MCP discovery failed for {connector.slug!r}: {exc}"),
             ) from exc
-    return _filter_and_sanitize_tools(connector, list(listed.tools), scrubber)
+    return _filter_and_sanitize_tools(connector, raw_tools, scrubber)
 
 
 async def call_mcp_tool(
@@ -217,8 +264,10 @@ async def call_mcp_tool(
             ):
                 await session.initialize()
                 if connector.pinned_tools_sha256:
-                    listed = await session.list_tools()
-                    _filter_and_sanitize_tools(connector, list(listed.tools), scrubber)
+                    raw_tools = await _list_all_tools_bounded(
+                        session, connector_slug=connector.slug
+                    )
+                    _filter_and_sanitize_tools(connector, raw_tools, scrubber)
                 result = await session.call_tool(tool_name, arguments=dict(arguments))
         except Exception as exc:
             det = _unwrap_deterministic_error(exc)

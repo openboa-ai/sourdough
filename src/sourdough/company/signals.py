@@ -16,7 +16,7 @@ from sourdough.company.runtime import (
     write_audit,
 )
 from sourdough.company.work import append_work_update_tx, create_work
-from sourdough.domain.clock import parse_utc
+from sourdough.domain.clock import format_utc, parse_utc
 from sourdough.domain.errors import (
     InvariantError,
     NotFoundError,
@@ -254,8 +254,7 @@ def ingest_external_signal(
     if not external_event_id.strip():
         raise ValidationError("invalid_event_id", "external_event_id cannot be blank.")
     now = rt.now_iso()
-    occ = occurred_at or now
-    parse_utc(occ)
+    occ = format_utc(parse_utc(occurred_at)) if occurred_at is not None else now
 
     c_row = rt.db.fetchone(
         "SELECT * FROM connectors WHERE slug = ? AND enabled = 1", (connector_slug,)

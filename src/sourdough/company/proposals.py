@@ -21,6 +21,7 @@ from sourdough.company.runtime import (
     write_audit,
 )
 from sourdough.company.verification_gate import (
+    _extract_expected_update_seq,
     land_changeset_three_step,
     run_standing_checks_on_commit,
 )
@@ -342,10 +343,12 @@ async def _settle_gated_changeset(
         return
 
     close_work_done = payload.get("action", "complete") == "complete"
+    expected_seq = _extract_expected_update_seq(chg.check_receipt_json)
     try:
         await land_changeset_three_step(
             rt,
             changeset_id=chg.changeset_id,
+            expected_update_seq=expected_seq,
             expected_branch_sha=prop.base_main_sha,
             audited_by="founder_approved",
             close_work_done=close_work_done,

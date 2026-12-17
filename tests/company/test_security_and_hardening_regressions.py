@@ -2350,3 +2350,268 @@ async def test_codex_pr467_round2_review_regressions(tmp_path: pathlib.Path) -> 
         rt.db.close()
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_codex_pr467_round3_review_regressions(tmp_path: pathlib.Path) -> None:
+    """Lock PR #467 Round-3 findings: Tier-2 seq, dep wait, clean WIP clear, MCP, signals, UTC."""
+    from sourdough.company.mcp_tools import _handle_wait_tool
+    from sourdough.company.runtime import ActiveRunContext
+    from sourdough.platform.egress.mcp_client import (
+        _filter_and_sanitize_tools,
+        _list_all_tools_bounded,
+    )
+    from sourdough.platform.git_cli import clone_standalone, init_bare_company_repo, resolve_ref_sha
+
+    rt, _ = make_mbt_runtime(tmp_path / "codex_r3_co", allow_loopback=True)
+    try:
+        await init_company(
+            rt,
+            name="Round3 Co",
+            policy=CompanyPolicy(require_owner_approval_paths=("company:gated/**",)),
+        )
+        alice = create_agent(
+            rt,
+            slug="alice",
+            name="Alice",
+            mandate="Build",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:**", "app:**"),
+        )
+
+        # 1) Tier-2 proposal approval forwards `expected_update_seq` and rejects after steering
+        w_t2 = create_work(
+            rt,
+            title="Tier-2 gated",
+            instructions="Edit gated file",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        ctx_t2 = await bind_running_run_ctx(
+            rt, work_id=w_t2.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        (ctx_t2.work_clone_dir / "gated").mkdir(parents=True, exist_ok=True)
+        (ctx_t2.work_clone_dir / "gated/spec.txt").write_text("v1\n", encoding="utf-8")
+        sub_t2 = await submit_work(
+            rt, ctx=ctx_t2, action="complete", summary="Gated v1", expected_update_seq=0
+        )
+        assert sub_t2["status"] == "pending_proposal"
+        prop_row = rt.db.fetchone(
+            "SELECT proposal_id, payload_sha256 FROM proposals WHERE changeset_id = ?",
+            (str(sub_t2["changeset_id"]),),
+        )
+        assert prop_row is not None
+        # Founder steers work while proposal is pending -> latest_update_seq becomes 1
+        steer_work(rt, work_id=w_t2.work_id, note="Change v1 to v2 before landing")
+        resolved_prop = await resolve_proposal(
+            rt,
+            proposal_id=str(prop_row["proposal_id"]),
+            action="approve",
+            expected_payload_sha256=str(prop_row["payload_sha256"]),
+        )
+        assert resolved_prop.fulfillment_status == "failed"
+        chg_t2 = rt.db.fetchone(
+            "SELECT status FROM changesets WHERE changeset_id = ?", (str(sub_t2["changeset_id"]),)
+        )
+        assert chg_t2 is not None
+        assert str(chg_t2["status"]) == "rejected"
+
+        # 2) `wait_work` returns immediately when a waited dependency already failed/cancelled
+        w_child_fail = create_work(
+            rt,
+            title="Failed child",
+            instructions="Already failed",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                "UPDATE work SET status = 'failed' WHERE work_id = ?", (w_child_fail.work_id,)
+            )
+        w_parent = create_work(
+            rt,
+            title="Parent waiting on failed child",
+            instructions="Wait",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        ctx_par = await bind_running_run_ctx(
+            rt, work_id=w_parent.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        dep_st, dep_detail = wait_work(
+            rt,
+            work_id=w_parent.work_id,
+            run_id=ctx_par.run_id,
+            wake_at="2026-06-15T12:00:00Z",
+            wait_for_work_ids=[w_child_fail.work_id],
+        )
+        assert dep_st == "dependency_already_failed"
+        assert dep_detail["failed_dependencies"] == [
+            {"work_id": w_child_fail.work_id, "status": "failed"}
+        ]
+
+        # 3) Clean `_handle_wait_tool` explicitly clears prior `wip_ref` and `company_wip_ref`
+        app_bare = tmp_path / "app_r3.git"
+        await init_bare_company_repo(app_bare, initial_files={"README.md": "app\n"})
+        await attach_git_workspace(rt, slug="app", root_path=str(app_bare), default_branch="main")
+        w_wip = create_work(
+            rt,
+            title="Clean wait clears WIP",
+            instructions="Revert edits and wait",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+            workspace_slug="app",
+        )
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                """
+                UPDATE work SET wip_ref = 'refs/wip/old', company_wip_ref = 'refs/wip/old-co'
+                WHERE work_id = ?
+                """,
+                (w_wip.work_id,),
+            )
+        ctx_wip = await bind_running_run_ctx(
+            rt,
+            work_id=w_wip.work_id,
+            agent_id=alice.agent_id,
+            agent_slug="alice",
+            workspace_slug="app",
+        )
+        co_repo = rt.company_dir / "company.git"
+        co_head = await resolve_ref_sha(co_repo, "refs/heads/main")
+        co_clone = ctx_wip.work_clone_dir.parent / "company"
+        await clone_standalone(co_repo, co_clone, commit_sha=co_head)
+        ctx_wip_full = ActiveRunContext(
+            token=ctx_wip.token,
+            run_id=ctx_wip.run_id,
+            work_id=ctx_wip.work_id,
+            agent_id=ctx_wip.agent_id,
+            agent_slug=ctx_wip.agent_slug,
+            workspace_id=ctx_wip.workspace_id,
+            workspace_slug=ctx_wip.workspace_slug,
+            mode=ctx_wip.mode,
+            base_sha=ctx_wip.base_sha,
+            work_clone_dir=ctx_wip.work_clone_dir,
+            company_clone_dir=co_clone,
+            trace_id=ctx_wip.trace_id,
+            company_base_sha=co_head,
+        )
+        rt.mcp_tokens.register(ctx_wip_full)
+        # Neither clone has dirty edits -> both wip_ref and company_wip_ref MUST be cleared!
+        w_res = await _handle_wait_tool(rt, ctx_wip_full, {"wake_at": "2026-06-15T12:00:00+00:00"})
+        assert w_res["status"] == "waiting"
+        wip_row = rt.db.fetchone(
+            "SELECT wip_ref, company_wip_ref, available_at FROM work WHERE work_id = ?",
+            (w_wip.work_id,),
+        )
+        assert wip_row is not None
+        assert wip_row["wip_ref"] is None
+        assert wip_row["company_wip_ref"] is None
+        assert str(wip_row["available_at"]) == "2026-06-15T12:00:00.000000Z"
+
+        # 4) Canonicalize non-canonical ISO-8601 timestamps & preserve signal correlation after wake
+        conn_sig = create_connector(
+            rt, slug="sig_conn", kind="http", base_url="https://hooks.example.com"
+        )
+        w_sig = create_work(
+            rt,
+            title="Signal correlated work",
+            instructions="Wait for two signals",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+            available_at="2026-06-15T10:00:00Z",
+        )
+        assert w_sig.available_at == "2026-06-15T10:00:00.000000Z"
+        ctx_sig = await bind_running_run_ctx(
+            rt, work_id=w_sig.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        wait_work(
+            rt,
+            work_id=w_sig.work_id,
+            run_id=ctx_sig.run_id,
+            wake_at="2026-06-15T13:00:00Z",
+            connector_slug=conn_sig.slug,
+            correlation_key="thread-42",
+        )
+        s1, _ = ingest_external_signal(
+            rt,
+            connector_slug=conn_sig.slug,
+            external_event_id="ev-1",
+            correlation_key="thread-42",
+            occurred_at="2026-06-15T10:05:00Z",
+            raw_body=b'{"step":1}',
+            payload={"step": 1},
+        )
+        assert s1.routed_work_id == w_sig.work_id
+        assert s1.occurred_at == "2026-06-15T10:05:00.000000Z"
+        # Second signal on SAME correlation key while work is now `queued` MUST still route to it!
+        s2, _ = ingest_external_signal(
+            rt,
+            connector_slug=conn_sig.slug,
+            external_event_id="ev-2",
+            correlation_key="thread-42",
+            occurred_at="2026-06-15T10:06:00+00:00",
+            raw_body=b'{"step":2}',
+            payload={"step": 2},
+        )
+        assert s2.routed_work_id == w_sig.work_id
+        w_sig_after = rt.db.fetchone(
+            "SELECT latest_update_seq FROM work WHERE work_id = ?", (w_sig.work_id,)
+        )
+        assert w_sig_after is not None
+        assert int(w_sig_after["latest_update_seq"]) == 2
+
+        # 5) MCP schema sanitization preserves `pattern`/`enum`/`const` and paginates `nextCursor`
+        conn_mcp = create_connector(
+            rt,
+            slug="mcp_p",
+            kind="mcp",
+            base_url="https://mcp.example.com",
+            allowed_tools=("page_tool_2",),
+        )
+        long_pattern = "^" + ("A  B" * 300) + "$"
+        t1 = mcp_types.Tool(name="page_tool_1", description="First", inputSchema={"type": "object"})
+        t2 = mcp_types.Tool(
+            name="page_tool_2",
+            description="Second\x00   tool",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "state": {
+                        "type": "string",
+                        "description": "Status   with\x00noise",
+                        "enum": ["in  progress", "done"],
+                        "pattern": long_pattern,
+                    },
+                    "fixed": {"const": "exact  spaces"},
+                },
+            },
+        )
+
+        class _PagedSession:
+            async def list_tools(self, cursor: str | None = None) -> mcp_types.ListToolsResult:
+                if cursor is None:
+                    return mcp_types.ListToolsResult(tools=[t1], nextCursor="p2")
+                return mcp_types.ListToolsResult(tools=[t2], nextCursor=None)
+
+        import mcp
+
+        paged_tools = await _list_all_tools_bounded(
+            cast("mcp.ClientSession", _PagedSession()), connector_slug="mcp_p"
+        )
+        assert [t.name for t in paged_tools] == ["page_tool_1", "page_tool_2"]
+        disc = _filter_and_sanitize_tools(conn_mcp, paged_tools, rt.scrubber)
+        assert len(disc.tools) == 1
+        props = cast("dict[str, dict[str, object]]", disc.tools[0].input_schema["properties"])
+        assert props["state"]["enum"] == ["in  progress", "done"]
+        assert props["state"]["pattern"] == long_pattern
+        assert props["fixed"]["const"] == "exact  spaces"
+        assert props["state"]["description"] == "Status withnoise"
+    finally:
+        rt.db.close()

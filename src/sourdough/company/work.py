@@ -19,7 +19,7 @@ from sourdough.company.runtime import (
     write_audit,
 )
 from sourdough.company.workspaces import get_workspace_by_id, get_workspace_by_slug
-from sourdough.domain.clock import parse_utc, utc_hour_key
+from sourdough.domain.clock import format_utc, parse_utc, utc_hour_key
 from sourdough.domain.errors import (
     BudgetExceededError,
     ConflictError,
@@ -246,8 +246,7 @@ def create_work(
     scrubbed_title = rt.scrubber.scrub_text(title.strip())
     scrubbed_instr = rt.scrubber.scrub_text(instructions)
     now = rt.now_iso()
-    avail = available_at or now
-    parse_utc(avail)
+    avail = format_utc(parse_utc(available_at)) if available_at is not None else now
     wid = new_id("work")
 
     def _run_in_tx(inner_tx: WriteTransaction) -> WorkRecord:
@@ -430,8 +429,6 @@ def append_work_update_tx(
         SET updates_json = ?, latest_update_seq = ?, status = ?,
             available_at = CASE
                 WHEN ? = 'queued' AND status != 'queued' THEN ? ELSE available_at END,
-            wait_connector_id = CASE WHEN ? = 'queued' THEN NULL ELSE wait_connector_id END,
-            wait_correlation_key = CASE WHEN ? = 'queued' THEN NULL ELSE wait_correlation_key END,
             wait_since_at = CASE WHEN ? = 'queued' THEN NULL ELSE wait_since_at END,
             updated_at = ?
         WHERE work_id = ?
@@ -442,8 +439,6 @@ def append_work_update_tx(
             new_status,
             new_status,
             now,
-            new_status,
-            new_status,
             new_status,
             now,
             work_id,
@@ -647,6 +642,51 @@ def wake_dependent_works_tx(
     return tuple(woken)
 
 
+def _find_failed_dependencies_tx(
+    tx: WriteTransaction, dep_ids: Sequence[str]
+) -> list[dict[str, str]]:
+    failed: list[dict[str, str]] = []
+    for dep_id in dep_ids:
+        dep_row = tx.fetchone("SELECT status FROM work WHERE work_id = ?", (dep_id,))
+        if dep_row is not None and str(dep_row["status"]) in {"failed", "cancelled"}:
+            failed.append({"work_id": dep_id, "status": str(dep_row["status"])})
+    return failed
+
+
+def _resolve_wait_connector_or_arrived_signal_tx(
+    tx: WriteTransaction,
+    *,
+    connector_slug: str | None,
+    correlation_key: str | None,
+    check_since: str,
+) -> tuple[str | None, dict[str, object] | None]:
+    if connector_slug is None:
+        return None, None
+    c_row = tx.fetchone("SELECT connector_id FROM connectors WHERE slug = ?", (connector_slug,))
+    if c_row is None:
+        raise NotFoundError("connector_not_found", f"Connector {connector_slug!r} not found.")
+    connector_id = str(c_row["connector_id"])
+    if not correlation_key:
+        return connector_id, None
+    sig = tx.fetchone(
+        """
+        SELECT external_signal_id, external_event_id, payload_json, received_at
+        FROM external_signals
+        WHERE connector_id = ? AND correlation_key = ? AND received_at >= ?
+        ORDER BY received_at ASC LIMIT 1
+        """,
+        (connector_id, correlation_key, check_since),
+    )
+    if sig is None:
+        return connector_id, None
+    return connector_id, {
+        "external_signal_id": str(sig["external_signal_id"]),
+        "external_event_id": str(sig["external_event_id"]),
+        "received_at": str(sig["received_at"]),
+        "payload": json.loads(str(sig["payload_json"])),
+    }
+
+
 def wait_work(
     rt: CompanyRuntime,
     *,
@@ -659,9 +699,12 @@ def wait_work(
     wait_for_work_ids: Sequence[str] = (),
     wip_ref: str | None = None,
     company_wip_ref: str | None = None,
+    clear_wip_ref: bool = False,
+    clear_company_wip_ref: bool = False,
 ) -> tuple[str, dict[str, object]]:
     """Transition `work -> waiting` (`$0` idle), or return immediately on `Signal-Before-Wait`."""
-    parse_utc(wake_at)
+    norm_wake_at = format_utc(parse_utc(wake_at))
+    norm_since_at = format_utc(parse_utc(since_at)) if since_at is not None else None
     now = rt.now_iso()
     with rt.db.write_tx() as tx:
         row = tx.fetchone("SELECT * FROM work WHERE work_id = ?", (work_id,))
@@ -673,34 +716,14 @@ def wait_work(
                 "work_not_running", f"Work {work_id!r} is {work.status}, not running."
             )
 
-        connector_id: str | None = None
-        if connector_slug is not None:
-            c_row = tx.fetchone(
-                "SELECT connector_id FROM connectors WHERE slug = ?", (connector_slug,)
-            )
-            if c_row is None:
-                raise NotFoundError(
-                    "connector_not_found", f"Connector {connector_slug!r} not found."
-                )
-            connector_id = str(c_row["connector_id"])
-            if correlation_key:
-                check_since = since_at or work.updated_at
-                sig = tx.fetchone(
-                    """
-                    SELECT external_signal_id, external_event_id, payload_json, received_at
-                    FROM external_signals
-                    WHERE connector_id = ? AND correlation_key = ? AND received_at >= ?
-                    ORDER BY received_at ASC LIMIT 1
-                    """,
-                    (connector_id, correlation_key, check_since),
-                )
-                if sig is not None:
-                    return "signal_already_arrived", {
-                        "external_signal_id": str(sig["external_signal_id"]),
-                        "external_event_id": str(sig["external_event_id"]),
-                        "received_at": str(sig["received_at"]),
-                        "payload": json.loads(str(sig["payload_json"])),
-                    }
+        connector_id, arrived = _resolve_wait_connector_or_arrived_signal_tx(
+            tx,
+            connector_slug=connector_slug,
+            correlation_key=correlation_key,
+            check_since=norm_since_at or work.updated_at,
+        )
+        if arrived is not None:
+            return "signal_already_arrived", arrived
 
         new_deps = list(work.depends_on)
         for dep_id in wait_for_work_ids:
@@ -708,23 +731,29 @@ def wait_work(
                 new_deps.append(dep_id)
         if wait_for_work_ids:
             _check_dependency_acyclic(tx, work_id=work_id, depends_on=new_deps)
+            if failed_deps := _find_failed_dependencies_tx(tx, new_deps):
+                return "dependency_already_failed", {"failed_dependencies": failed_deps}
 
         tx.execute(
             """
             UPDATE work
             SET status = 'waiting', available_at = ?, lease_until = NULL,
                 wait_connector_id = ?, wait_correlation_key = ?, wait_since_at = ?,
-                depends_on_json = ?, wip_ref = COALESCE(?, wip_ref),
-                company_wip_ref = COALESCE(?, company_wip_ref), updated_at = ?
+                depends_on_json = ?,
+                wip_ref = CASE WHEN ? THEN NULL ELSE COALESCE(?, wip_ref) END,
+                company_wip_ref = CASE WHEN ? THEN NULL ELSE COALESCE(?, company_wip_ref) END,
+                updated_at = ?
             WHERE work_id = ?
             """,
             (
-                wake_at,
+                norm_wake_at,
                 connector_id,
                 correlation_key,
-                since_at or now,
+                norm_since_at or now,
                 json.dumps(new_deps),
+                1 if clear_wip_ref else 0,
                 wip_ref,
+                1 if clear_company_wip_ref else 0,
                 company_wip_ref,
                 now,
                 work_id,
@@ -745,11 +774,11 @@ def wait_work(
             event_type="work.waiting",
             resource_type="work",
             resource_id=work_id,
-            detail={"run_id": run_id, "wake_at": wake_at, "correlation_key": correlation_key},
+            detail={"run_id": run_id, "wake_at": norm_wake_at, "correlation_key": correlation_key},
         )
     rt.schedule_run_termination(run_id)
-    rt.events.publish("work.waiting", now, {"work_id": work_id, "wake_at": wake_at})
-    return "waiting", {"work_id": work_id, "wake_at": wake_at}
+    rt.events.publish("work.waiting", now, {"work_id": work_id, "wake_at": norm_wake_at})
+    return "waiting", {"work_id": work_id, "wake_at": norm_wake_at}
 
 
 def record_finding(
