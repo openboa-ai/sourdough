@@ -3671,13 +3671,27 @@ async def test_issue_468_skeptic_edge_cases(
             agent_id=alice.agent_id,
             depends_on=(w_bob_wait.work_id,),
         )
+        w_alice_queued_2 = create_work(
+            rt,
+            title="Alice second queued dependent",
+            instructions="Also after Bob",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+            depends_on=(w_bob_wait.work_id,),
+        )
         monkeypatch.setattr("sourdough.company.company._RETIRE_CANCEL_BATCH_LIMIT", 1)
+        monkeypatch.setattr("sourdough.company.work._DEP_WAKE_BATCH_LIMIT", 1)
         update_agent(rt, bob.agent_id, status="retired")
         r_bc = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_bob_child.work_id,))
         r_bw = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_bob_wait.work_id,))
         r_aq = rt.db.fetchone(
             "SELECT status, depends_on_json FROM work WHERE work_id = ?",
             (w_alice_queued.work_id,),
+        )
+        r_aq2 = rt.db.fetchone(
+            "SELECT status, depends_on_json FROM work WHERE work_id = ?",
+            (w_alice_queued_2.work_id,),
         )
         r_prp_unk = rt.db.fetchone("SELECT status FROM proposals WHERE proposal_id = 'prp_bob_unk'")
         assert r_bc is not None
@@ -3687,6 +3701,9 @@ async def test_issue_468_skeptic_edge_cases(
         assert r_aq is not None
         assert str(r_aq["status"]) == "queued"
         assert json.loads(str(r_aq["depends_on_json"])) == []
+        assert r_aq2 is not None
+        assert str(r_aq2["status"]) == "queued"
+        assert json.loads(str(r_aq2["depends_on_json"])) == []
         assert r_prp_unk is not None
         assert str(r_prp_unk["status"]) == "pending"
 
