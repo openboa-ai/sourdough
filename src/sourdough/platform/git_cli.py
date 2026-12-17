@@ -31,28 +31,22 @@ def _clean_git_env(
 ) -> dict[str, str]:
     env = {k: os.environ[k] for k in _SAFE_GIT_ENV_KEYS if k in os.environ}
     env.setdefault("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
-    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env.update(
+        {"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+    )
     pairs: list[tuple[str, str]] = [("core.hooksPath", "/dev/null")]
     if allow_sha_fetch:
         pairs.append(("uploadpack.allowAnySHA1InWant", "true"))
     seen: set[str] = set()
     for raw_dir in safe_dirs:
-        resolved = raw_dir.resolve()
-        candidates = [resolved]
-        git_sub = resolved / ".git"
-        if git_sub.is_dir():
-            candidates.append(git_sub)
-        for cand in candidates:
-            rendered = str(cand)
-            if rendered not in seen:
+        res = raw_dir.resolve()
+        for cand in (res, res / ".git") if (res / ".git").is_dir() else (res,):
+            if (rendered := str(cand)) not in seen:
                 seen.add(rendered)
                 pairs.append(("safe.directory", rendered))
     env["GIT_CONFIG_COUNT"] = str(len(pairs))
-    for idx, (cfg_key, cfg_val) in enumerate(pairs):
-        env[f"GIT_CONFIG_KEY_{idx}"] = cfg_key
-        env[f"GIT_CONFIG_VALUE_{idx}"] = cfg_val
+    for idx, (k, v) in enumerate(pairs):
+        env[f"GIT_CONFIG_KEY_{idx}"], env[f"GIT_CONFIG_VALUE_{idx}"] = k, v
     return env
 
 
@@ -466,21 +460,24 @@ async def stage_mirror_commit(
         )
         _, head_out, _ = await run_git(("rev-parse", "HEAD"), cwd=stage_dir)
         new_sha = _validate_sha(head_out.strip())
-        await run_git(
-            (
-                *_repo_flag(repo_path),
-                "fetch",
-                "--no-tags",
-                "--no-write-fetch-head",
-                "--force",
-                str(stage_dir),
-                f"HEAD:{ref}",
-            ),
-            safe_dirs=(repo_path, stage_dir),
-        )
+        await _fetch_local(repo_path, stage_dir, f"HEAD:{ref}", force=True)
         return new_sha, changed
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+async def _fetch_local(
+    repo_path: pathlib.Path, source_dir: pathlib.Path, refspec: str, *, force: bool = False
+) -> None:
+    flags = (
+        ("--no-tags", "--no-write-fetch-head", "--force")
+        if force
+        else ("--no-tags", "--no-write-fetch-head")
+    )
+    await run_git(
+        (*_repo_flag(repo_path), "fetch", *flags, str(source_dir), refspec),
+        safe_dirs=(repo_path, source_dir),
+    )
 
 
 async def update_ref_cas(
@@ -513,12 +510,10 @@ async def _publish_branch_cas(
 ) -> None:
     """Publish `new_sha` from `source_dir` onto `repo_path`'s `branch` with atomic CAS."""
     _, bare_out, _ = await run_git(
-        (*_repo_flag(repo_path), "rev-parse", "--is-bare-repository"),
-        safe_dirs=(repo_path,),
+        (*_repo_flag(repo_path), "rev-parse", "--is-bare-repository"), safe_dirs=(repo_path,)
     )
-    is_bare = bare_out.strip() == "true"
     checked_out_target = False
-    if not is_bare:
+    if bare_out.strip() != "true":
         head_code, head_out, _ = await run_git(
             ("-C", str(repo_path), "symbolic-ref", "-q", "HEAD"),
             check=False,
@@ -527,8 +522,7 @@ async def _publish_branch_cas(
         checked_out_target = head_code == 0 and head_out.strip() == f"refs/heads/{branch}"
         if checked_out_target:
             _, status_out, _ = await run_git(
-                ("-C", str(repo_path), "status", "--porcelain"),
-                safe_dirs=(repo_path,),
+                ("-C", str(repo_path), "status", "--porcelain"), safe_dirs=(repo_path,)
             )
             if status_out.strip():
                 raise ConflictError(
@@ -536,27 +530,13 @@ async def _publish_branch_cas(
                     f"Attached Git workspace {repo_path.name!r} has uncommitted changes "
                     f"on {branch!r}.",
                 )
-    await run_git(
-        (
-            *_repo_flag(repo_path),
-            "fetch",
-            "--no-tags",
-            "--no-write-fetch-head",
-            str(source_dir),
-            "HEAD",
-        ),
-        safe_dirs=(repo_path, source_dir),
-    )
+    await _fetch_local(repo_path, source_dir, "HEAD")
     await update_ref_cas(
-        repo_path,
-        ref=f"refs/heads/{branch}",
-        new_sha=new_sha,
-        expected_old_sha=expected_old_sha,
+        repo_path, ref=f"refs/heads/{branch}", new_sha=new_sha, expected_old_sha=expected_old_sha
     )
     if checked_out_target:
         await run_git(
-            ("-C", str(repo_path), "read-tree", "-u", "--reset", "HEAD"),
-            safe_dirs=(repo_path,),
+            ("-C", str(repo_path), "read-tree", "-u", "--reset", "HEAD"), safe_dirs=(repo_path,)
         )
 
 

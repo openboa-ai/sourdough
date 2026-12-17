@@ -1713,3 +1713,240 @@ async def test_s3_audit_hardening_regressions(tmp_path: pathlib.Path) -> None:
     finally:
         server.shutdown()
         rt.db.close()
+
+
+@pytest.mark.asyncio
+async def test_external_audit_peer_connector_filtering_and_bounded_breakdown(
+    tmp_path: pathlib.Path,
+) -> None:
+    """External audit selects a peer with required read connectors and bounds breakdown groups."""
+    rt = _make_runtime(tmp_path, allow_loopback_egress=True)
+    call_log: list[tuple[str, str]] = []
+    responses: dict[tuple[str, str], tuple[int, dict[str, object]]] = {
+        ("GET", "/v1/state"): (200, {"ok": True}),
+        ("POST", "/v1/apply"): (200, {"ok": True}),
+    }
+    server, base_url = _start_stub_http_server(responses, call_log)
+    try:
+        await init_company(
+            rt,
+            name="ExtPeerFilter",
+            policy=CompanyPolicy(
+                audit_external_actions=True,
+                audit_allowed_read_connectors=("erp",),
+                max_audit_rounds_per_work=2,
+            ),
+        )
+        builder = create_agent(
+            rt,
+            slug="z_builder",
+            name="Builder",
+            mandate="Execute",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:memory/agents/z_builder/**",),
+            allowed_connectors=("erp", "ask_human"),
+        )
+        no_access = create_agent(
+            rt,
+            slug="a_no_access",
+            name="NoAccess",
+            mandate="Unrelated",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:memory/agents/a_no_access/**",),
+            allowed_connectors=(),
+        )
+        eligible = create_agent(
+            rt,
+            slug="b_auditor",
+            name="Auditor",
+            mandate="Audit",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:memory/agents/b_auditor/**",),
+            allowed_connectors=("erp",),
+        )
+        rules = (
+            {"action_risk": "read", "methods": ["GET"], "path_prefix": "/v1/state"},
+            {"action_risk": "external_write", "methods": ["POST"], "path_prefix": "/v1/apply"},
+        )
+        for slug in ("erp", "ask_human"):
+            create_connector(
+                rt,
+                slug=slug,
+                kind="http",
+                base_url=base_url,
+                allowed_methods=("GET", "POST"),
+                allowed_paths=("/v1/**",),
+                operation_rules=rules,
+            )
+
+        # 1) First slug-sorted peer (`a_no_access`) lacks `erp`; `b_auditor` must be chosen
+        #    even though `builder` also called non-allowlisted `ask_human`.
+        w1 = create_work(
+            rt,
+            title="ERP + ask-human",
+            instructions="Update ERP after asking human.",
+            origin="founder",
+            trust_level="founder",
+            agent_id=builder.agent_id,
+        )
+        ctx1 = await _make_running_ctx(
+            rt, work_id=w1.work_id, agent_id=builder.agent_id, agent_slug="z_builder"
+        )
+        for slug in ("erp", "ask_human"):
+            await execute_external_call(
+                rt,
+                work_id=w1.work_id,
+                run_id=ctx1.run_id,
+                agent_id=builder.agent_id,
+                connector_slug=slug,
+                client_call_id=f"c-{slug}",
+                method="POST",
+                path="/v1/apply",
+                body={"ok": True},
+            )
+        res1 = await submit_work(
+            rt, ctx=ctx1, action="complete", expected_update_seq=0, summary="Done."
+        )
+        assert res1["status"] == "pending_audit"
+        aw1 = rt.db.fetchone(
+            "SELECT agent_id FROM work WHERE parent_work_id = ? AND mode = 'audit'", (w1.work_id,)
+        )
+        assert aw1 is not None
+        assert str(aw1["agent_id"]) == eligible.agent_id
+        assert str(aw1["agent_id"]) != no_access.agent_id
+
+        # 2) Non-zero diff (1-byte Agent Memory edit) + external action also selects `b_auditor`,
+        #    and escalates to Tier-2 when no eligible peer remains.
+        w2 = create_work(
+            rt,
+            title="Memory + ERP",
+            instructions="Update ERP and take note.",
+            origin="founder",
+            trust_level="founder",
+            agent_id=builder.agent_id,
+        )
+        ctx2 = await _make_running_ctx(
+            rt, work_id=w2.work_id, agent_id=builder.agent_id, agent_slug="z_builder"
+        )
+        await execute_external_call(
+            rt,
+            work_id=w2.work_id,
+            run_id=ctx2.run_id,
+            agent_id=builder.agent_id,
+            connector_slug="erp",
+            client_call_id="c-mem-erp",
+            method="POST",
+            path="/v1/apply",
+            body={"v": 2},
+        )
+        note = ctx2.work_clone_dir / "memory" / "agents" / "z_builder" / "note.md"
+        note.parent.mkdir(parents=True, exist_ok=True)
+        note.write_text("x\n", encoding="utf-8")
+        res2 = await submit_work(
+            rt, ctx=ctx2, action="complete", expected_update_seq=0, summary="With note."
+        )
+        assert res2["status"] == "pending_audit"
+        aw2 = rt.db.fetchone(
+            "SELECT agent_id FROM work WHERE parent_work_id = ? AND mode = 'audit'", (w2.work_id,)
+        )
+        assert aw2 is not None
+        assert str(aw2["agent_id"]) == eligible.agent_id
+
+        # 3) Retiring `b_auditor` leaves only `a_no_access` -> must escalate to Tier-2 proposal.
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                "UPDATE agents SET status = 'retired' WHERE agent_id = ?", (eligible.agent_id,)
+            )
+        w3 = create_work(
+            rt,
+            title="No eligible auditor",
+            instructions="Update ERP.",
+            origin="founder",
+            trust_level="founder",
+            agent_id=builder.agent_id,
+        )
+        ctx3 = await _make_running_ctx(
+            rt, work_id=w3.work_id, agent_id=builder.agent_id, agent_slug="z_builder"
+        )
+        await execute_external_call(
+            rt,
+            work_id=w3.work_id,
+            run_id=ctx3.run_id,
+            agent_id=builder.agent_id,
+            connector_slug="erp",
+            client_call_id="c-no-peer",
+            method="POST",
+            path="/v1/apply",
+            body={"v": 3},
+        )
+        res3 = await submit_work(
+            rt, ctx=ctx3, action="complete", expected_update_seq=0, summary="Done."
+        )
+        assert res3["status"] == "pending_proposal"
+
+        # 4) Breakdown query caps groups at 20 and discloses omitted groups when >20 exist.
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                "UPDATE agents SET status = 'active' WHERE agent_id = ?", (eligible.agent_id,)
+            )
+        builder_all = create_agent(
+            rt,
+            slug="z_multi",
+            name="Multi",
+            mandate="Multi",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:memory/agents/z_multi/**",),
+        )
+        for i in range(22):
+            create_connector(
+                rt,
+                slug=f"svc_{i:02d}",
+                kind="http",
+                base_url=base_url,
+                allowed_methods=("POST",),
+                allowed_paths=("/v1/**",),
+                operation_rules=rules,
+            )
+        w4 = create_work(
+            rt,
+            title="22 connectors",
+            instructions="Call 22 services twice each.",
+            origin="founder",
+            trust_level="founder",
+            agent_id=builder_all.agent_id,
+        )
+        ctx4 = await _make_running_ctx(
+            rt, work_id=w4.work_id, agent_id=builder_all.agent_id, agent_slug="z_multi"
+        )
+        for i in range(22):
+            for j in range(2):
+                await execute_external_call(
+                    rt,
+                    work_id=w4.work_id,
+                    run_id=ctx4.run_id,
+                    agent_id=builder_all.agent_id,
+                    connector_slug=f"svc_{i:02d}",
+                    client_call_id=f"m-{i}-{j}",
+                    method="POST",
+                    path="/v1/apply",
+                    body={"i": i, "j": j},
+                )
+        res4 = await submit_work(
+            rt, ctx=ctx4, action="complete", expected_update_seq=0, summary="All 44 done."
+        )
+        assert res4["status"] == "pending_audit"
+        aw4 = rt.db.fetchone(
+            "SELECT instructions FROM work WHERE parent_work_id = ? AND mode = 'audit'",
+            (w4.work_id,),
+        )
+        assert aw4 is not None
+        instr4 = str(aw4["instructions"])
+        assert "showing latest 40 of 44 external actions (4 earlier action(s) omitted" in instr4
+        assert "; +more groups omitted" in instr4
+    finally:
+        server.shutdown()
+        rt.db.close()

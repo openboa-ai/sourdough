@@ -22,14 +22,11 @@ from sourdough.company.runtime import (
 )
 from sourdough.company.verification_gate import (
     _extract_expected_update_seq,
+    complete_external_work_tx,
     land_changeset_three_step,
     run_standing_checks_on_commit,
 )
-from sourdough.company.work import (
-    append_work_update_tx,
-    cancel_work_cascade,
-    wake_dependent_works_tx,
-)
+from sourdough.company.work import append_work_update_tx, cancel_work_cascade
 from sourdough.company.workspaces import get_workspace_by_id
 from sourdough.domain.errors import (
     ConflictError,
@@ -213,12 +210,16 @@ def _parse_external_audit_completion_payload(payload_json: str) -> int | None:
         parsed = json.loads(payload_json)
     except json.JSONDecodeError:
         return None
-    if not isinstance(parsed, dict) or parsed.get("kind") != "external_audit_completion":
-        return None
-    raw_seq = parsed.get("expected_update_seq")
-    if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 0:
-        return raw_seq
-    return None
+    raw_seq = (
+        parsed.get("expected_update_seq")
+        if isinstance(parsed, dict) and parsed.get("kind") == "external_audit_completion"
+        else None
+    )
+    return (
+        raw_seq
+        if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 0
+        else None
+    )
 
 
 def _maybe_settle_external_audit_proposal_tx(
@@ -239,10 +240,8 @@ def _maybe_settle_external_audit_proposal_tx(
     )
     has_other_pending = (
         tx.fetchone(
-            """
-            SELECT 1 FROM proposals
-            WHERE work_id = ? AND status = 'pending' AND proposal_id != ? LIMIT 1
-            """,
+            "SELECT 1 FROM proposals WHERE work_id = ? "
+            "AND status = 'pending' AND proposal_id != ? LIMIT 1",
             (prop.work_id, prop.proposal_id),
         )
         is not None
@@ -252,44 +251,25 @@ def _maybe_settle_external_audit_proposal_tx(
         and str(w_row["status"]) == "blocked"
         and int(w_row["latest_update_seq"]) == expected_seq
         and not has_other_pending
-    ):
-        cur = tx.execute(
-            """
-            UPDATE work
-            SET status = 'done', lease_until = NULL, wip_ref = NULL,
-                company_wip_ref = NULL, completed_at = ?, updated_at = ?
-            WHERE work_id = ? AND status = 'blocked' AND latest_update_seq = ?
-            """,
-            (now, now, prop.work_id, expected_seq),
+        and complete_external_work_tx(
+            rt,
+            tx,
+            work_id=prop.work_id,
+            expected_status="blocked",
+            expected_seq=expected_seq,
+            actor_type="founder",
+            actor_id="founder",
+            event_type="work.external_proposal_approved",
+            detail={"proposal_id": prop.proposal_id},
+            now=now,
         )
-        if cur.rowcount > 0:
-            tx.execute(
-                """
-                UPDATE findings SET status = 'dismissed', updated_at = ?
-                WHERE work_id = ? AND outcome = 'changes_requested' AND status = 'open'
-                """,
-                (now, prop.work_id),
-            )
-            wake_dependent_works_tx(
-                rt, tx, finished_work_ids=(prop.work_id,), terminal_status="done"
-            )
-            write_audit(
-                rt,
-                tx,
-                actor_type="founder",
-                actor_id="founder",
-                event_type="work.external_proposal_approved",
-                resource_type="work",
-                resource_id=prop.work_id,
-                detail={"proposal_id": prop.proposal_id},
-            )
-            return True
+    ):
+        return True
     tx.execute(
         "UPDATE proposals SET fulfillment_status = 'failed' WHERE proposal_id = ?",
         (prop.proposal_id,),
     )
     if w_row is not None and str(w_row["status"]) == "blocked" and not has_other_pending:
-        latest_seq = int(w_row["latest_update_seq"])
         append_work_update_tx(
             rt,
             tx,
@@ -299,7 +279,7 @@ def _maybe_settle_external_audit_proposal_tx(
             kind="proposal_stale_seq",
             note=(
                 f"Approved external-completion proposal {prop.proposal_id} had stale "
-                f"update seq ({expected_seq} != {latest_seq}); re-queued."
+                f"update seq ({expected_seq} != {int(w_row['latest_update_seq'])}); re-queued."
             ),
             requeue_if_waiting_or_blocked=True,
         )
