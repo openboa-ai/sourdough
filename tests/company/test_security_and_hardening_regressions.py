@@ -3536,7 +3536,7 @@ async def test_issue_468_skeptic_edge_cases(
         with pytest.raises(ValidationError):
             update_connector(rt, pay_conn.connector_id, pinned_tools_sha256="   ")
 
-        # 2b) amount_json_pointer preserves significant trailing whitespace verbatim
+        # 2b) amount_json_pointer and reconcile_rules preserve significant whitespace verbatim
         ws_ptr_conn = create_connector(
             rt,
             slug="ws_ptr_http",
@@ -3551,8 +3551,18 @@ async def test_issue_468_skeptic_edge_cases(
                     "amount_json_pointer": "/amount ",
                 },
             ),
+            reconcile_rules=(
+                {
+                    "method": "GET",
+                    "path_template": "/charges/{idempotency_key}",
+                    "committed_field": "status ",
+                    "committed_values": ["done "],
+                },
+            ),
         )
         assert ws_ptr_conn.operation_rules[0].amount_json_pointer == "/amount "
+        assert ws_ptr_conn.reconcile_rules[0].committed_field == "status "
+        assert ws_ptr_conn.reconcile_rules[0].committed_values == ("done ",)
 
         # 3) MCP financial tool with amount_json_pointer deduplicates retries omitting amount_micros
         calls = 0

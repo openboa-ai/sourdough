@@ -189,7 +189,7 @@ def _validate_connector_secret_scope(
 _VALID_ACTION_RISKS: frozenset[str] = frozenset({"read", "external_write", "financial"})
 
 
-def _validate_str_seq(raw: object, *, label: str) -> list[str]:
+def _validate_str_seq(raw: object, *, label: str, strip: bool = False) -> list[str]:
     if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
         raise ValidationError("invalid_connector_config", f"{label} must be a list of strings.")
     out: list[str] = []
@@ -198,16 +198,16 @@ def _validate_str_seq(raw: object, *, label: str) -> list[str]:
             raise ValidationError(
                 "invalid_connector_config", f"{label} items must be non-empty strings."
             )
-        out.append(item.strip())
+        out.append(item.strip() if strip else item)
     return out
 
 
-def _validate_optional_str(raw: object, *, label: str) -> str | None:
+def _validate_optional_str(raw: object, *, label: str, strip: bool = False) -> str | None:
     if raw is None:
         return None
     if not isinstance(raw, str) or not raw.strip():
         raise ValidationError("invalid_connector_config", f"{label} must be a non-empty string.")
-    return raw.strip()
+    return raw.strip() if strip else raw
 
 
 def _validate_amount_pointer(raw: object, *, label: str) -> str | None:
@@ -243,7 +243,7 @@ def _validate_operation_rules(raw: object) -> list[dict[str, object]]:
                 f"operation_rules[{idx}].requires_approval must be a boolean.",
             )
         methods = _validate_str_seq(
-            rule.get("methods", ()), label=f"operation_rules[{idx}].methods"
+            rule.get("methods", ()), label=f"operation_rules[{idx}].methods", strip=True
         )
         path_prefix = _validate_optional_str(
             rule.get("path_prefix"), label=f"operation_rules[{idx}].path_prefix"
@@ -282,7 +282,7 @@ def _validate_reconcile_rules(raw: object, *, kind: ConnectorKind) -> list[dict[
                 "invalid_connector_config", f"reconcile_rules[{idx}] must be an object."
             )
         method = _validate_optional_str(
-            rule.get("method", "GET"), label=f"reconcile_rules[{idx}].method"
+            rule.get("method", "GET"), label=f"reconcile_rules[{idx}].method", strip=True
         )
         path_tpl = rule.get("path_template", "")
         if not isinstance(path_tpl, str):
@@ -445,14 +445,14 @@ def create_connector(
     if parsed.scheme not in {"http", "https"} or not parsed.hostname:
         raise ValidationError("invalid_base_url", f"Invalid http(s) base_url: {base_url!r}.")
     hosts = (
-        _validate_str_seq(allowed_hosts, label="allowed_hosts")
+        _validate_str_seq(allowed_hosts, label="allowed_hosts", strip=True)
         if allowed_hosts
         else [parsed.hostname]
     )
-    methods = _validate_str_seq(allowed_methods, label="allowed_methods")
+    methods = _validate_str_seq(allowed_methods, label="allowed_methods", strip=True)
     paths = _validate_str_seq(allowed_paths, label="allowed_paths")
     tools = _validate_str_seq(allowed_tools, label="allowed_tools")
-    clean_pin = _validate_optional_str(pinned_tools_sha256, label="pinned_tools_sha256")
+    clean_pin = _validate_optional_str(pinned_tools_sha256, label="pinned_tools_sha256", strip=True)
     valid_ops = _validate_operation_rules(operation_rules)
     valid_rec = _validate_reconcile_rules(reconcile_rules, kind=kind)
     valid_rl = _validate_rate_limit_policy(rate_limit_policy)
@@ -529,7 +529,7 @@ def update_connector(
 ) -> ConnectorRecord:
     """Enable/disable a connector or re-pin its `pinned_tools_sha256` after founder audit."""
     clean_pin = (
-        _validate_optional_str(pinned_tools_sha256, label="pinned_tools_sha256")
+        _validate_optional_str(pinned_tools_sha256, label="pinned_tools_sha256", strip=True)
         if pinned_tools_sha256 is not None
         else None
     )
