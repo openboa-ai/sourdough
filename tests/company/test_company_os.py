@@ -1947,6 +1947,35 @@ async def test_external_audit_peer_connector_filtering_and_bounded_breakdown(
         instr4 = str(aw4["instructions"])
         assert "showing latest 40 of 44 external actions (4 earlier action(s) omitted" in instr4
         assert "; +more groups omitted" in instr4
+
+        # 5) Empty `audit_allowed_read_connectors` fails closed to Tier-2 proposal.
+        update_company_policy(rt, {"audit_allowed_read_connectors": []})
+        w5 = create_work(
+            rt,
+            title="Empty read allowlist",
+            instructions="Update ERP with no allowlisted audit read connectors.",
+            origin="founder",
+            trust_level="founder",
+            agent_id=builder.agent_id,
+        )
+        ctx5 = await _make_running_ctx(
+            rt, work_id=w5.work_id, agent_id=builder.agent_id, agent_slug="z_builder"
+        )
+        await execute_external_call(
+            rt,
+            work_id=w5.work_id,
+            run_id=ctx5.run_id,
+            agent_id=builder.agent_id,
+            connector_slug="erp",
+            client_call_id="c-empty-allowlist",
+            method="POST",
+            path="/v1/apply",
+            body={"v": 5},
+        )
+        res5 = await submit_work(
+            rt, ctx=ctx5, action="complete", expected_update_seq=0, summary="Done."
+        )
+        assert res5["status"] == "pending_proposal"
     finally:
         server.shutdown()
         rt.db.close()

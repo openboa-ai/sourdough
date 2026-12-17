@@ -496,7 +496,7 @@ def _select_external_audit_peer_ids(
 ) -> tuple[str, ...]:
     targets = used_allowlisted or frozenset(allowlisted)
     if not targets:
-        return tuple(p.agent_id for p in peers)
+        return ()
     check = all if used_allowlisted else any
     return tuple(
         p.agent_id
