@@ -247,6 +247,27 @@ def _complete_gated_changeset_proposal(
         rt.signal_wakeup()
 
 
+def _preserve_changeset_wip_tx(
+    tx: WriteTransaction, *, work_id: str, changeset_id: str, now: str
+) -> None:
+    """Restore rejected gated candidate into `wip_ref` or `company_wip_ref` before rework."""
+    c_row = tx.fetchone(
+        "SELECT workspace_id FROM changesets WHERE changeset_id = ?", (changeset_id,)
+    )
+    if c_row is None:
+        return
+    w_row = tx.fetchone("SELECT workspace_id FROM work WHERE work_id = ?", (work_id,))
+    wip_col = (
+        "wip_ref"
+        if (w_row is not None and str(w_row["workspace_id"]) == str(c_row["workspace_id"]))
+        else "company_wip_ref"
+    )
+    tx.execute(
+        f"UPDATE work SET {wip_col} = ?, updated_at = ? WHERE work_id = ?",
+        (f"refs/changesets/{changeset_id}", now, work_id),
+    )
+
+
 def _mark_gated_proposal_failed(
     rt: CompanyRuntime,
     prop: ProposalRecord,
@@ -266,6 +287,7 @@ def _mark_gated_proposal_failed(
             (now, changeset_id),
         )
         if prop.work_id:
+            _preserve_changeset_wip_tx(tx, work_id=prop.work_id, changeset_id=changeset_id, now=now)
             append_work_update_tx(
                 rt,
                 tx,
@@ -276,6 +298,7 @@ def _mark_gated_proposal_failed(
                 note=reason,
                 requeue_if_waiting_or_blocked=True,
             )
+    rt.signal_wakeup()
 
 
 async def _settle_gated_changeset(
@@ -302,6 +325,9 @@ async def _settle_gated_changeset(
                 (now, prop.changeset_id),
             )
             if prop.work_id:
+                _preserve_changeset_wip_tx(
+                    tx, work_id=prop.work_id, changeset_id=prop.changeset_id, now=now
+                )
                 append_work_update_tx(
                     rt,
                     tx,
@@ -312,6 +338,7 @@ async def _settle_gated_changeset(
                     note=note or "Founder steered changeset.",
                     requeue_if_waiting_or_blocked=True,
                 )
+        rt.signal_wakeup()
         return
 
     c_row = rt.db.fetchone("SELECT * FROM changesets WHERE changeset_id = ?", (prop.changeset_id,))
@@ -587,6 +614,19 @@ async def settle_pending_fulfillments(rt: CompanyRuntime) -> int:
                     "UPDATE proposals SET fulfillment_status = 'failed' WHERE proposal_id = ?",
                     (prop.proposal_id,),
                 )
+                now = rt.now_iso()
+                if prop.action_kind == "gated_changeset" and prop.changeset_id:
+                    tx.execute(
+                        """
+                        UPDATE changesets SET status = 'rejected', updated_at = ?
+                        WHERE changeset_id = ? AND status != 'merged'
+                        """,
+                        (now, prop.changeset_id),
+                    )
+                    if prop.work_id:
+                        _preserve_changeset_wip_tx(
+                            tx, work_id=prop.work_id, changeset_id=prop.changeset_id, now=now
+                        )
                 if prop.work_id:
                     rec_note = (
                         f"Proposal {prop.proposal_id} interrupted during fulfillment; "

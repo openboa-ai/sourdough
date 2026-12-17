@@ -19,6 +19,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 
 MAX_OUTPUT_BYTES: Final[int] = 128 * 1024
+MAX_STREAM_LINE_BYTES: Final[int] = 2 * 1024 * 1024
+_STREAM_READ_CHUNK_BYTES: Final[int] = 65_536
 SAFE_BASE_ENV_KEYS: Final[tuple[str, ...]] = ("PATH", "LANG", "LC_ALL", "TERM")
 DOCKER_CLIENT_ENV_KEYS: Final[tuple[str, ...]] = (
     "PATH",
@@ -254,6 +256,51 @@ async def _kill_proc_group(
         await asyncio.wait_for(proc.wait(), timeout=2.0)
 
 
+def _append_bounded_bytes(buf: bytearray, part: bytes, max_bytes: int) -> bool:
+    if not part:
+        return False
+    remaining = max_bytes - len(buf)
+    if remaining <= 0:
+        return True
+    if len(part) <= remaining:
+        buf.extend(part)
+        return False
+    buf.extend(part[:remaining])
+    return True
+
+
+def _decode_stream_line(buf: bytearray, *, truncated: bool) -> str:
+    text = buf.decode("utf-8", errors="replace").rstrip("\r")
+    return f"{text}...[truncated]" if truncated else text
+
+
+async def _iter_bounded_stream_lines(
+    stream: asyncio.StreamReader | None,
+    *,
+    max_line_bytes: int = MAX_STREAM_LINE_BYTES,
+    chunk_size: int = _STREAM_READ_CHUNK_BYTES,
+) -> AsyncIterator[str]:
+    """Drain an asyncio stream line-by-line via chunk reads without StreamReader limit errors."""
+    if stream is None:
+        return
+    buf = bytearray()
+    truncated = False
+    while chunk := await stream.read(chunk_size):
+        start = 0
+        while (nl := chunk.find(b"\n", start)) != -1:
+            if not truncated:
+                truncated = _append_bounded_bytes(buf, chunk[start:nl], max_line_bytes)
+            yield _decode_stream_line(buf, truncated=truncated)
+            buf.clear()
+            truncated = False
+            start = nl + 1
+        tail = chunk[start:]
+        if tail and not truncated:
+            truncated = _append_bounded_bytes(buf, tail, max_line_bytes)
+    if buf or truncated:
+        yield _decode_stream_line(buf, truncated=truncated)
+
+
 class SubprocessSandboxProcess:
     """`SandboxProcess` backed by an isolated subprocess/container CLI process group."""
 
@@ -307,18 +354,14 @@ class SubprocessSandboxProcess:
             self._proc.stdin.close()
 
     async def iter_stdout_lines(self) -> AsyncIterator[str]:
-        """Yield decoded UTF-8 stdout lines as they arrive."""
-        if self._proc.stdout is None:
-            return
-        while raw := await self._proc.stdout.readline():
-            yield raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        """Yield decoded UTF-8 stdout lines as they arrive without failing on >64 KiB lines."""
+        async for line in _iter_bounded_stream_lines(self._proc.stdout):
+            yield line
 
     async def iter_stderr_lines(self) -> AsyncIterator[str]:
-        """Yield decoded UTF-8 stderr lines as they arrive."""
-        if self._proc.stderr is None:
-            return
-        while raw := await self._proc.stderr.readline():
-            yield raw.decode("utf-8", errors="replace").rstrip("\r\n")
+        """Yield decoded UTF-8 stderr lines as they arrive without failing on >64 KiB lines."""
+        async for line in _iter_bounded_stream_lines(self._proc.stderr):
+            yield line
 
     async def wait(self) -> int:
         """Wait for exit and return process exit code."""

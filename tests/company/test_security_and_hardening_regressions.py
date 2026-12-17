@@ -3094,3 +3094,601 @@ async def test_acp_pump_drains_stderr_concurrently(
     assert proc.killed is True
     assert "[stderr] noisy-acp-warning-1" in logs
     assert "[stderr] noisy-acp-warning-2" in logs
+
+
+@pytest.mark.asyncio
+async def test_issue_468_hardening_regressions(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lock Issue #468: MCP idempotency, connector validation, seq recheck, retire, steer."""
+    from sourdough.company import verification_gate as vg_mod
+    from sourdough.company.company import update_agent
+    from sourdough.company.mcp_tools import _handle_ext_tool
+    from sourdough.company.outbound import list_connectors
+    from sourdough.company.proposals import resolve_proposal
+    from sourdough.company.work import append_work_update_tx, record_finding
+    from sourdough.platform.git_cli import clone_standalone, resolve_ref_sha, stage_mirror_commit
+
+    rt, _ = make_mbt_runtime(tmp_path / "issue_468_co", allow_loopback=True)
+    try:
+        await init_company(rt, name="Hardening 468 Co")
+        alice = create_agent(
+            rt,
+            slug="alice",
+            name="Alice",
+            mandate="Build",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:**",),
+            allowed_connectors=("orders_mcp",),
+        )
+        bob = create_agent(
+            rt,
+            slug="bob",
+            name="Bob",
+            mandate="Assist",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:work/**",),
+        )
+
+        # 1) Connector validation rejects malformed nested rules before committing any row
+        with pytest.raises(ValidationError) as exc_op:
+            create_connector(
+                rt,
+                slug="bad_ops",
+                kind="http",
+                base_url="https://api.example.com",
+                operation_rules=({},),
+            )
+        assert exc_op.value.code == "invalid_connector_config"
+        with pytest.raises(ValidationError):
+            create_connector(
+                rt,
+                slug="bad_rl",
+                kind="http",
+                base_url="https://api.example.com",
+                rate_limit_policy={"max_calls": 5, "p1_reserved_calls": 10},
+            )
+        with pytest.raises(ValidationError):
+            create_connector(
+                rt,
+                slug="bad_auth",
+                kind="http",
+                base_url="https://api.example.com",
+                auth_injection={"kind": "unsupported"},
+            )
+        assert list_connectors(rt) == ()
+
+        # 2) Mediated MCP writes preserve retry idempotency while reads still execute freshly
+        create_connector(
+            rt,
+            slug="orders_mcp",
+            kind="mcp",
+            base_url="https://mcp.example.com",
+            allowed_tools=("get_quote", "create_order"),
+            operation_rules=(
+                {"action_risk": "read", "requires_approval": False, "tool_name": "get_quote"},
+                {
+                    "action_risk": "external_write",
+                    "requires_approval": False,
+                    "tool_name": "create_order",
+                },
+            ),
+        )
+        upstream_calls: list[tuple[str, dict[str, object]]] = []
+
+        async def _fake_call_mcp(
+            _conn: object,
+            *,
+            tool_name: str,
+            arguments: dict[str, object],
+            **_kw: object,
+        ) -> dict[str, object]:
+            upstream_calls.append((tool_name, dict(arguments)))
+            return {"is_error": False, "content": [{"type": "text", "text": "ok"}]}
+
+        monkeypatch.setattr("sourdough.company.outbound.call_mcp_tool", _fake_call_mcp)
+        w_mcp = create_work(
+            rt,
+            title="MCP idempotency",
+            instructions="Order once",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        ctx_mcp = await bind_running_run_ctx(
+            rt, work_id=w_mcp.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        r1 = await _handle_ext_tool(rt, ctx_mcp, "ext__orders_mcp__create_order", {"sku": "A"})
+        r2 = await _handle_ext_tool(rt, ctx_mcp, "ext__orders_mcp__create_order", {"sku": "A"})
+        r3 = await _handle_ext_tool(rt, ctx_mcp, "ext__orders_mcp__create_order", {"sku": "B"})
+        q1 = await _handle_ext_tool(rt, ctx_mcp, "ext__orders_mcp__get_quote", {"sym": "BTC"})
+        q2 = await _handle_ext_tool(rt, ctx_mcp, "ext__orders_mcp__get_quote", {"sym": "BTC"})
+        assert r1["external_action_id"] == r2["external_action_id"]
+        assert r3["external_action_id"] != r1["external_action_id"]
+        assert q1["external_action_id"] != q2["external_action_id"]
+        assert len(upstream_calls) == 4
+
+        # 3) Concurrent update during stage_mirror_commit rejects stale zero-diff and no_op submits
+        orig_stage = stage_mirror_commit
+        injected_for: list[str] = []
+
+        async def _racing_stage(
+            repo_path: pathlib.Path,
+            untrusted_clone: pathlib.Path,
+            staging_root: pathlib.Path,
+            *,
+            base_sha: str,
+            target_ref: str,
+            commit_message: str,
+            author_name: str = "Sourdough Agent",
+            author_email: str = "agent@sourdough.local",
+            validate_staged: Callable[[pathlib.Path, tuple[str, ...]], None] | None = None,
+        ) -> tuple[str, tuple[str, ...]]:
+            res = await orig_stage(
+                repo_path,
+                untrusted_clone,
+                staging_root,
+                base_sha=base_sha,
+                target_ref=target_ref,
+                commit_message=commit_message,
+                author_name=author_name,
+                author_email=author_email,
+                validate_staged=validate_staged,
+            )
+            if injected_for:
+                wid = injected_for.pop(0)
+                with rt.db.write_tx() as tx:
+                    append_work_update_tx(
+                        rt,
+                        tx,
+                        work_id=wid,
+                        actor_type="founder",
+                        actor_id="founder",
+                        kind="founder_steered",
+                        note="Stop, changed requirements",
+                    )
+            return res
+
+        monkeypatch.setattr(vg_mod, "stage_mirror_commit", _racing_stage)
+        w_noop = create_work(
+            rt,
+            title="Stale noop",
+            instructions="Check",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        ctx_noop = await bind_running_run_ctx(
+            rt, work_id=w_noop.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        injected_for.append(w_noop.work_id)
+        with pytest.raises(ConflictError) as exc_noop:
+            await submit_work(
+                rt, ctx=ctx_noop, action="no_op", summary="Nothing", expected_update_seq=0
+            )
+        assert exc_noop.value.code == "stale_context"
+
+        w_zdiff = create_work(
+            rt,
+            title="Stale zero-diff",
+            instructions="Record finding then complete",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        ctx_zdiff = await bind_running_run_ctx(
+            rt, work_id=w_zdiff.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        record_finding(
+            rt,
+            title="Observed",
+            summary="Done",
+            evidence={"observations": ["verified"]},
+            work_id=w_zdiff.work_id,
+            run_id=ctx_zdiff.run_id,
+            agent_id=alice.agent_id,
+        )
+        injected_for.append(w_zdiff.work_id)
+        with pytest.raises(ConflictError) as exc_zdiff:
+            await submit_work(
+                rt, ctx=ctx_zdiff, action="complete", summary="Done", expected_update_seq=0
+            )
+        assert exc_zdiff.value.code == "stale_context"
+        monkeypatch.setattr(vg_mod, "stage_mirror_commit", orig_stage)
+
+        # 4) Retiring an agent wakes waiting dependents of its cancelled queued work
+        w_child = create_work(
+            rt,
+            title="Child owned by Bob",
+            instructions="Do subtask",
+            origin="founder",
+            trust_level="founder",
+            agent_id=bob.agent_id,
+        )
+        w_parent = create_work(
+            rt,
+            title="Parent waiting on Bob",
+            instructions="Continue after Bob",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+            depends_on=(w_child.work_id,),
+        )
+        with rt.db.write_tx() as tx:
+            tx.execute("UPDATE work SET status = 'waiting' WHERE work_id = ?", (w_parent.work_id,))
+        update_agent(rt, bob.agent_id, status="retired")
+        r_child = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_child.work_id,))
+        r_parent = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_parent.work_id,))
+        assert r_child is not None
+        assert str(r_child["status"]) == "cancelled"
+        assert r_parent is not None
+        assert str(r_parent["status"]) == "queued"
+
+        # 5) Founder-steered Tier-2 proposal preserves submitted candidate in `wip_ref`
+        w_t2 = create_work(
+            rt,
+            title="Charter tweak",
+            instructions="Propose COMPANY.md update",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        ctx_t2 = await bind_running_run_ctx(
+            rt, work_id=w_t2.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        (ctx_t2.work_clone_dir / "COMPANY.md").write_text(
+            "# Revised Charter v2\n", encoding="utf-8"
+        )
+        sub_t2 = await submit_work(
+            rt, ctx=ctx_t2, action="complete", summary="Update charter", expected_update_seq=0
+        )
+        chg_t2_id = str(sub_t2["changeset_id"])
+        prop_row = rt.db.fetchone(
+            "SELECT proposal_id, payload_sha256 FROM proposals WHERE changeset_id = ?",
+            (chg_t2_id,),
+        )
+        assert prop_row is not None
+        await resolve_proposal(
+            rt,
+            proposal_id=str(prop_row["proposal_id"]),
+            action="steer",
+            expected_payload_sha256=str(prop_row["payload_sha256"]),
+            resolution_note="Keep v2 heading, expand section 2",
+        )
+        steered_row = rt.db.fetchone(
+            "SELECT status, wip_ref FROM work WHERE work_id = ?", (w_t2.work_id,)
+        )
+        assert steered_row is not None
+        assert str(steered_row["status"]) == "queued"
+        assert str(steered_row["wip_ref"]) == f"refs/changesets/{chg_t2_id}"
+        co_repo = rt.company_dir / "company.git"
+        co_head = await resolve_ref_sha(co_repo, "refs/heads/main")
+        restored = tmp_path / "restored_steered_t2"
+        assert not await clone_standalone(
+            co_repo, restored, commit_sha=co_head, wip_ref=str(steered_row["wip_ref"])
+        )
+        assert (restored / "COMPANY.md").read_text(encoding="utf-8") == "# Revised Charter v2\n"
+    finally:
+        rt.db.close()
+
+
+@pytest.mark.asyncio
+async def test_subprocess_sandbox_drains_oversized_lines() -> None:
+    """SubprocessSandboxProcess drains >64 KiB stdout/stderr lines without StreamReader errors."""
+    import asyncio
+    import sys
+
+    from sourdough.platform.sandbox.env_policy import (
+        SubprocessSandboxProcess,
+        _iter_bounded_stream_lines,
+    )
+
+    script = (
+        "import json, sys; "
+        "big = 'x' * 75000; "
+        "print(json.dumps({'type': 'done', 'payload': big}), flush=True); "
+        "print('tail-out', flush=True); "
+        "print('e' * 75000, file=sys.stderr, flush=True); "
+        "print('tail-err', file=sys.stderr, flush=True)"
+    )
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        script,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    wrapped = SubprocessSandboxProcess(sandbox_id="oversized-test", proc=proc)
+
+    async def _collect_out() -> list[str]:
+        return [line async for line in wrapped.iter_stdout_lines()]
+
+    async def _collect_err() -> list[str]:
+        return [line async for line in wrapped.iter_stderr_lines()]
+
+    out_lines, err_lines = await asyncio.gather(_collect_out(), _collect_err())
+    assert await wrapped.wait() == 0
+    assert len(out_lines) == 2
+    parsed = json.loads(out_lines[0])
+    assert parsed["type"] == "done"
+    assert len(parsed["payload"]) == 75000
+    assert out_lines[1] == "tail-out"
+    assert len(err_lines) == 2
+    assert len(err_lines[0]) == 75000
+    assert err_lines[1] == "tail-err"
+
+    # Also verify bounded truncation when a line exceeds max_line_bytes
+    reader = asyncio.StreamReader()
+    reader.feed_data((b"a" * 500) + b"\nshort\n")
+    reader.feed_eof()
+    bounded = [line async for line in _iter_bounded_stream_lines(reader, max_line_bytes=64)]
+    assert bounded == [f"{'a' * 64}...[truncated]", "short"]
+
+    # Exact max_line_bytes chunk boundary and max_line_bytes=0 empty lines must not corrupt
+    exact_reader = asyncio.StreamReader()
+    exact_reader.feed_data(b"abcd\n")
+    exact_reader.feed_eof()
+    exact = [
+        line
+        async for line in _iter_bounded_stream_lines(exact_reader, max_line_bytes=4, chunk_size=4)
+    ]
+    assert exact == ["abcd"]
+    zero_reader = asyncio.StreamReader()
+    zero_reader.feed_data(b"\n\n")
+    zero_reader.feed_eof()
+    zeros = [line async for line in _iter_bounded_stream_lines(zero_reader, max_line_bytes=0)]
+    assert zeros == ["", ""]
+
+
+@pytest.mark.asyncio
+async def test_issue_468_skeptic_edge_cases(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lock skeptic audit edge cases: pin/auth/reconcile/URL validation, pointer retry, retire."""
+    from sourdough.company.company import update_agent
+    from sourdough.company.mcp_tools import _handle_ext_tool
+    from sourdough.company.outbound import update_connector
+    from sourdough.company.proposals import settle_pending_fulfillments
+
+    rt, _ = make_mbt_runtime(tmp_path / "issue_468_edge_co", allow_loopback=True)
+    try:
+        await init_company(
+            rt,
+            name="Edge 468 Co",
+            policy=CompanyPolicy(
+                financial_auto_approve_micros=10_000,
+                financial_monthly_limit_micros=50_000,
+            ),
+        )
+        alice = create_agent(
+            rt,
+            slug="alice",
+            name="Alice",
+            mandate="Build",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:**",),
+            allowed_connectors=("pay_mcp",),
+        )
+        bob = create_agent(
+            rt,
+            slug="bob",
+            name="Bob",
+            mandate="Subtask",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:work/**",),
+        )
+
+        # 1) Connector validation rejects non-ASCII auth, basic ':', bad URLs, empty HTTP reconcile
+        with pytest.raises(ValidationError):
+            create_connector(rt, slug="bad_edge", kind="http", base_url="https://[bad")
+        with pytest.raises(ValidationError):
+            create_connector(
+                rt, slug="bad_edge", kind="http", base_url="https://api.example.com:99999"
+            )
+        with pytest.raises(ValidationError):
+            create_connector(
+                rt,
+                slug="bad_edge",
+                kind="http",
+                base_url="https://api.example.com",
+                reconcile_rules=({},),
+            )
+        with pytest.raises(ValidationError):
+            create_connector(
+                rt,
+                slug="bad_edge",
+                kind="http",
+                base_url="https://api.example.com",
+                auth_injection={"kind": "header", "header": "X-Key", "prefix": "Bearer \u2603 "},
+            )
+        with pytest.raises(ValidationError):
+            create_connector(
+                rt,
+                slug="bad_edge",
+                kind="http",
+                base_url="https://api.example.com",
+                auth_injection={"kind": "basic", "username": "alice:injected"},
+            )
+
+        # 2) update_connector rejects empty/whitespace pinned_tools_sha256
+        pay_conn = create_connector(
+            rt,
+            slug="pay_mcp",
+            kind="mcp",
+            base_url="https://pay.example.com",
+            pinned_tools_sha256="a" * 64,
+            allowed_tools=("charge",),
+            operation_rules=(
+                {
+                    "action_risk": "financial",
+                    "requires_approval": False,
+                    "tool_name": "charge",
+                    "amount_json_pointer": "/amount",
+                },
+            ),
+        )
+        with pytest.raises(ValidationError):
+            update_connector(rt, pay_conn.connector_id, pinned_tools_sha256="")
+        with pytest.raises(ValidationError):
+            update_connector(rt, pay_conn.connector_id, pinned_tools_sha256="   ")
+
+        # 3) MCP financial tool with amount_json_pointer deduplicates retries omitting amount_micros
+        calls = 0
+
+        async def _fake_pay(*_a: object, **_kw: object) -> dict[str, object]:
+            nonlocal calls
+            calls += 1
+            return {"is_error": False, "content": [{"type": "text", "text": "paid"}]}
+
+        monkeypatch.setattr("sourdough.company.outbound.call_mcp_tool", _fake_pay)
+        w_pay = create_work(
+            rt,
+            title="Pay once",
+            instructions="Charge 5000",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        ctx_pay = await bind_running_run_ctx(
+            rt, work_id=w_pay.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        p1 = await _handle_ext_tool(
+            rt, ctx_pay, "ext__pay_mcp__charge", {"amount": 5000, "amount_micros": 5000}
+        )
+        p2 = await _handle_ext_tool(rt, ctx_pay, "ext__pay_mcp__charge", {"amount": 5000})
+        assert p1["external_action_id"] == p2["external_action_id"]
+        assert calls == 1
+
+        # 4) Retiring Bob cancels Bob's waiting/blocked work (no zombie), unblocks Alice's queued
+        #    dep, and preserves pending reconciliation proposals for `unknown` external actions
+        w_bob_child = create_work(
+            rt,
+            title="Bob child",
+            instructions="Step 1",
+            origin="founder",
+            trust_level="founder",
+            agent_id=bob.agent_id,
+        )
+        w_bob_wait = create_work(
+            rt,
+            title="Bob waiting parent",
+            instructions="Step 2",
+            origin="founder",
+            trust_level="founder",
+            agent_id=bob.agent_id,
+            depends_on=(w_bob_child.work_id,),
+        )
+        w_bob_unk = create_work(
+            rt,
+            title="Bob unknown financial write",
+            instructions="Needs founder reconciliation",
+            origin="founder",
+            trust_level="founder",
+            agent_id=bob.agent_id,
+        )
+        ctx_bob_unk = await bind_running_run_ctx(
+            rt, work_id=w_bob_unk.work_id, agent_id=bob.agent_id, agent_slug="bob"
+        )
+        now_iso = rt.now_iso()
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                "UPDATE work SET status = 'waiting' WHERE work_id = ?", (w_bob_wait.work_id,)
+            )
+            tx.execute("UPDATE work SET status = 'blocked' WHERE work_id = ?", (w_bob_unk.work_id,))
+            tx.execute(
+                """
+                INSERT INTO external_actions (
+                  external_action_id, idempotency_key, work_id, run_id, agent_id, connector_id,
+                  action_risk, amount_micros, budget_window_key, budget_reserved, method, path,
+                  request_sha256, request_json, status, reconcile_probe_status, created_at,
+                  updated_at
+                ) VALUES (
+                  'act_bob_unk', 'idem_bob_unk', ?, ?, ?, ?, 'financial', 5000, '2026-06', 1,
+                  'MCP', 'charge', 'sha_unk', '{}', 'unknown', 'inconclusive', ?, ?
+                )
+                """,
+                (
+                    w_bob_unk.work_id,
+                    ctx_bob_unk.run_id,
+                    bob.agent_id,
+                    pay_conn.connector_id,
+                    now_iso,
+                    now_iso,
+                ),
+            )
+            tx.execute(
+                """
+                INSERT INTO proposals (
+                  proposal_id, work_id, run_id, agent_id, external_action_id, stop_kind,
+                  action_kind, title, summary, payload_sha256, payload_json, status,
+                  fulfillment_status, created_at
+                ) VALUES (
+                  'prp_bob_unk', ?, ?, ?, 'act_bob_unk', 'unresolvable_deadlock',
+                  'external_action', 'Reconcile unknown charge', 'Verify upstream',
+                  'sha_prp_unk', '{}', 'pending', 'none', ?
+                )
+                """,
+                (w_bob_unk.work_id, ctx_bob_unk.run_id, bob.agent_id, now_iso),
+            )
+        w_alice_queued = create_work(
+            rt,
+            title="Alice queued dependent",
+            instructions="After Bob",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+            depends_on=(w_bob_wait.work_id,),
+        )
+        update_agent(rt, bob.agent_id, status="retired")
+        r_bw = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_bob_wait.work_id,))
+        r_aq = rt.db.fetchone(
+            "SELECT status, depends_on_json FROM work WHERE work_id = ?",
+            (w_alice_queued.work_id,),
+        )
+        r_prp_unk = rt.db.fetchone("SELECT status FROM proposals WHERE proposal_id = 'prp_bob_unk'")
+        assert r_bw is not None
+        assert str(r_bw["status"]) == "cancelled"
+        assert r_aq is not None
+        assert str(r_aq["status"]) == "queued"
+        assert json.loads(str(r_aq["depends_on_json"])) == []
+        assert r_prp_unk is not None
+        assert str(r_prp_unk["status"]) == "pending"
+
+        # 5) Crash recovery on interrupted approved gated_changeset preserves WIP ref
+        w_rec = create_work(
+            rt,
+            title="Interrupted charter",
+            instructions="Edit COMPANY.md",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        ctx_rec = await bind_running_run_ctx(
+            rt, work_id=w_rec.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        (ctx_rec.work_clone_dir / "COMPANY.md").write_text("# Interrupted v3\n", encoding="utf-8")
+        sub_rec = await submit_work(
+            rt, ctx=ctx_rec, action="complete", summary="Charter v3", expected_update_seq=0
+        )
+        chg_rec_id = str(sub_rec["changeset_id"])
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                """
+                UPDATE proposals SET status = 'approved', fulfillment_status = 'pending'
+                WHERE changeset_id = ?
+                """,
+                (chg_rec_id,),
+            )
+        assert await settle_pending_fulfillments(rt) == 1
+        rec_row = rt.db.fetchone(
+            "SELECT status, wip_ref FROM work WHERE work_id = ?", (w_rec.work_id,)
+        )
+        assert rec_row is not None
+        assert str(rec_row["status"]) == "queued"
+        assert str(rec_row["wip_ref"]) == f"refs/changesets/{chg_rec_id}"
+    finally:
+        rt.db.close()

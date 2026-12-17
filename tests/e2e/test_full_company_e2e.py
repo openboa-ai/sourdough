@@ -88,7 +88,9 @@ async def _wait_work_status(
     while asyncio.get_running_loop().time() < deadline:
         resp = await client.get(f"/api/v1/work/{work_id}", headers=headers)
         assert resp.status_code == 200
-        last = resp.json()
+        raw = resp.json()
+        assert isinstance(raw, dict)
+        last = dict(raw)
         work = last["work"]
         if isinstance(work, dict) and str(work.get("status")) in wanted:
             return last

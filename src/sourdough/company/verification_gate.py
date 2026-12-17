@@ -70,6 +70,7 @@ if TYPE_CHECKING:
         WorkRecord,
         WorkspaceRecord,
     )
+    from sourdough.platform.db import WriteTransaction
 
 
 def _read_dir_files_bytes(root: pathlib.Path) -> dict[str, bytes]:
@@ -330,12 +331,28 @@ async def land_changeset_three_step(
     return landed
 
 
+def _assert_work_running_and_fresh_tx(
+    tx: WriteTransaction, *, work_id: str, expected_update_seq: int
+) -> None:
+    cur_w = tx.fetchone("SELECT status, latest_update_seq FROM work WHERE work_id = ?", (work_id,))
+    if cur_w is None or str(cur_w["status"]) != "running":
+        raise ConflictError("work_not_running", f"Work {work_id!r} is no longer running.")
+    latest_seq = int(cur_w["latest_update_seq"])
+    if latest_seq != expected_update_seq:
+        raise ConflictError(
+            "stale_context",
+            f"expected_update_seq={expected_update_seq} != latest={latest_seq}.",
+            detail={"latest_update_seq": latest_seq},
+        )
+
+
 def _handle_noop_submit(
     rt: CompanyRuntime,
     *,
     ctx: ActiveRunContext,
     work: WorkRecord,
     agent: AgentRecord,
+    expected_update_seq: int,
     changed_paths: tuple[str, ...],
     summary: str,
     now: str,
@@ -348,14 +365,17 @@ def _handle_noop_submit(
         )
     with rt.db.write_tx() as tx:
         assert_company_active(rt, tx=tx)
+        _assert_work_running_and_fresh_tx(
+            tx, work_id=work.work_id, expected_update_seq=expected_update_seq
+        )
         cur = tx.execute(
             """
             UPDATE work
             SET status = 'no_op', lease_until = NULL, wip_ref = NULL, company_wip_ref = NULL,
                 completed_at = ?, updated_at = ?
-            WHERE work_id = ? AND status = 'running'
+            WHERE work_id = ? AND status = 'running' AND latest_update_seq = ?
             """,
-            (now, now, work.work_id),
+            (now, now, work.work_id, expected_update_seq),
         )
         if cur.rowcount == 0:
             raise ConflictError("work_not_running", f"Work {work.work_id!r} is no longer running.")
@@ -382,6 +402,7 @@ def _handle_zero_diff_submit(
     ctx: ActiveRunContext,
     work: WorkRecord,
     agent: AgentRecord,
+    expected_update_seq: int,
     action: SubmitAction,
     summary: str,
     now: str,
@@ -390,6 +411,9 @@ def _handle_zero_diff_submit(
         raise ValidationError("empty_checkpoint", "checkpoint requires at least one file change.")
     with rt.db.write_tx() as tx:
         assert_company_active(rt, tx=tx)
+        _assert_work_running_and_fresh_tx(
+            tx, work_id=work.work_id, expected_update_seq=expected_update_seq
+        )
         has_effect = (
             tx.fetchone(
                 "SELECT 1 FROM changesets WHERE work_id = ? AND status = 'merged' LIMIT 1",
@@ -418,9 +442,9 @@ def _handle_zero_diff_submit(
             UPDATE work
             SET status = 'done', lease_until = NULL, wip_ref = NULL, company_wip_ref = NULL,
                 completed_at = ?, updated_at = ?
-            WHERE work_id = ? AND status = 'running'
+            WHERE work_id = ? AND status = 'running' AND latest_update_seq = ?
             """,
-            (now, now, work.work_id),
+            (now, now, work.work_id, expected_update_seq),
         )
         if cur.rowcount == 0:
             raise ConflictError("work_not_running", f"Work {work.work_id!r} is no longer running.")
@@ -490,6 +514,7 @@ async def _persist_staged_changeset(
     ctx: ActiveRunContext,
     work: WorkRecord,
     agent: AgentRecord,
+    expected_update_seq: int,
     target_ws: WorkspaceRecord,
     chg_id: str,
     base_sha: str,
@@ -511,9 +536,9 @@ async def _persist_staged_changeset(
     head_sha = pinned_main_sha if tier == "tier2_proposal" else None
     with rt.db.write_tx() as tx:
         assert_company_active(rt, tx=tx)
-        cur_w = tx.fetchone("SELECT status FROM work WHERE work_id = ?", (work.work_id,))
-        if cur_w is None or str(cur_w["status"]) != "running":
-            raise ConflictError("work_not_running", f"Work {work.work_id!r} is no longer running.")
+        _assert_work_running_and_fresh_tx(
+            tx, work_id=work.work_id, expected_update_seq=expected_update_seq
+        )
         tx.execute(
             """
             INSERT INTO changesets (
@@ -761,6 +786,7 @@ async def submit_work(
             ctx=ctx,
             work=work,
             agent=agent,
+            expected_update_seq=expected_update_seq,
             changed_paths=changed_paths,
             summary=summary,
             now=now,
@@ -771,6 +797,7 @@ async def submit_work(
             ctx=ctx,
             work=work,
             agent=agent,
+            expected_update_seq=expected_update_seq,
             action=action,
             summary=summary,
             now=now,
@@ -810,6 +837,7 @@ async def submit_work(
         ctx=live_ctx,
         work=work,
         agent=agent,
+        expected_update_seq=expected_update_seq,
         target_ws=target_ws,
         chg_id=chg_id,
         base_sha=base_sha,

@@ -599,15 +599,25 @@ def wake_dependent_works_tx(
     finished_set = set(finished_work_ids)
     woken: list[str] = []
     now = rt.now_iso()
-    rows = tx.fetchall("SELECT * FROM work WHERE status = 'waiting'")
+    dep_failed = terminal_status in {"failed", "cancelled"}
+    rows = tx.fetchall(
+        "SELECT * FROM work WHERE status IN ('waiting', 'queued')"
+        if dep_failed
+        else "SELECT * FROM work WHERE status = 'waiting'"
+    )
     done_rows = tx.fetchall("SELECT work_id FROM work WHERE status IN ('done', 'no_op')")
     done_ids = {str(r["work_id"]) for r in done_rows}
+    retired_agent_ids = {
+        str(r["agent_id"])
+        for r in tx.fetchall("SELECT agent_id FROM agents WHERE status = 'retired'")
+    }
 
     for row in rows:
         work = row_to_work(dict(row))
+        if work.agent_id is not None and work.agent_id in retired_agent_ids:
+            continue
         if not work.depends_on or not any(d in finished_set for d in work.depends_on):
             continue
-        dep_failed = terminal_status in {"failed", "cancelled"}
         all_done = all(d in done_ids for d in work.depends_on)
         if not dep_failed and not all_done:
             continue

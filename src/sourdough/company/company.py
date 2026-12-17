@@ -19,6 +19,7 @@ from sourdough.company.runtime import (
     write_audit,
 )
 from sourdough.company.verification_gate import converge_merging_changesets
+from sourdough.company.work import wake_dependent_works_tx
 from sourdough.company.workspaces import parse_standing_checks_json
 from sourdough.domain.errors import ConflictError, InvariantError, NotFoundError, ValidationError
 from sourdough.domain.ids import new_id
@@ -264,19 +265,37 @@ def update_agent(
             """,
             (new_status, new_mandate, new_budget, new_conc, now, agent_id),
         )
+        cancelled_ids: tuple[str, ...] = ()
         if new_status == "retired":
             tx.execute(
                 "UPDATE triggers SET enabled = 0, updated_at = ? WHERE agent_id = ?",
                 (now, agent_id),
             )
-            tx.execute(
+            owned_rows = tx.fetchall(
                 """
-                UPDATE work
-                SET status = 'cancelled', completed_at = ?, updated_at = ?
-                WHERE agent_id = ? AND status = 'queued'
+                SELECT work_id FROM work
+                WHERE agent_id = ? AND status IN ('queued', 'waiting')
                 """,
-                (now, now, agent_id),
+                (agent_id,),
             )
+            cancelled_ids = tuple(str(r["work_id"]) for r in owned_rows)
+            if cancelled_ids:
+                tx.execute(
+                    """
+                    UPDATE work
+                    SET status = 'cancelled', lease_until = NULL, wait_connector_id = NULL,
+                        wait_correlation_key = NULL, wait_since_at = NULL,
+                        completed_at = ?, updated_at = ?
+                    WHERE agent_id = ? AND status IN ('queued', 'waiting')
+                    """,
+                    (now, now, agent_id),
+                )
+                wake_dependent_works_tx(
+                    rt,
+                    tx,
+                    finished_work_ids=cancelled_ids,
+                    terminal_status="cancelled",
+                )
         write_audit(
             rt,
             tx,
@@ -288,6 +307,8 @@ def update_agent(
             detail={"status": new_status},
         )
         updated = tx.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
+    if cancelled_ids:
+        rt.signal_wakeup()
     if updated is None:
         raise NotFoundError("agent_not_found", f"Agent {agent_id!r} missing.")
     return row_to_agent(dict(updated))
