@@ -53,7 +53,17 @@ DEFAULT_VERIFICATION_SKILL: Final[str] = (
     "description: Verify reality with clean-room observations before certifying completion.\n"
     "---\n\n"
     "# Verification Meta-Skill\n"
-    "Never certify completion without directly observed command, test, or ledger evidence.\n"
+    "1. **Verify primary reality first:** Before any mutation or external write, inspect all "
+    "authoritative primary records—workspace files, ledger state, and connected read-only "
+    "sources—rather than acting on partial summaries or assumptions.\n"
+    "2. **Strict change minimality:** Mutate only records, fields, files, or external state "
+    "directly warranted by verified requirements. Before every irreversible submission or external "
+    "write, read back and diff live changes and revert any out-of-scope or speculative edits.\n"
+    "3. **Respect human attention:** Exhaust local documentation and accessible read-only sources "
+    "before escalating or messaging externally; keep each external request specific, "
+    "non-overlapping, and never duplicate an already-resolved inquiry.\n"
+    "4. **Reality-grounded self-check:** Never certify completion without directly observed "
+    "command, test, or ledger evidence covering edge cases, boundary inputs, and negative paths.\n"
 )
 
 

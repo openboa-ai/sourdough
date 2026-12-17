@@ -611,6 +611,52 @@ async def _handle_record_finding(
     return asdict(finding)
 
 
+def _format_ext_mcp_result(rt: CompanyRuntime, act_dict: Mapping[str, object]) -> dict[str, object]:
+    """Unwrap clean upstream MCP `content` blocks & `isError` without ledger metadata bloat."""
+    status = str(act_dict.get("status", ""))
+    raw_summary = act_dict.get("response_summary_json")
+    parsed: dict[str, object] | None = None
+    if isinstance(raw_summary, str) and raw_summary.strip():
+        try:
+            loaded = json.loads(raw_summary)
+            if isinstance(loaded, dict):
+                parsed = loaded
+        except json.JSONDecodeError:
+            parsed = None
+
+    if parsed is not None and status in {"succeeded", "failed"}:
+        raw_content = parsed.get("content")
+        if isinstance(raw_content, list):
+            items = [
+                {"type": "text", "text": rt.scrubber.scrub_text(str(block))}
+                for block in raw_content
+            ]
+            is_err = status == "failed" or bool(parsed.get("is_error"))
+            if not is_err or any(item["text"].strip() for item in items):
+                return {
+                    "content": items or [{"type": "text", "text": ""}],
+                    "isError": is_err,
+                }
+
+    envelope: dict[str, object] = {
+        "external_action_id": act_dict.get("external_action_id"),
+        "status": status,
+        "idempotency_key": act_dict.get("idempotency_key"),
+    }
+    probe = act_dict.get("reconcile_probe_status")
+    if probe not in (None, "none"):
+        envelope["reconcile_probe_status"] = probe
+    if parsed is not None and parsed.get("error") is not None:
+        envelope["error"] = rt.scrubber.scrub_text(str(parsed["error"]))
+    is_error_envelope = status in {"failed", "unknown", "cancelled"} or (
+        status == "reconciled" and probe == "matched_failed"
+    )
+    return {
+        "content": [{"type": "text", "text": json.dumps(envelope, sort_keys=True)}],
+        "isError": is_error_envelope,
+    }
+
+
 async def handle_mcp_jsonrpc(
     rt: CompanyRuntime,
     *,
@@ -658,6 +704,12 @@ async def handle_mcp_jsonrpc(
         tool_args: Mapping[str, object] = raw_args if isinstance(raw_args, dict) else {}
         try:
             out = await _dispatch_tool_call(rt, ctx, tool_name, tool_args)
+            if tool_name.startswith("ext__"):
+                return {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": _format_ext_mcp_result(rt, out),
+                }
             return {
                 "jsonrpc": "2.0",
                 "id": req_id,

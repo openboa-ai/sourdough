@@ -179,14 +179,20 @@ def build_pinned_async_client(
     allowed_hosts: Sequence[str],
     policy: SsrfPolicy,
     timeout_seconds: float = 30.0,
+    connect_timeout_seconds: float | None = None,
     headers: dict[str, str] | None = None,
 ) -> httpx.AsyncClient:
     """Create a redirect-disabled SSRF-pinned `httpx.AsyncClient`."""
     transport = PinnedSsrfTransport(allowed_hosts=allowed_hosts, policy=policy)
+    base_timeout = (
+        min(timeout_seconds, connect_timeout_seconds)
+        if connect_timeout_seconds is not None
+        else timeout_seconds
+    )
     return httpx.AsyncClient(
         transport=transport,
         follow_redirects=False,
         trust_env=False,
-        timeout=httpx.Timeout(timeout_seconds),
+        timeout=httpx.Timeout(base_timeout, read=timeout_seconds),
         headers=headers,
     )
