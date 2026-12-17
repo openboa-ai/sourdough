@@ -508,3 +508,311 @@ async def test_live_server_and_cli_roundtrip(
         assert json.loads(capsys.readouterr().out)["status"] == "active"
     finally:
         await srv.stop()
+
+
+@pytest.mark.asyncio
+async def test_run_prompt_modes_and_verification_skill_frontmatter(tmp_path: pathlib.Path) -> None:
+    """Prompt dispatches all 3 WorkModes cleanly and `verification` skill passes frontmatter."""
+    import dataclasses
+
+    from sourdough.company.company import DEFAULT_VERIFICATION_SKILL
+    from sourdough.company.memory import validate_skill_frontmatter
+    from sourdough.company.runtime import row_to_agent, row_to_work
+    from sourdough.company.scheduler import _build_run_prompt
+    from sourdough.platform.egress.ssrf import SsrfPolicy, build_pinned_async_client
+
+    validate_skill_frontmatter("skills/verification/SKILL.md", DEFAULT_VERIFICATION_SKILL)
+    async with build_pinned_async_client(
+        allowed_hosts=("mcp.example.com",),
+        policy=SsrfPolicy(is_production=False),
+        timeout_seconds=90.0,
+        connect_timeout_seconds=20.0,
+    ) as client:
+        assert client.timeout.connect == 20.0
+        assert client.timeout.read == 90.0
+
+    rt, token, ctrl, wrk = _make_apps(tmp_path)
+    auth = {"Authorization": f"Bearer {token}"}
+    try:
+        assert (
+            await ctrl.post("/api/v1/company/init", headers=auth, json={"name": "Prompt Co"})
+        ).status_code == 201
+        ag = (
+            await ctrl.post(
+                "/api/v1/agents",
+                headers=auth,
+                json={
+                    "slug": "dev",
+                    "name": "Dev",
+                    "mandate": "Ship verified work.",
+                    "harness": "codex",
+                    "model": "gpt-6.2-sol",
+                },
+            )
+        ).json()
+        wk = (
+            await ctrl.post(
+                "/api/v1/work",
+                headers=auth,
+                json={
+                    "title": "Inspect records",
+                    "instructions": "Inspect records",
+                    "agent_id": ag["agent_id"],
+                },
+            )
+        ).json()
+        ag_row = rt.db.fetchone("SELECT * FROM agents WHERE agent_id = ?", (ag["agent_id"],))
+        wk_row = rt.db.fetchone("SELECT * FROM work WHERE work_id = ?", (wk["work_id"],))
+        assert ag_row is not None
+        assert wk_row is not None
+        ag_rec = row_to_agent(dict(ag_row))
+        wk_rec = row_to_work(dict(wk_row))
+
+        exec_prompt = await _build_run_prompt(rt, work=wk_rec, agent=ag_rec)
+        assert "# Operating Discipline" in exec_prompt
+
+        audit_prompt = await _build_run_prompt(
+            rt, work=dataclasses.replace(wk_rec, mode="audit"), agent=ag_rec
+        )
+        assert "# Clean-Room Audit Mode" in audit_prompt
+        assert "# Operating Discipline" not in audit_prompt
+
+        iso_prompt = await _build_run_prompt(
+            rt, work=dataclasses.replace(wk_rec, mode="isolated_research"), agent=ag_rec
+        )
+        assert "# Isolated Research Mode" in iso_prompt
+        assert "sourdough_record_finding" in iso_prompt
+        assert "# Operating Discipline" not in iso_prompt
+
+        scripted_prompt = await _build_run_prompt(
+            rt, work=wk_rec, agent=dataclasses.replace(ag_rec, harness="scripted")
+        )
+        assert scripted_prompt == "Inspect records"
+    finally:
+        await ctrl.aclose()
+        await wrk.aclose()
+        rt.db.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_plane_ext_mcp_unwraps_clean_content_and_propagates_errors(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`ext__*` returns clean scrubbed MCP content & isError while persisting full SQLite ledger."""
+    from sourdough.company.mcp_tools import _format_ext_mcp_result
+    from sourdough.company.outbound import create_connector
+    from sourdough.domain.errors import ExternalGatewayError
+
+    rt, token, ctrl, wrk = _make_apps(tmp_path)
+    auth = {"Authorization": f"Bearer {token}"}
+    try:
+        assert (
+            await ctrl.post("/api/v1/company/init", headers=auth, json={"name": "MCP Co"})
+        ).status_code == 201
+        ag = (
+            await ctrl.post(
+                "/api/v1/agents",
+                headers=auth,
+                json={
+                    "slug": "dev",
+                    "name": "Dev",
+                    "mandate": "Ship verified work.",
+                    "harness": "codex",
+                    "model": "gpt-6.2-sol",
+                },
+            )
+        ).json()
+        wk = (
+            await ctrl.post(
+                "/api/v1/work",
+                headers=auth,
+                json={
+                    "title": "Query data",
+                    "instructions": "Inspect records",
+                    "agent_id": ag["agent_id"],
+                },
+            )
+        ).json()
+
+        create_connector(
+            rt,
+            slug="demo",
+            kind="mcp",
+            base_url="https://mcp.example.com/mcp",
+            allowed_hosts=("mcp.example.com",),
+            allowed_tools=("query", "approve_write"),
+            operation_rules=(
+                {"tool_name": "query", "action_risk": "read", "requires_approval": False},
+                {
+                    "tool_name": "approve_write",
+                    "action_risk": "external_write",
+                    "requires_approval": True,
+                },
+            ),
+        )
+        rt.scrubber.register_secret("sec_live", "top-secret-token-xyz")
+        mcp_tok = new_ephemeral_token()
+        rt.mcp_tokens.register(
+            ActiveRunContext(
+                token=mcp_tok,
+                run_id="run_ext_1",
+                work_id=wk["work_id"],
+                agent_id=ag["agent_id"],
+                agent_slug="dev",
+                workspace_id="wsp_1",
+                workspace_slug="company",
+                mode="execute",
+                base_sha="a" * 40,
+                work_clone_dir=tmp_path,
+                company_clone_dir=None,
+                trace_id="0" * 32,
+            )
+        )
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                "UPDATE work SET status = 'running' WHERE work_id = ?",
+                (wk["work_id"],),
+            )
+            tx.execute(
+                """
+                INSERT INTO runs
+                  (run_id, work_id, agent_id, harness, model, mode, status,
+                   trace_id, started_at, cost_basis)
+                VALUES (?, ?, ?, 'codex', 'gpt-6.2-sol', 'execute', 'running', ?, ?, ?)
+                """,
+                (
+                    "run_ext_1",
+                    wk["work_id"],
+                    ag["agent_id"],
+                    "0" * 32,
+                    rt.now_iso(),
+                    "unpriced_tokens",
+                ),
+            )
+
+        mode_state = {"case": "ok"}
+
+        async def _fake_call_mcp(*_a: object, **_kw: object) -> dict[str, object]:
+            if mode_state["case"] == "ok":
+                return {
+                    "is_error": False,
+                    "content": ['{"rows":[1,2]} top-secret-token-xyz'],
+                }
+            if mode_state["case"] == "upstream_err":
+                return {"is_error": True, "content": ["upstream syntax error"]}
+            if mode_state["case"] == "blank_err":
+                return {"is_error": True, "content": ["   "]}
+            raise ExternalGatewayError("mcp_call_failed", "gateway timeout")
+
+        monkeypatch.setattr("sourdough.company.outbound.call_mcp_tool", _fake_call_mcp)
+        hdrs = {"Authorization": f"Bearer {mcp_tok}"}
+
+        # 1) Succeeded call unwraps content directly, scrubs secrets, and persists full SQLite row
+        r_ok = await wrk.post(
+            "/mcp",
+            headers=hdrs,
+            json={
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {"name": "ext__demo__query", "arguments": {"sql": "SELECT 1"}},
+            },
+        )
+        assert r_ok.status_code == 200
+        res_ok = r_ok.json()["result"]
+        assert res_ok["isError"] is False
+        assert res_ok["content"] == [{"type": "text", "text": '{"rows":[1,2]} [REDACTED]'}]
+        row_ok = rt.db.fetchone("SELECT status, path FROM external_actions WHERE path = 'query'")
+        assert row_ok is not None
+        assert row_ok["status"] == "succeeded"
+
+        # 2) Upstream MCP isError=True propagates isError=True with clean text
+        mode_state["case"] = "upstream_err"
+        r_uerr = await wrk.post(
+            "/mcp",
+            headers=hdrs,
+            json={
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {"name": "ext__demo__query", "arguments": {"sql": "BAD"}},
+            },
+        )
+        assert r_uerr.status_code == 200
+        assert r_uerr.json()["result"] == {
+            "content": [{"type": "text", "text": "upstream syntax error"}],
+            "isError": True,
+        }
+
+        # 3) Blank upstream error falls back to structured envelope with external_action_id
+        mode_state["case"] = "blank_err"
+        r_berr = await wrk.post(
+            "/mcp",
+            headers=hdrs,
+            json={
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {"name": "ext__demo__query", "arguments": {"sql": "BLANK"}},
+            },
+        )
+        berr_res = r_berr.json()["result"]
+        assert berr_res["isError"] is True
+        assert json.loads(berr_res["content"][0]["text"])["external_action_id"].startswith("act_")
+
+        # 4) Gateway transport failure returns compact error envelope with isError=True
+        mode_state["case"] = "gateway_err"
+        r_gerr = await wrk.post(
+            "/mcp",
+            headers=hdrs,
+            json={
+                "jsonrpc": "2.0",
+                "id": 13,
+                "method": "tools/call",
+                "params": {"name": "ext__demo__query", "arguments": {"sql": "SLOW"}},
+            },
+        )
+        res_gerr = r_gerr.json()["result"]
+        assert res_gerr["isError"] is True
+        gerr_body = json.loads(res_gerr["content"][0]["text"])
+        assert gerr_body["status"] == "failed"
+        assert "gateway timeout" in gerr_body["error"]
+
+        # 5) Approval-gated write returns compact `held` envelope with isError=False
+        r_held = await wrk.post(
+            "/mcp",
+            headers=hdrs,
+            json={
+                "jsonrpc": "2.0",
+                "id": 14,
+                "method": "tools/call",
+                "params": {"name": "ext__demo__approve_write", "arguments": {"x": 1}},
+            },
+        )
+        res_held = r_held.json()["result"]
+        assert res_held["isError"] is False
+        held_body = json.loads(res_held["content"][0]["text"])
+        assert held_body["status"] == "held"
+        assert held_body["external_action_id"].startswith("act_")
+
+        # 6) Non-success terminal/uncertain statuses propagate isError accurately
+        base_env = {"external_action_id": "act_1", "idempotency_key": "k1"}
+        assert _format_ext_mcp_result(rt, {**base_env, "status": "unknown"})["isError"] is True
+        assert _format_ext_mcp_result(rt, {**base_env, "status": "cancelled"})["isError"] is True
+        assert (
+            _format_ext_mcp_result(
+                rt, {**base_env, "status": "reconciled", "reconcile_probe_status": "matched_failed"}
+            )["isError"]
+            is True
+        )
+        assert (
+            _format_ext_mcp_result(
+                rt,
+                {**base_env, "status": "reconciled", "reconcile_probe_status": "matched_committed"},
+            )["isError"]
+            is False
+        )
+    finally:
+        await ctrl.aclose()
+        await wrk.aclose()
+        rt.db.close()

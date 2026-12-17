@@ -7,7 +7,7 @@ import contextlib
 import datetime as dt
 import logging
 import pathlib
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from sourdough.company.memory import build_lazy_memory_index, run_sleep_time_memory_gc
 from sourdough.company.runtime import (
@@ -440,6 +440,25 @@ def _record_wip_conflict_tx(
         return row_to_work(dict(w_fresh)) if w_fresh is not None else None
 
 
+_EXECUTE_DISCIPLINE_BLOCK: Final[str] = (
+    "# Operating Discipline (see `company:skills/verification/SKILL.md`)\n"
+    "- Exhaust authoritative primary records (workspace, ledger, and connected read-only sources) "
+    "before mutating state or escalating externally.\n"
+    "- Keep changes strictly minimal: diff/read back live state before irreversible submits or "
+    "external writes, and verify boundary/negative cases with direct observation.\n"
+)
+_AUDIT_DISCIPLINE_BLOCK: Final[str] = (
+    "# Clean-Room Audit Mode (`mode=audit`)\n"
+    "- Independently verify the target changeset and live read-only reality against all "
+    "requirements, edge cases, and collateral-edit risks before recording your verdict.\n"
+)
+_ISOLATED_RESEARCH_DISCIPLINE_BLOCK: Final[str] = (
+    "# Isolated Research Mode (`mode=isolated_research`)\n"
+    "- Read-only sandbox (zero company/repo mounts; mutating external calls forbidden). "
+    "Verify primary read-only observations and settle via `sourdough_record_finding`.\n"
+)
+
+
 async def _build_run_prompt(rt: CompanyRuntime, *, work: WorkRecord, agent: AgentRecord) -> str:
     if agent.harness == "scripted":
         return work.instructions
@@ -448,9 +467,16 @@ async def _build_run_prompt(rt: CompanyRuntime, *, work: WorkRecord, agent: Agen
         if work.mode in {"audit", "isolated_research"}
         else await build_lazy_memory_index(rt, agent_slug=agent.slug)
     )
+    if work.mode == "audit":
+        discipline = _AUDIT_DISCIPLINE_BLOCK
+    elif work.mode == "isolated_research":
+        discipline = _ISOLATED_RESEARCH_DISCIPLINE_BLOCK
+    else:
+        discipline = _EXECUTE_DISCIPLINE_BLOCK
     updates_block = "\n".join(f"- [seq={u.seq}] ({u.kind}) {u.note}" for u in work.updates[-10:])
     return (
         f"# Mandate ({agent.slug})\n{agent.mandate}\n\n"
+        f"{discipline}\n"
         + (f"{mem_index}\n" if mem_index else "")
         + f"# Work `{work.work_id}` (latest_update_seq={work.latest_update_seq})\n"
         f"## {work.title}\n{work.instructions}\n\n"

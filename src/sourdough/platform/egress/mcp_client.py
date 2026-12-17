@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
@@ -29,6 +30,7 @@ MAX_MCP_TOOLS: Final[int] = 256
 MAX_MCP_TOOL_PAGES: Final[int] = 32
 MAX_MCP_SCHEMA_BYTES: Final[int] = 256 * 1024
 DEFAULT_MCP_TIMEOUT_SECONDS: Final[float] = 20.0
+DEFAULT_MCP_CALL_TIMEOUT_SECONDS: Final[float] = 90.0
 _DESCRIPTIVE_SCHEMA_KEYS: Final[frozenset[str]] = frozenset({"description", "title", "$comment"})
 
 
@@ -238,7 +240,7 @@ async def call_mcp_tool(
     secret_plaintext: str | None,
     ssrf_policy: SsrfPolicy,
     scrubber: SecretScrubber,
-    timeout_seconds: float = DEFAULT_MCP_TIMEOUT_SECONDS,
+    timeout_seconds: float = DEFAULT_MCP_CALL_TIMEOUT_SECONDS,
 ) -> dict[str, object]:
     """Invoke one allowlisted, pin-verified external MCP tool via official `mcp` ClientSession."""
     allowed_set = set(connector.allowed_tools)
@@ -252,10 +254,12 @@ async def call_mcp_tool(
         allowed_hosts=connector.allowed_hosts,
         policy=ssrf_policy,
         timeout_seconds=timeout_seconds,
+        connect_timeout_seconds=DEFAULT_MCP_TIMEOUT_SECONDS,
         headers=headers,
     ) as http_client:
         try:
             async with (
+                asyncio.timeout(timeout_seconds),
                 streamable_http_client(
                     connector.base_url,
                     http_client=http_client,
