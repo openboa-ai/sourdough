@@ -244,6 +244,21 @@ def classify_changeset_tier(
     return "tier1_audit"
 
 
+def classify_external_audit_tier(
+    *,
+    has_external_action_effect: bool,
+    policy: CompanyPolicy,
+    has_distinct_peer: bool,
+    audit_rounds: int,
+) -> VerificationTier:
+    """Classify a zero-diff completion with external actions into Tier-0, Tier-1, or Tier-2."""
+    if not policy.audit_external_actions or not has_external_action_effect:
+        return "tier0_auto"
+    if not has_distinct_peer or audit_rounds >= policy.max_audit_rounds_per_work:
+        return "tier2_proposal"
+    return "tier1_audit"
+
+
 def is_connector_allowed_for_agent(
     connector_slug: str,
     allowed_connectors: Sequence[str] | None,

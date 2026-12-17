@@ -331,6 +331,9 @@ def parse_policy_json(raw: str) -> CompanyPolicy:
         allow_agent_prechecks=bool(
             data.get("allow_agent_prechecks", defaults.allow_agent_prechecks)
         ),
+        audit_external_actions=bool(
+            data.get("audit_external_actions", defaults.audit_external_actions)
+        ),
         require_owner_approval_paths=tuple(
             str(x) for x in data.get("require_owner_approval_paths", ())
         ),

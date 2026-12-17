@@ -12,7 +12,13 @@ from typing import cast
 import pytest
 from scripts.verify_formal import get_target, trace_slot_names
 
-from sourdough.company.company import create_agent, init_company, pause_company, resume_company
+from sourdough.company.company import (
+    create_agent,
+    init_company,
+    pause_company,
+    resume_company,
+    update_company_policy,
+)
 from sourdough.company.outbound import create_connector, execute_external_call
 from sourdough.company.proposals import list_proposals, resolve_proposal
 from sourdough.company.runtime import (
@@ -244,10 +250,16 @@ class _VerificationGateHarness:
             "audit_read_check",
             "audit_approve_auto_merge",
             "audit_changes_requested",
+            "submit_external_audit",
+            "ext_audit_approve",
+            "ext_audit_changes_requested",
         }:
-            await self._step_audit_cycle(kind, states=states, idx=idx)
+            await self._step_audit_cycle(
+                kind, target=target, outcome=outcome, states=states, idx=idx
+            )
         elif kind in {
             "founder_resolve_proposal",
+            "founder_resolve_ext_proposal",
             "submit_c2_phase_a",
             "merge_phase_b",
             "merge_phase_c",
@@ -315,10 +327,109 @@ class _VerificationGateHarness:
             finally:
                 bad.unlink(missing_ok=True)
 
+    async def _step_external_audit(self, kind: str, *, outcome: str) -> None:
+        assert self.auditor is not None
+        assert self.author is not None
+        if kind == "submit_external_audit":
+            update_company_policy(self.rt, {"audit_external_actions": True})
+            ctx = await self._ensure_running_ctx()
+            ok_act = await execute_external_call(
+                self.rt,
+                work_id=self.work_id,
+                run_id=ctx.run_id,
+                agent_id=self.author.agent_id,
+                connector_slug="obs_read",
+                client_call_id=f"author-ext-{self.edit_seq}",
+                method="GET",
+                path="/v1/check",
+            )
+            assert ok_act.status == "succeeded"
+            row = self.rt.db.fetchone(
+                "SELECT latest_update_seq FROM work WHERE work_id = ?", (self.work_id,)
+            )
+            seq = int(row["latest_update_seq"]) if row else 0
+            res = await submit_work(
+                self.rt,
+                ctx=ctx,
+                action="complete",
+                expected_update_seq=seq,
+                summary=f"External work done {self.edit_seq}",
+                workspace_slug="attached",
+            )
+            expected_status = "pending_proposal" if outcome == "proposal" else "pending_audit"
+            assert res["status"] == expected_status
+            return
+
+        a_row = self.rt.db.fetchone(
+            "SELECT work_id, instructions FROM work "
+            "WHERE parent_work_id = ? AND mode = 'audit' AND target_changeset_id IS NULL "
+            "ORDER BY rowid DESC LIMIT 1",
+            (self.work_id,),
+        )
+        assert a_row is not None
+        assert "Primary work" in str(a_row["instructions"])
+        assert "obs_read" in str(a_row["instructions"])
+        a_ctx = await bind_running_run_ctx(
+            self.rt,
+            work_id=str(a_row["work_id"]),
+            agent_id=self.auditor.agent_id,
+            agent_slug="a2",
+            workspace_slug="attached",
+            mode="audit",
+        )
+        if kind == "ext_audit_changes_requested":
+            await record_audit_verdict(
+                self.rt,
+                ctx=a_ctx,
+                audited_changeset_id=None,
+                outcome="changes_requested",
+                title="Missing external mutation",
+                summary="Fix external state",
+                evidence={"observations": ["observed external discrepancy"]},
+            )
+            w_after = self.rt.db.fetchone("SELECT * FROM work WHERE work_id = ?", (self.work_id,))
+            assert w_after is not None
+            updates = row_to_work(dict(w_after)).updates
+            assert "observed external discrepancy" in updates[-1].note
+            await self._ensure_running_ctx()
+        elif outcome == "stale_requeued":
+            with pytest.raises(ConflictError) as exc_stale:
+                await record_audit_verdict(
+                    self.rt,
+                    ctx=a_ctx,
+                    audited_changeset_id=None,
+                    outcome="approved",
+                    title="Stale external approval",
+                    summary="Approved against stale seq",
+                    evidence={"observations": ["verified /v1/check response"]},
+                )
+            assert exc_stale.value.code == "stale_context"
+            await self._ensure_running_ctx()
+        else:
+            _, landed = await record_audit_verdict(
+                self.rt,
+                ctx=a_ctx,
+                audited_changeset_id=None,
+                outcome="approved",
+                title="External reality verified",
+                summary="Approved",
+                evidence={"observations": ["verified /v1/check response"]},
+            )
+            assert landed is None
+
     async def _step_audit_cycle(
-        self, kind: str, *, states: list[dict[str, object]], idx: int
+        self,
+        kind: str,
+        *,
+        target: str,
+        outcome: str,
+        states: list[dict[str, object]],
+        idx: int,
     ) -> None:
         assert self.auditor is not None
+        if kind in {"submit_external_audit", "ext_audit_approve", "ext_audit_changes_requested"}:
+            await self._step_external_audit(kind, outcome=outcome)
+            return
         if kind == "submit_c1":
             ctx = await self._ensure_running_ctx()
             f = ctx.work_clone_dir / "src" / "code.py"
@@ -337,10 +448,18 @@ class _VerificationGateHarness:
             )
             self.cs_ids["c1"] = str(res["changeset_id"])
         elif kind == "audit_read_check":
-            chg_id = self.cs_ids["c1"]
-            a_row = self.rt.db.fetchone(
-                "SELECT work_id FROM work WHERE target_changeset_id = ?", (chg_id,)
-            )
+            if target == "ext":
+                a_row = self.rt.db.fetchone(
+                    "SELECT work_id FROM work "
+                    "WHERE parent_work_id = ? AND mode = 'audit' AND target_changeset_id IS NULL "
+                    "ORDER BY rowid DESC LIMIT 1",
+                    (self.work_id,),
+                )
+            else:
+                chg_id = self.cs_ids["c1"]
+                a_row = self.rt.db.fetchone(
+                    "SELECT work_id FROM work WHERE target_changeset_id = ?", (chg_id,)
+                )
             assert a_row is not None
             a_ctx = await bind_running_run_ctx(
                 self.rt,
@@ -551,6 +670,26 @@ class _VerificationGateHarness:
         self.cs_ids["c2"] = chg_id
         self.pending_merge_ids["c2"] = mrg_id
 
+    async def _step_founder_ext_proposal(self, outcome: str) -> None:
+        props = [
+            p
+            for p in list_proposals(self.rt, status="pending")
+            if p.work_id == self.work_id and p.action_kind == "decision"
+        ]
+        assert len(props) == 1
+        prop = props[0]
+        resolved = await resolve_proposal(
+            self.rt,
+            proposal_id=prop.proposal_id,
+            action="approve",
+            expected_payload_sha256=prop.payload_sha256,
+        )
+        if outcome == "stale_requeued":
+            assert resolved.fulfillment_status == "failed"
+            await self._ensure_running_ctx()
+        else:
+            assert resolved.fulfillment_status == "completed"
+
     async def _step_merge_and_proposal(
         self,
         kind: str,
@@ -564,6 +703,8 @@ class _VerificationGateHarness:
         assert self.company_ws is not None
         if kind == "founder_resolve_proposal":
             await self._step_founder_proposal(outcome, states=states, idx=idx)
+        elif kind == "founder_resolve_ext_proposal":
+            await self._step_founder_ext_proposal(outcome)
         elif kind == "submit_c2_phase_a":
             await self._step_submit_c2(states=states, idx=idx)
         elif kind == "merge_phase_b":
@@ -604,6 +745,7 @@ class _VerificationGateHarness:
 
     async def _step_terminal_and_undo(self, kind: str, target: str) -> None:
         if kind == "complete_done":
+            update_company_policy(self.rt, {"audit_external_actions": False})
             ctx = await self._ensure_running_ctx()
             row = self.rt.db.fetchone(
                 "SELECT latest_update_seq FROM work WHERE work_id = ?", (self.work_id,)

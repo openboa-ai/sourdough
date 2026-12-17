@@ -26,12 +26,27 @@ _GIT_REF_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._/-]{1,200}\Z")
 _SAFE_GIT_ENV_KEYS: Final[tuple[str, ...]] = ("PATH", "HOME", "LANG", "LC_ALL")
 
 
-def _clean_git_env() -> dict[str, str]:
+def _clean_git_env(
+    safe_dirs: Sequence[pathlib.Path] = (), *, allow_sha_fetch: bool = False
+) -> dict[str, str]:
     env = {k: os.environ[k] for k in _SAFE_GIT_ENV_KEYS if k in os.environ}
     env.setdefault("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
-    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
+    env.update(
+        {"GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null"}
+    )
+    pairs: list[tuple[str, str]] = [("core.hooksPath", "/dev/null")]
+    if allow_sha_fetch:
+        pairs.append(("uploadpack.allowAnySHA1InWant", "true"))
+    seen: set[str] = set()
+    for raw_dir in safe_dirs:
+        res = raw_dir.resolve()
+        for cand in (res, res / ".git") if (res / ".git").is_dir() else (res,):
+            if (rendered := str(cand)) not in seen:
+                seen.add(rendered)
+                pairs.append(("safe.directory", rendered))
+    env["GIT_CONFIG_COUNT"] = str(len(pairs))
+    for idx, (k, v) in enumerate(pairs):
+        env[f"GIT_CONFIG_KEY_{idx}"], env[f"GIT_CONFIG_VALUE_{idx}"] = k, v
     return env
 
 
@@ -53,13 +68,15 @@ async def run_git(
     cwd: pathlib.Path | None = None,
     timeout: float = DEFAULT_GIT_TIMEOUT_SECONDS,
     check: bool = True,
+    safe_dirs: Sequence[pathlib.Path] = (),
+    allow_sha_fetch: bool = False,
 ) -> tuple[int, str, str]:
     """Run host `git` with `shell=False`, isolated config, and explicit timeout."""
     proc = await asyncio.create_subprocess_exec(
         "git",
         *args,
         cwd=str(cwd) if cwd is not None else None,
-        env=_clean_git_env(),
+        env=_clean_git_env(safe_dirs, allow_sha_fetch=allow_sha_fetch),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -128,6 +145,7 @@ async def resolve_ref_sha(repo_path: pathlib.Path, ref: str = "HEAD") -> str:
             f"{safe_ref}^{{commit}}",
         ),
         check=False,
+        safe_dirs=(repo_path,),
     )
     if code != 0:
         raise NotFoundError("git_ref_not_found", f"Git ref {ref!r} not found in {repo_path}.")
@@ -148,6 +166,7 @@ async def read_file_at_ref(
     code, out, _ = await run_git(
         (*_repo_flag(repo_path), "show", f"{safe_ref}:{rel_path}"),
         check=False,
+        safe_dirs=(repo_path,),
     )
     if code != 0:
         raise NotFoundError("workspace_file_not_found", f"File {rel_path!r} not found at {ref!r}.")
@@ -162,10 +181,31 @@ async def list_files_at_ref(
     args = [*_repo_flag(repo_path), "ls-tree", "-r", "--name-only", safe_ref]
     if prefix:
         args.extend(["--", prefix])
-    code, out, _ = await run_git(args, check=False)
+    code, out, _ = await run_git(args, check=False, safe_dirs=(repo_path,))
     if code != 0:
         return ()
     return tuple(sorted(line.strip() for line in out.splitlines() if line.strip()))
+
+
+async def _ensure_commit_present(
+    dest_dir: pathlib.Path, *, repo_path: pathlib.Path, ref_or_sha: str, required: bool
+) -> None:
+    safe_target = _validate_ref(ref_or_sha)
+    code, _, _ = await run_git(
+        ("cat-file", "-e", f"{safe_target}^{{commit}}"), cwd=dest_dir, check=False
+    )
+    if code == 0:
+        return
+    is_raw_sha = _GIT_SHA_RE.fullmatch(safe_target) is not None
+    await run_git(
+        ("fetch", "--no-tags", "--no-write-fetch-head", "origin", safe_target),
+        cwd=dest_dir,
+        check=required,
+        safe_dirs=(repo_path,),
+        allow_sha_fetch=is_raw_sha,
+    )
+    if required:
+        await run_git(("cat-file", "-e", f"{safe_target}^{{commit}}"), cwd=dest_dir, check=True)
 
 
 async def clone_standalone(
@@ -174,6 +214,7 @@ async def clone_standalone(
     *,
     commit_sha: str,
     wip_ref: str | None = None,
+    extra_fetch_refs: Sequence[str] = (),
 ) -> bool:
     """Create standalone worker clone at `commit_sha`, replaying `wip_ref` delta onto it.
 
@@ -184,12 +225,21 @@ async def clone_standalone(
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
-    await run_git(("clone", "--no-hardlinks", str(repo_path), str(dest_dir)))
+    await run_git(
+        ("clone", "--no-hardlinks", str(repo_path), str(dest_dir)), safe_dirs=(repo_path,)
+    )
+    for extra_ref in extra_fetch_refs:
+        await _ensure_commit_present(
+            dest_dir, repo_path=repo_path, ref_or_sha=extra_ref, required=False
+        )
+    await _ensure_commit_present(dest_dir, repo_path=repo_path, ref_or_sha=sha, required=True)
     await run_git(("checkout", "--detach", sha), cwd=dest_dir)
     wip_conflicted = False
     if wip_ref is not None:
         safe_wip = _validate_ref(wip_ref)
-        code, _, _ = await run_git(("fetch", "origin", safe_wip), cwd=dest_dir, check=False)
+        code, _, _ = await run_git(
+            ("fetch", "origin", safe_wip), cwd=dest_dir, check=False, safe_dirs=(repo_path,)
+        )
         if code == 0:
             cp_code, _, _ = await run_git(
                 (
@@ -228,10 +278,12 @@ async def prepare_merged_check_tree(
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
-    await run_git(("clone", "--no-hardlinks", str(repo_path), str(dest_dir)))
+    await run_git(
+        ("clone", "--no-hardlinks", str(repo_path), str(dest_dir)), safe_dirs=(repo_path,)
+    )
     await run_git(("checkout", "--detach", head), cwd=dest_dir)
     if cand != head:
-        await run_git(("fetch", "--no-tags", "origin", cand), cwd=dest_dir, check=False)
+        await _ensure_commit_present(dest_dir, repo_path=repo_path, ref_or_sha=cand, required=True)
         code, out, err = await run_git(
             (
                 "-c",
@@ -255,11 +307,13 @@ async def prepare_merged_check_tree(
     await run_git(("remote", "remove", "origin"), cwd=dest_dir)
 
 
-async def _run_git_stdout_bytes(args: Sequence[str]) -> bytes | None:
+async def _run_git_stdout_bytes(
+    args: Sequence[str], *, safe_dirs: Sequence[pathlib.Path] = ()
+) -> bytes | None:
     proc = await asyncio.create_subprocess_exec(
         "git",
         *args,
-        env=_clean_git_env(),
+        env=_clean_git_env(safe_dirs),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
@@ -315,7 +369,8 @@ async def sync_clone_non_overlapping_files(
     if old_sha == new_sha:
         return
     raw_diff = await _run_git_stdout_bytes(
-        [*_repo_flag(repo_path), "diff", "-z", "--raw", "--no-renames", old_sha, new_sha]
+        [*_repo_flag(repo_path), "diff", "-z", "--raw", "--no-renames", old_sha, new_sha],
+        safe_dirs=(repo_path,),
     )
     if raw_diff is None:
         raise InvariantError(
@@ -337,7 +392,8 @@ async def sync_clone_non_overlapping_files(
         ):
             continue
         blob = await _run_git_stdout_bytes(
-            [*_repo_flag(repo_path), "show", f"{new_sha}:{rel_path}"]
+            [*_repo_flag(repo_path), "show", f"{new_sha}:{rel_path}"],
+            safe_dirs=(repo_path,),
         )
         if blob is None:
             raise InvariantError(
@@ -371,7 +427,8 @@ async def stage_mirror_commit(
     staging_root.mkdir(parents=True, exist_ok=True)
     stage_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-stage-", dir=str(staging_root)))
     try:
-        await run_git(("clone", str(repo_path), str(stage_dir)))
+        await run_git(("clone", str(repo_path), str(stage_dir)), safe_dirs=(repo_path,))
+        await _ensure_commit_present(stage_dir, repo_path=repo_path, ref_or_sha=base, required=True)
         await run_git(("checkout", "--detach", base), cwd=stage_dir)
         mirror_untrusted_tree(untrusted_clone, stage_dir)
         await run_git(("add", "-A"), cwd=stage_dir)
@@ -403,10 +460,24 @@ async def stage_mirror_commit(
         )
         _, head_out, _ = await run_git(("rev-parse", "HEAD"), cwd=stage_dir)
         new_sha = _validate_sha(head_out.strip())
-        await run_git(("push", "--force", "origin", f"HEAD:{ref}"), cwd=stage_dir)
+        await _fetch_local(repo_path, stage_dir, f"HEAD:{ref}", force=True)
         return new_sha, changed
     finally:
         shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+async def _fetch_local(
+    repo_path: pathlib.Path, source_dir: pathlib.Path, refspec: str, *, force: bool = False
+) -> None:
+    flags = (
+        ("--no-tags", "--no-write-fetch-head", "--force")
+        if force
+        else ("--no-tags", "--no-write-fetch-head")
+    )
+    await run_git(
+        (*_repo_flag(repo_path), "fetch", *flags, str(source_dir), refspec),
+        safe_dirs=(repo_path, source_dir),
+    )
 
 
 async def update_ref_cas(
@@ -423,6 +494,7 @@ async def update_ref_cas(
     code, _, err = await run_git(
         (*_repo_flag(repo_path), "update-ref", safe_ref, n_sha, o_sha),
         check=False,
+        safe_dirs=(repo_path,),
     )
     if code != 0:
         raise ConflictError("git_cas_conflict", f"CAS update-ref failed for {safe_ref}: {err}")
@@ -437,42 +509,35 @@ async def _publish_branch_cas(
     expected_old_sha: str,
 ) -> None:
     """Publish `new_sha` from `source_dir` onto `repo_path`'s `branch` with atomic CAS."""
-    _, bare_out, _ = await run_git((*_repo_flag(repo_path), "rev-parse", "--is-bare-repository"))
-    if bare_out.strip() == "true":
-        code, _, err = await run_git(
-            (
-                "push",
-                "origin",
-                f"HEAD:refs/heads/{branch}",
-                f"--force-with-lease=refs/heads/{branch}:{expected_old_sha}",
-            ),
-            cwd=source_dir,
+    _, bare_out, _ = await run_git(
+        (*_repo_flag(repo_path), "rev-parse", "--is-bare-repository"), safe_dirs=(repo_path,)
+    )
+    checked_out_target = False
+    if bare_out.strip() != "true":
+        head_code, head_out, _ = await run_git(
+            ("-C", str(repo_path), "symbolic-ref", "-q", "HEAD"),
             check=False,
+            safe_dirs=(repo_path,),
         )
-        if code != 0:
-            raise ConflictError("git_cas_conflict", f"CAS push failed for {branch}: {err.strip()}")
-        return
-
-    head_code, head_out, _ = await run_git(
-        ("-C", str(repo_path), "symbolic-ref", "-q", "HEAD"), check=False
-    )
-    checked_out_target = head_code == 0 and head_out.strip() == f"refs/heads/{branch}"
-    if checked_out_target:
-        _, status_out, _ = await run_git(("-C", str(repo_path), "status", "--porcelain"))
-        if status_out.strip():
-            raise ConflictError(
-                "workspace_worktree_dirty",
-                f"Attached Git workspace {repo_path.name!r} has uncommitted changes on {branch!r}.",
+        checked_out_target = head_code == 0 and head_out.strip() == f"refs/heads/{branch}"
+        if checked_out_target:
+            _, status_out, _ = await run_git(
+                ("-C", str(repo_path), "status", "--porcelain"), safe_dirs=(repo_path,)
             )
-    await run_git(("-C", str(repo_path), "fetch", str(source_dir), "HEAD"))
+            if status_out.strip():
+                raise ConflictError(
+                    "workspace_worktree_dirty",
+                    f"Attached Git workspace {repo_path.name!r} has uncommitted changes "
+                    f"on {branch!r}.",
+                )
+    await _fetch_local(repo_path, source_dir, "HEAD")
     await update_ref_cas(
-        repo_path,
-        ref=f"refs/heads/{branch}",
-        new_sha=new_sha,
-        expected_old_sha=expected_old_sha,
+        repo_path, ref=f"refs/heads/{branch}", new_sha=new_sha, expected_old_sha=expected_old_sha
     )
     if checked_out_target:
-        await run_git(("-C", str(repo_path), "read-tree", "-u", "--reset", "HEAD"))
+        await run_git(
+            ("-C", str(repo_path), "read-tree", "-u", "--reset", "HEAD"), safe_dirs=(repo_path,)
+        )
 
 
 async def merge_changeset_cas(
@@ -492,9 +557,11 @@ async def merge_changeset_cas(
     staging_root.mkdir(parents=True, exist_ok=True)
     merge_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-merge-", dir=str(staging_root)))
     try:
-        await run_git(("clone", str(repo_path), str(merge_dir)))
+        await run_git(("clone", str(repo_path), str(merge_dir)), safe_dirs=(repo_path,))
         await run_git(("checkout", "--detach", old_sha), cwd=merge_dir)
-        await run_git(("fetch", "origin", c_sha), cwd=merge_dir)
+        await _ensure_commit_present(
+            merge_dir, repo_path=repo_path, ref_or_sha=c_sha, required=True
+        )
         trailer_lines = "\n".join(f"{k}: {v}" for k, v in sorted(trailers.items()))
         full_msg = f"{commit_subject}\n\n{trailer_lines}\n"
         code, _, err = await run_git(
@@ -507,7 +574,7 @@ async def merge_changeset_cas(
                 "--no-ff",
                 "-m",
                 full_msg,
-                "FETCH_HEAD",
+                c_sha,
             ),
             cwd=merge_dir,
             check=False,
@@ -544,7 +611,7 @@ async def revert_changeset_cas(
     staging_root.mkdir(parents=True, exist_ok=True)
     rev_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-revert-", dir=str(staging_root)))
     try:
-        await run_git(("clone", str(repo_path), str(rev_dir)))
+        await run_git(("clone", str(repo_path), str(rev_dir)), safe_dirs=(repo_path,))
         await run_git(("checkout", "--detach", old_sha), cwd=rev_dir)
         code, _, err = await run_git(
             (
@@ -612,6 +679,7 @@ async def find_commit_by_trailer(
             "1",
         ),
         check=False,
+        safe_dirs=(repo_path,),
     )
     if code != 0 or not out.strip():
         return None
@@ -633,7 +701,7 @@ async def commit_direct_files_cas(
     staging_root.mkdir(parents=True, exist_ok=True)
     work_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-direct-", dir=str(staging_root)))
     try:
-        await run_git(("clone", str(repo_path), str(work_dir)))
+        await run_git(("clone", str(repo_path), str(work_dir)), safe_dirs=(repo_path,))
         await run_git(("checkout", "--detach", old_sha), cwd=work_dir)
         for rel, content in sorted(files.items()):
             target = work_dir / rel
