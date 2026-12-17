@@ -1458,6 +1458,13 @@ async def test_external_action_s3_audit_and_mcp_verdict_lifecycle(
         assert res_ok["landed_changeset"] is None
         assert _get_work(rt, parent.work_id).status == "done"
         assert _get_work(rt, dependent.work_id).status == "queued"
+        # Earlier `changes_requested` finding was dismissed atomically on external audit approval
+        rej_rows = rt.db.fetchall(
+            "SELECT status FROM findings WHERE work_id = ? AND outcome = 'changes_requested'",
+            (parent.work_id,),
+        )
+        assert len(rej_rows) == 1
+        assert str(rej_rows[0]["status"]) == "dismissed"
     finally:
         server.shutdown()
         rt.db.close()
@@ -1642,6 +1649,67 @@ async def test_s3_audit_hardening_regressions(tmp_path: pathlib.Path) -> None:
         await clone_standalone(pathlib.Path(company_ws.root_path), other_clone, commit_sha=main_sha)
         _, refs_out, _ = await run_git(("for-each-ref", "refs/changesets/"), cwd=other_clone)
         assert refs_out.strip() == ""
+
+        # 7) Truncated external-action ledger discloses partial coverage & paginates in audit mode
+        from sourdough.company.mcp_tools import _dispatch_tool_call
+
+        w_many = create_work(
+            rt,
+            title="High-volume ERP batch",
+            instructions="Execute 42 ERP calls",
+            origin="founder",
+            trust_level="founder",
+            agent_id=ops.agent_id,
+        )
+        ctx_many = await _make_running_ctx(
+            rt, work_id=w_many.work_id, agent_id=ops.agent_id, agent_slug="ops"
+        )
+        for idx in range(42):
+            await execute_external_call(
+                rt,
+                work_id=w_many.work_id,
+                run_id=ctx_many.run_id,
+                agent_id=ops.agent_id,
+                connector_slug="erp",
+                client_call_id=f"batch-{idx}",
+                method="POST",
+                path="/v1/apply",
+                body={"seq": idx},
+            )
+        res_many = await submit_work(
+            rt, ctx=ctx_many, action="complete", expected_update_seq=0, summary="Applied 42."
+        )
+        assert res_many["status"] == "pending_audit"
+        aw_many = rt.db.fetchone(
+            "SELECT * FROM work WHERE parent_work_id = ? AND mode = 'audit'", (w_many.work_id,)
+        )
+        assert aw_many is not None
+        many_instr = str(aw_many["instructions"])
+        assert "WARNING: Partial ledger coverage" in many_instr
+        assert "showing latest 40 of 42 external actions (2 earlier action(s) omitted" in many_instr
+        assert "erp/external_write/succeeded=42" in many_instr
+        aud_many = await _make_running_ctx(
+            rt, work_id=str(aw_many["work_id"]), agent_id=auditor.agent_id, agent_slug="aud"
+        )
+        page1 = await _dispatch_tool_call(
+            rt,
+            dataclasses.replace(aud_many, mode="audit"),
+            "sourdough_company_state",
+            {"external_actions_offset": 0, "external_actions_limit": 2},
+        )
+        ea_page1 = cast("dict[str, object]", page1["work_external_actions"])
+        assert ea_page1["total"] == 42
+        assert ea_page1["truncated"] is True
+        assert len(cast("list[object]", ea_page1["items"])) == 2
+        page_last = await _dispatch_tool_call(
+            rt,
+            dataclasses.replace(aud_many, mode="audit"),
+            "sourdough_company_state",
+            {"external_actions_offset": 40, "external_actions_limit": 10},
+        )
+        ea_last = cast("dict[str, object]", page_last["work_external_actions"])
+        assert ea_last["truncated"] is False
+        assert len(cast("list[object]", ea_last["items"])) == 2
     finally:
         server.shutdown()
         rt.db.close()

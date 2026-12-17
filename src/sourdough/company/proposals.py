@@ -263,6 +263,13 @@ def _maybe_settle_external_audit_proposal_tx(
             (now, now, prop.work_id, expected_seq),
         )
         if cur.rowcount > 0:
+            tx.execute(
+                """
+                UPDATE findings SET status = 'dismissed', updated_at = ?
+                WHERE work_id = ? AND outcome = 'changes_requested' AND status = 'open'
+                """,
+                (now, prop.work_id),
+            )
             wake_dependent_works_tx(
                 rt, tx, finished_work_ids=(prop.work_id,), terminal_status="done"
             )

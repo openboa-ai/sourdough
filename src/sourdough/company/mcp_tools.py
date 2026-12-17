@@ -182,10 +182,17 @@ def _company_tool_specs() -> tuple[dict[str, object], ...]:
         {
             "name": "sourdough_company_state",
             "description": (
-                "Read-only snapshot of current Work updates, board, roster, findings, signals."
+                "Read-only snapshot of current Work updates, board, roster, findings, signals, "
+                "and paginated external_actions ledger."
             ),
             "modes": ("execute", "audit", "isolated_research"),
-            "inputSchema": {"type": "object", "properties": {}},
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "external_actions_offset": {"type": "integer", "minimum": 0},
+                    "external_actions_limit": {"type": "integer", "minimum": 1, "maximum": 100},
+                },
+            },
         },
     )
 
@@ -198,10 +205,17 @@ def _allowed_tool_names_for_mode(mode: WorkMode) -> set[str]:
     }
 
 
-def _company_state_snapshot(rt: CompanyRuntime, ctx: ActiveRunContext) -> dict[str, object]:
+def _company_state_snapshot(
+    rt: CompanyRuntime,
+    ctx: ActiveRunContext,
+    *,
+    external_actions_offset: int = 0,
+    external_actions_limit: int = 50,
+) -> dict[str, object]:
     company = get_company_required(rt)
     w_row = rt.db.fetchone("SELECT * FROM work WHERE work_id = ?", (ctx.work_id,))
-    cur_work = asdict(row_to_work(dict(w_row))) if w_row is not None else None
+    cur_work_rec = row_to_work(dict(w_row)) if w_row is not None else None
+    cur_work = asdict(cur_work_rec) if cur_work_rec is not None else None
     open_board = [asdict(w) for w in list_work(rt, status="open", limit=50)]
     open_findings = [
         asdict(row_to_finding(dict(r)))
@@ -217,6 +231,42 @@ def _company_state_snapshot(rt: CompanyRuntime, ctx: ActiveRunContext) -> dict[s
         asdict(row_to_external_action(dict(r)))
         for r in rt.db.fetchall("SELECT * FROM external_actions WHERE status = 'unknown' LIMIT 20")
     ]
+    ledger_work_id = (
+        cur_work_rec.parent_work_id
+        if cur_work_rec is not None and ctx.mode == "audit" and cur_work_rec.parent_work_id
+        else ctx.work_id
+    )
+    safe_offset = max(0, external_actions_offset)
+    safe_limit = max(1, min(external_actions_limit, 100))
+    cnt_row = rt.db.fetchone(
+        "SELECT COUNT(*) AS cnt FROM external_actions WHERE work_id = ?", (ledger_work_id,)
+    )
+    total_actions = int(cnt_row["cnt"]) if cnt_row is not None else 0
+    ea_rows = rt.db.fetchall(
+        """
+        SELECT ea.external_action_id, c.slug AS connector_slug, ea.method, ea.path,
+               ea.action_risk, ea.status, ea.request_json, ea.created_at
+        FROM external_actions ea
+        JOIN connectors c ON c.connector_id = ea.connector_id
+        WHERE ea.work_id = ?
+        ORDER BY ea.created_at ASC, ea.rowid ASC
+        LIMIT ? OFFSET ?
+        """,
+        (ledger_work_id, safe_limit, safe_offset),
+    )
+    ledger_items = [
+        {
+            "external_action_id": str(r["external_action_id"]),
+            "connector_slug": str(r["connector_slug"]),
+            "method": str(r["method"]),
+            "path": str(r["path"]),
+            "action_risk": str(r["action_risk"]),
+            "status": str(r["status"]),
+            "request_json": rt.scrubber.scrub_text(str(r["request_json"] or "{}")),
+            "created_at": str(r["created_at"]),
+        }
+        for r in ea_rows
+    ]
     return {
         "company_status": company.status,
         "current_work": cur_work,
@@ -225,6 +275,14 @@ def _company_state_snapshot(rt: CompanyRuntime, ctx: ActiveRunContext) -> dict[s
         "open_findings": open_findings,
         "recent_signals": recent_signals,
         "unknown_actions": unknown_actions,
+        "work_external_actions": {
+            "work_id": ledger_work_id,
+            "total": total_actions,
+            "offset": safe_offset,
+            "limit": safe_limit,
+            "truncated": (safe_offset + len(ledger_items)) < total_actions,
+            "items": ledger_items,
+        },
     }
 
 
@@ -486,6 +544,24 @@ def _handle_trigger_tool(
     return asdict(trg)
 
 
+def _handle_company_state_tool(
+    rt: CompanyRuntime, ctx: ActiveRunContext, args: Mapping[str, object]
+) -> dict[str, object]:
+    raw_offset = args.get("external_actions_offset", 0)
+    raw_limit = args.get("external_actions_limit", 50)
+    if not isinstance(raw_offset, int) or isinstance(raw_offset, bool) or raw_offset < 0:
+        raise ValidationError(
+            "invalid_pagination", "external_actions_offset must be a non-negative integer."
+        )
+    if not isinstance(raw_limit, int) or isinstance(raw_limit, bool) or not (1 <= raw_limit <= 100):
+        raise ValidationError(
+            "invalid_pagination", "external_actions_limit must be an integer between 1 and 100."
+        )
+    return _company_state_snapshot(
+        rt, ctx, external_actions_offset=raw_offset, external_actions_limit=raw_limit
+    )
+
+
 async def _dispatch_tool_call(
     rt: CompanyRuntime,
     ctx: ActiveRunContext,
@@ -500,7 +576,7 @@ async def _dispatch_tool_call(
             f"Tool {tool_name!r} is forbidden in work mode {ctx.mode!r}.",
         )
     sync_handlers = {
-        "sourdough_company_state": lambda: _company_state_snapshot(rt, ctx),
+        "sourdough_company_state": lambda: _handle_company_state_tool(rt, ctx, args),
         "sourdough_work": lambda: _handle_sourdough_work(rt, ctx, args),
         "sourdough_trigger": lambda: _handle_trigger_tool(rt, ctx, args),
     }

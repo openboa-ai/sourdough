@@ -418,6 +418,12 @@ def _truncate_text(raw: str, max_chars: int) -> str:
 def _load_work_external_actions_summary_tx(
     rt: CompanyRuntime, tx: WriteTransaction, work_id: str
 ) -> list[str]:
+    count_row = tx.fetchone(
+        "SELECT COUNT(*) AS cnt FROM external_actions WHERE work_id = ?", (work_id,)
+    )
+    total_count = int(count_row["cnt"]) if count_row is not None else 0
+    if total_count == 0:
+        return []
     rows = tx.fetchall(
         """
         SELECT ea.status, c.slug AS connector_slug, ea.method, ea.path,
@@ -425,12 +431,34 @@ def _load_work_external_actions_summary_tx(
         FROM external_actions ea
         JOIN connectors c ON c.connector_id = ea.connector_id
         WHERE ea.work_id = ?
-        ORDER BY ea.created_at DESC
+        ORDER BY ea.created_at DESC, ea.rowid DESC
         LIMIT ?
         """,
         (work_id, _AUDIT_EXT_ACTIONS_MAX_ROWS),
     )
     lines: list[str] = []
+    if total_count > len(rows):
+        omitted = total_count - len(rows)
+        agg_rows = tx.fetchall(
+            """
+            SELECT c.slug AS connector_slug, ea.action_risk, ea.status, COUNT(*) AS cnt
+            FROM external_actions ea
+            JOIN connectors c ON c.connector_id = ea.connector_id
+            WHERE ea.work_id = ?
+            GROUP BY c.slug, ea.action_risk, ea.status
+            ORDER BY c.slug, ea.action_risk, ea.status
+            """,
+            (work_id,),
+        )
+        breakdown = ", ".join(
+            f"{r['connector_slug']}/{r['action_risk']}/{r['status']}={r['cnt']}" for r in agg_rows
+        )
+        lines.append(
+            f"WARNING: Partial ledger coverage — showing latest {len(rows)} of {total_count} "
+            f"external actions ({omitted} earlier action(s) omitted; full breakdown: {breakdown}). "
+            "Call `sourdough_company_state` with `external_actions_offset` / "
+            "`external_actions_limit` to inspect omitted entries before approving."
+        )
     for row in reversed(rows):
         req_raw = rt.scrubber.scrub_text(str(row["request_json"] or "{}"))
         req_compact = _truncate_text(" ".join(req_raw.split()), _AUDIT_EXT_REQ_MAX_CHARS)
@@ -1457,6 +1485,13 @@ def _apply_external_audit_outcome_tx(
             (now, now, parent_work.work_id, parent_work.latest_update_seq),
         )
         if cur_pw.rowcount > 0:
+            tx.execute(
+                """
+                UPDATE findings SET status = 'dismissed', updated_at = ?
+                WHERE work_id = ? AND outcome = 'changes_requested' AND status = 'open'
+                """,
+                (now, parent_work.work_id),
+            )
             wake_dependent_works_tx(
                 rt, tx, finished_work_ids=(parent_work.work_id,), terminal_status="done"
             )
