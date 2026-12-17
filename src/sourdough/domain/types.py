@@ -130,6 +130,7 @@ class CompanyPolicy:
     min_trigger_interval_seconds: int = 60
     max_company_memory_bytes: int = 256 * 1024
     allow_agent_prechecks: bool = False
+    audit_external_actions: bool = False
     require_owner_approval_paths: tuple[str, ...] = ()
     audit_required_paths: tuple[str, ...] = ()
     audit_allowed_read_connectors: tuple[str, ...] = ()
@@ -155,6 +156,7 @@ class CompanyPolicy:
             "min_trigger_interval_seconds": self.min_trigger_interval_seconds,
             "max_company_memory_bytes": self.max_company_memory_bytes,
             "allow_agent_prechecks": self.allow_agent_prechecks,
+            "audit_external_actions": self.audit_external_actions,
             "require_owner_approval_paths": list(self.require_owner_approval_paths),
             "audit_required_paths": list(self.audit_required_paths),
             "audit_allowed_read_connectors": list(self.audit_allowed_read_connectors),

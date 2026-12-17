@@ -25,7 +25,11 @@ from sourdough.company.verification_gate import (
     land_changeset_three_step,
     run_standing_checks_on_commit,
 )
-from sourdough.company.work import append_work_update_tx, cancel_work_cascade
+from sourdough.company.work import (
+    append_work_update_tx,
+    cancel_work_cascade,
+    wake_dependent_works_tx,
+)
 from sourdough.company.workspaces import get_workspace_by_id
 from sourdough.domain.errors import (
     ConflictError,
@@ -140,6 +144,9 @@ async def resolve_proposal(
         )
         if cur.rowcount == 0:
             raise ConflictError("proposal_race", "Proposal was resolved concurrently.")
+        ext_work_completed = _maybe_settle_external_audit_proposal_tx(
+            rt, tx, prop=prop, action=action, now=now
+        )
         write_audit(
             rt,
             tx,
@@ -155,6 +162,8 @@ async def resolve_proposal(
     if resolved_row is None:
         raise InvariantError("proposal_missing", f"Proposal {proposal_id!r} missing.")
     resolved = row_to_proposal(dict(resolved_row))
+    if ext_work_completed and resolved.work_id is not None:
+        rt.events.publish("work.completed", now, {"work_id": resolved.work_id})
 
     # Phase 2: Execute deterministic fulfillment FIRST (so company.git base_main_sha matches)
     final = await _apply_resolution_effect(
@@ -199,10 +208,106 @@ async def _apply_resolution_effect(
     return row_to_proposal(dict(row))
 
 
+def _parse_external_audit_completion_payload(payload_json: str) -> int | None:
+    try:
+        parsed = json.loads(payload_json)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict) or parsed.get("kind") != "external_audit_completion":
+        return None
+    raw_seq = parsed.get("expected_update_seq")
+    if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 0:
+        return raw_seq
+    return None
+
+
+def _maybe_settle_external_audit_proposal_tx(
+    rt: CompanyRuntime,
+    tx: WriteTransaction,
+    *,
+    prop: ProposalRecord,
+    action: ResolutionAction,
+    now: str,
+) -> bool:
+    if action != "approve" or prop.action_kind != "decision" or prop.work_id is None:
+        return False
+    expected_seq = _parse_external_audit_completion_payload(prop.payload_json)
+    if expected_seq is None:
+        return False
+    w_row = tx.fetchone(
+        "SELECT status, latest_update_seq FROM work WHERE work_id = ?", (prop.work_id,)
+    )
+    has_other_pending = (
+        tx.fetchone(
+            """
+            SELECT 1 FROM proposals
+            WHERE work_id = ? AND status = 'pending' AND proposal_id != ? LIMIT 1
+            """,
+            (prop.work_id, prop.proposal_id),
+        )
+        is not None
+    )
+    if (
+        w_row is not None
+        and str(w_row["status"]) == "blocked"
+        and int(w_row["latest_update_seq"]) == expected_seq
+        and not has_other_pending
+    ):
+        cur = tx.execute(
+            """
+            UPDATE work
+            SET status = 'done', lease_until = NULL, wip_ref = NULL,
+                company_wip_ref = NULL, completed_at = ?, updated_at = ?
+            WHERE work_id = ? AND status = 'blocked' AND latest_update_seq = ?
+            """,
+            (now, now, prop.work_id, expected_seq),
+        )
+        if cur.rowcount > 0:
+            wake_dependent_works_tx(
+                rt, tx, finished_work_ids=(prop.work_id,), terminal_status="done"
+            )
+            write_audit(
+                rt,
+                tx,
+                actor_type="founder",
+                actor_id="founder",
+                event_type="work.external_proposal_approved",
+                resource_type="work",
+                resource_id=prop.work_id,
+                detail={"proposal_id": prop.proposal_id},
+            )
+            return True
+    tx.execute(
+        "UPDATE proposals SET fulfillment_status = 'failed' WHERE proposal_id = ?",
+        (prop.proposal_id,),
+    )
+    if w_row is not None and str(w_row["status"]) == "blocked" and not has_other_pending:
+        latest_seq = int(w_row["latest_update_seq"])
+        append_work_update_tx(
+            rt,
+            tx,
+            work_id=prop.work_id,
+            actor_type="system",
+            actor_id="proposals",
+            kind="proposal_stale_seq",
+            note=(
+                f"Approved external-completion proposal {prop.proposal_id} had stale "
+                f"update seq ({expected_seq} != {latest_seq}); re-queued."
+            ),
+            requeue_if_waiting_or_blocked=True,
+        )
+    return False
+
+
 async def _settle_decision(
     rt: CompanyRuntime, prop: ProposalRecord, *, action: ResolutionAction, note: str
 ) -> None:
     if prop.work_id is None:
+        return
+    if (
+        action == "approve"
+        and _parse_external_audit_completion_payload(prop.payload_json) is not None
+    ):
         return
     if action == "reject":
         await cancel_work_cascade(rt, work_id=prop.work_id, reason=note or "Decision rejected.")

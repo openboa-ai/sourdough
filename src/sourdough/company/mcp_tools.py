@@ -560,13 +560,13 @@ async def _handle_record_finding(
     raw_ev = args.get("evidence", {})
     evidence = raw_ev if isinstance(raw_ev, dict) else {}
     if ctx.mode == "audit":
-        chg_id = str(args.get("audited_changeset_id", ""))
+        raw_chg = args.get("audited_changeset_id")
+        chg_id = str(raw_chg).strip() if isinstance(raw_chg, str) and raw_chg.strip() else None
         out_str = str(args.get("outcome", ""))
-        if not chg_id or out_str not in {"approved", "changes_requested"}:
+        if out_str not in {"approved", "changes_requested"}:
             raise ValidationError(
                 "invalid_audit_verdict",
-                "Audit mode requires audited_changeset_id and outcome "
-                "('approved' or 'changes_requested').",
+                "Audit mode requires outcome ('approved' or 'changes_requested').",
             )
         finding, landed = await record_audit_verdict(
             rt,

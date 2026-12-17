@@ -63,6 +63,12 @@ def wake_due_waiting_work(rt: CompanyRuntime) -> int:
                 WHERE c.work_id = work.work_id
                   AND c.status IN ('staged', 'pending_audit', 'pending_proposal', 'merging')
               )
+              AND NOT EXISTS (
+                SELECT 1 FROM work aw
+                WHERE aw.parent_work_id = work.work_id
+                  AND aw.mode = 'audit'
+                  AND aw.status IN ('open', 'queued', 'running', 'waiting', 'blocked')
+              )
             LIMIT 100
             """,
             (now,),
@@ -519,16 +525,17 @@ async def _prepare_run_clones(
     company_clone: pathlib.Path | None = None
     company_base_sha: str | None = None
     repo_path = pathlib.Path(ws.root_path)
+    extra_fetch_refs: tuple[str, ...] = ()
     if work.mode == "audit" and work.target_changeset_id:
         c_row = rt.db.fetchone(
             "SELECT checked_sha FROM changesets WHERE changeset_id = ?",
             (work.target_changeset_id,),
         )
-        base_sha = (
-            str(c_row["checked_sha"])
-            if c_row is not None
-            else await resolve_ref_sha(repo_path, f"refs/heads/{ws.default_branch}")
-        )
+        if c_row is not None:
+            base_sha = str(c_row["checked_sha"])
+            extra_fetch_refs = (f"refs/changesets/{work.target_changeset_id}",)
+        else:
+            base_sha = await resolve_ref_sha(repo_path, f"refs/heads/{ws.default_branch}")
     else:
         base_sha = await resolve_ref_sha(repo_path, f"refs/heads/{ws.default_branch}")
 
@@ -537,7 +544,11 @@ async def _prepare_run_clones(
         return work, base_sha, work_clone, None, None
 
     wip_conflicted = await clone_standalone(
-        repo_path, work_clone, commit_sha=base_sha, wip_ref=work.wip_ref
+        repo_path,
+        work_clone,
+        commit_sha=base_sha,
+        wip_ref=work.wip_ref,
+        extra_fetch_refs=extra_fetch_refs,
     )
     if wip_conflicted:
         refreshed = _record_wip_conflict_tx(rt, work_id=work.work_id, base_sha=base_sha)

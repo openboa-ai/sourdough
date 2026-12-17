@@ -23,6 +23,11 @@ module verification_gate {
     csPendingMerge: str -> bool,
     csRevertCount: str -> int,
     auditRounds: int,
+    extAuditPending: bool,
+    extAuditSeq: int,
+    extAuditAuditor: str,
+    extProposalPending: bool,
+    extProposalSeq: int,
     wsMainRev: str -> int,
     wsLandedPending: str -> bool,
     tripped: Set[str],
@@ -59,6 +64,11 @@ module verification_gate {
       csPendingMerge: Map("c1" -> false, "c2" -> false),
       csRevertCount: Map("c1" -> 0, "c2" -> 0),
       auditRounds: 0,
+      extAuditPending: false,
+      extAuditSeq: 0,
+      extAuditAuditor: "none",
+      extProposalPending: false,
+      extProposalSeq: 0,
       wsMainRev: Map("attached" -> 1, "company" -> 1),
       wsLandedPending: Map("attached" -> false, "company" -> false),
       tripped: Set(),
@@ -108,8 +118,103 @@ module verification_gate {
   action auditExternalReadVerify: bool = all {
     st.companyStatus == "active",
     st.workStatus == WWaitingAudit,
-    st.csStatus.get("c1") == CPendingAudit,
-    st' = { ...st, obs: st.obs.union(Set("audit_read_allowed")), lastOp: { kind: "audit_read_check", target: "c1", outcome: "ok" } },
+    st.csStatus.get("c1") == CPendingAudit or st.extAuditPending,
+    st' = {
+      ...st,
+      obs: st.obs.union(Set("audit_read_allowed")),
+      lastOp: {
+        kind: "audit_read_check",
+        target: if (st.extAuditPending) "ext" else "c1",
+        outcome: "ok",
+      },
+    },
+  }
+
+  // Policy-enabled zero-diff external-action complete clears through Tier-1 clean-room audit
+  action submitExternalCompleteForAuditOrProposal: bool = {
+    val overLimit = st.auditRounds >= MAX_AUDIT_ROUNDS
+    all {
+      st.companyStatus == "active",
+      st.workStatus == WRunning,
+      st.authorSeenSeq == st.latestSeq,
+      not(anyDirty(st.dirtyWs)),
+      mergedCount(st.csStatus) == 0,
+      st.hasLedgerEffect,
+      not(st.extAuditPending),
+      not(st.extProposalPending),
+      st' = {
+        ...st,
+        extAuditPending: not(overLimit),
+        extAuditSeq: if (overLimit) st.extAuditSeq else st.latestSeq,
+        extProposalPending: overLimit,
+        extProposalSeq: if (overLimit) st.latestSeq else st.extProposalSeq,
+        workStatus: if (overLimit) WBlockedProposal else WWaitingAudit,
+        obs: if (overLimit) st.obs.union(Set("ext_audit_limit_escalated")) else st.obs,
+        lastOp: {
+          kind: "submit_external_audit",
+          target: "w1",
+          outcome: if (overLimit) "proposal" else "audit",
+        },
+      },
+    }
+  }
+
+  action peerAuditExternalApprove: bool = {
+    val stale = st.latestSeq != st.extAuditSeq
+    all {
+      st.companyStatus == "active",
+      st.workStatus == WWaitingAudit,
+      st.extAuditPending,
+      st' = {
+        ...st,
+        extAuditPending: false,
+        extAuditAuditor: if (stale) st.extAuditAuditor else PEER_AUDITOR,
+        workStatus: if (stale) WRunning else WDone,
+        obs: st.obs.union(if (stale) Set("ext_audit_stale_requeued") else Set("ext_audit_approved")),
+        lastOp: {
+          kind: "ext_audit_approve",
+          target: "w1",
+          outcome: if (stale) "stale_requeued" else "approved",
+        },
+      },
+    }
+  }
+
+  action peerAuditExternalChangesRequested: bool = all {
+    st.companyStatus == "active",
+    st.workStatus == WWaitingAudit,
+    st.extAuditPending,
+    st' = {
+      ...st,
+      extAuditPending: false,
+      auditRounds: st.auditRounds + 1,
+      workStatus: WRunning,
+      obs: st.obs.union(Set("ext_audit_reworked")),
+      lastOp: { kind: "ext_audit_changes_requested", target: "w1", outcome: "changes_requested" },
+    },
+  }
+
+  action founderResolveExternalProposal: bool = {
+    val staleSeq = st.latestSeq != st.extProposalSeq
+    all {
+      st.companyStatus == "active",
+      st.workStatus == WBlockedProposal,
+      st.extProposalPending,
+      st' = {
+        ...st,
+        extProposalPending: false,
+        extAuditAuditor: if (staleSeq) st.extAuditAuditor else "founder",
+        workStatus: if (staleSeq) WRunning else WDone,
+        obs: st.obs.union(
+          if (staleSeq) Set("ext_proposal_stale_refused") else Set("ext_proposal_approved_done")
+        ),
+        lastOp: {
+          kind: "founder_resolve_ext_proposal",
+          target: "w1",
+          outcome: if (staleSeq) "stale_requeued" else "approved",
+        },
+      },
+    }
   }
 
   // Founder resolves Tier-2 Proposal pinned strictly to proposalPinnedRev (stale SHA refused -> requeued)
@@ -316,6 +421,10 @@ module verification_gate {
     arriveWorkUpdate,
     rejectStaleSeqAndSync,
     auditExternalReadVerify,
+    submitExternalCompleteForAuditOrProposal,
+    peerAuditExternalApprove,
+    peerAuditExternalChangesRequested,
+    founderResolveExternalProposal,
     { nondet stale = oneOf(Set(true, false)); founderResolveC1Proposal(stale) },
     denyCrossAgentMemoryAttempt,
     submitC1ForAuditOrProposal,
@@ -384,12 +493,28 @@ module verification_gate {
     },
   }
 
+  action mutantSelfAuditExternalWorkStep = any {
+    authorRecordLedgerEffect,
+    submitExternalCompleteForAuditOrProposal,
+    all {
+      st.companyStatus == "active", st.workStatus == WWaitingAudit, st.extAuditPending,
+      st' = { ...st, extAuditPending: false, extAuditAuditor: AUTHOR, workStatus: WDone },
+    },
+  }
+
   // ---- Non-Negotiable Safety Invariants ----
   val allInvariants: bool = all {
     st.tripped.size() == 0,
     (st.csStatus.get("c2") == CMerged or st.csStatus.get("c2") == CReverted) implies st.c2MemOwner == AUTHOR,
     (st.csStatus.get("c1") == CMerging or st.csStatus.get("c1") == CMerged or st.csStatus.get("c1") == CReverted)
       implies ((st.csAuditor.get("c1") == PEER_AUDITOR or st.csAuditor.get("c1") == "founder") and st.csAuditedRev.get("c1") == st.csCheckedRev.get("c1")),
+    not(st.extAuditPending and st.csStatus.get("c1") == CPendingAudit),
+    not(st.extProposalPending and st.csStatus.get("c1") == CPendingProposal),
+    st.extAuditAuditor != AUTHOR,
+    (st.obs.contains("ext_audit_approved") or st.obs.contains("ext_proposal_approved_done"))
+      implies (st.extAuditAuditor == PEER_AUDITOR or st.extAuditAuditor == "founder"),
+    st.extAuditPending implies st.workStatus == WWaitingAudit,
+    st.extProposalPending implies st.workStatus == WBlockedProposal,
     st.workStatus == WNoOp implies not(anyDirty(st.dirtyWs)),
     st.workStatus == WDone implies (mergedCount(st.csStatus) > 0 or st.hasLedgerEffect),
     CHANGESETS.forall(c => st.csRevertCount.get(c) <= 1),
@@ -412,4 +537,9 @@ module verification_gate {
   val reachedProposalApprovedLanded: bool = st.obs.contains("proposal_approved_landed")
   val reachedProposalStaleShaRefused: bool = st.obs.contains("proposal_stale_refused")
   val reachedAuditReadAllowed: bool = st.obs.contains("audit_read_allowed")
+  val reachedExternalAuditApproved: bool = st.obs.contains("ext_audit_approved") and st.workStatus == WDone
+  val reachedExternalAuditChangesRequested: bool = st.obs.contains("ext_audit_reworked")
+  val reachedExternalAuditLimitEscalated: bool = st.obs.contains("ext_audit_limit_escalated")
+  val reachedExternalProposalApprovedDone: bool = st.obs.contains("ext_proposal_approved_done") and st.workStatus == WDone
+  val reachedExternalProposalStaleSeqRefused: bool = st.obs.contains("ext_proposal_stale_refused")
 }
