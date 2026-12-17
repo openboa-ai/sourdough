@@ -534,7 +534,7 @@ class SandboxLaunchSpec:
     company_clone_dir: pathlib.Path | None = None
     company_clone_writable: bool = False
     extra_ro_mounts: tuple[tuple[pathlib.Path, str], ...] = ()
-    extra_rw_paths: tuple[pathlib.Path, ...] = ()
+    extra_rw_mounts: tuple[tuple[pathlib.Path, str], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

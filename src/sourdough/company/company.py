@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import shutil
 from typing import TYPE_CHECKING, Final
 
 from sourdough.company.outbound import mark_write_unknown_and_probe
@@ -32,6 +31,7 @@ from sourdough.domain.types import (
     CompanyRecord,
 )
 from sourdough.platform.git_cli import init_bare_company_repo
+from sourdough.platform.host_files import rmtree_nofollow_force
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -523,7 +523,7 @@ async def start_recover(rt: CompanyRuntime) -> dict[str, int]:
     for ephemeral_dir in (rt.clones_dir, rt.staging_dir, rt.checks_dir):
         if ephemeral_dir.is_dir():
             for child in list(ephemeral_dir.iterdir()):
-                shutil.rmtree(child, ignore_errors=True)
+                rmtree_nofollow_force(child)
 
     # Re-hydrate active secrets into scrubber
     for secret_row in rt.db.fetchall("SELECT * FROM secrets WHERE status = 'active'"):

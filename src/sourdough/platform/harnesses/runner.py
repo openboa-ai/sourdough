@@ -6,7 +6,6 @@ import asyncio
 import contextlib
 import json
 import pathlib
-import shutil
 import tempfile
 import threading
 from typing import TYPE_CHECKING
@@ -27,7 +26,7 @@ from sourdough.platform.harnesses.gemini import GeminiHarnessDriver
 from sourdough.platform.harnesses.registry import HarnessDriver, HarnessInvocation, HarnessRegistry
 from sourdough.platform.harnesses.scripted import ScriptedHarnessDriver, execute_scripted_run
 from sourdough.platform.harnesses.usage import UsageAccumulator, build_genai_span_attributes
-from sourdough.platform.host_files import atomic_write_text
+from sourdough.platform.host_files import atomic_write_text, rmtree_nofollow_force
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -213,6 +212,14 @@ class HarnessWorker:
         )
         return usage, cost_micros, basis
 
+    def _create_stage_dir(self, spec: WorkerRunSpec) -> pathlib.Path:
+        parent = spec.work_dir.parent
+        if parent.name == spec.run_id and parent.is_dir() and not parent.is_symlink():
+            stage_dir = parent / "harness-home"
+            stage_dir.mkdir(mode=0o700, exist_ok=False)
+            return stage_dir
+        return pathlib.Path(tempfile.mkdtemp(prefix=f"sd-cfg-{spec.run_id[-8:]}-"))
+
     def _stage_invocation_files(self, stage_dir: pathlib.Path, inv: HarnessInvocation) -> None:
         stage_dir.chmod(0o700)
         for rel_name, content in inv.staged_files:
@@ -220,7 +227,7 @@ class HarnessWorker:
             atomic_write_text(target, content, mode=0o600)
 
     async def _run_sandboxed(self, spec: WorkerRunSpec, driver: HarnessDriver) -> WorkerRunResult:
-        stage_dir = pathlib.Path(tempfile.mkdtemp(prefix=f"sd-cfg-{spec.run_id[-8:]}-"))
+        stage_dir = self._create_stage_dir(spec)
         proc: SandboxProcess | None = None
         acc = UsageAccumulator()
         spec.log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -242,8 +249,12 @@ class HarnessWorker:
                 self._scrubber.register_secret(sec_key, secret_val)
                 ephemeral_ids.append(sec_key)
             self._stage_invocation_files(stage_dir, inv)
+            mount_pair = ((stage_dir, guest.config_dir),) if guest.config_dir else ()
             extra_ro: tuple[tuple[pathlib.Path, str], ...] = (
-                ((stage_dir, guest.config_dir),) if guest.config_dir else ()
+                () if inv.writable_config_dir else mount_pair
+            )
+            extra_rw: tuple[tuple[pathlib.Path, str], ...] = (
+                mount_pair if inv.writable_config_dir else ()
             )
             proc = await self._sandbox.spawn_worker(
                 SandboxLaunchSpec(
@@ -256,6 +267,7 @@ class HarnessWorker:
                     company_clone_dir=spec.company_clone_dir,
                     company_clone_writable=spec.writable and spec.company_clone_dir is not None,
                     extra_ro_mounts=extra_ro,
+                    extra_rw_mounts=extra_rw,
                 )
             )
             with self._lock:
@@ -305,7 +317,7 @@ class HarnessWorker:
                     await proc.cleanup()
             for sec_key in ephemeral_ids:
                 self._scrubber.revoke_secret(sec_key)
-            shutil.rmtree(stage_dir, ignore_errors=True)
+            rmtree_nofollow_force(stage_dir)
 
     async def _execute_with_timeout(
         self,

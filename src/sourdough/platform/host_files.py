@@ -190,9 +190,30 @@ _WRITE_NOFOLLOW_FLAGS: Final[int] = (
 )
 
 
+def _open_dir_writable_nofollow(parent_fd: int, name: str) -> int:
+    try:
+        fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+    except PermissionError:
+        st_res = os.lstat(name, dir_fd=parent_fd)
+        if not stat.S_ISDIR(st_res.st_mode):
+            raise
+        try:
+            os.chmod(name, 0o700, dir_fd=parent_fd, follow_symlinks=False)
+        except NotImplementedError:
+            os.chmod(name, 0o700, dir_fd=parent_fd)
+        except OSError as exc:
+            if exc.errno not in {errno.EOPNOTSUPP, errno.ENOTSUP}:
+                raise
+            os.chmod(name, 0o700, dir_fd=parent_fd)
+        fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+    with contextlib.suppress(OSError):
+        os.fchmod(fd, 0o700)
+    return fd
+
+
 def _rmtree_dir_fd_nofollow(parent_fd: int, name: str) -> None:
     """Iteratively remove directory `name` under `parent_fd` without following symlinks."""
-    sub_fd = os.open(name, _DIR_FLAGS, dir_fd=parent_fd)
+    sub_fd = _open_dir_writable_nofollow(parent_fd, name)
     try:
         with os.scandir(sub_fd) as it:
             sub_names = [e.name for e in it]
@@ -212,7 +233,7 @@ def _rmtree_dir_fd_nofollow(parent_fd: int, name: str) -> None:
             child = names[idx]
             st_res = os.lstat(child, dir_fd=cur_fd)
             if stat.S_ISDIR(st_res.st_mode):
-                child_fd = os.open(child, _DIR_FLAGS, dir_fd=cur_fd)
+                child_fd = _open_dir_writable_nofollow(cur_fd, child)
                 try:
                     with os.scandir(child_fd) as cit:
                         child_names = [e.name for e in cit]
@@ -225,6 +246,25 @@ def _rmtree_dir_fd_nofollow(parent_fd: int, name: str) -> None:
     finally:
         for leftover_fd, _, _, _, _ in stack:
             os.close(leftover_fd)
+
+
+def rmtree_nofollow_force(path: pathlib.Path) -> None:
+    """Remove file, symlink, or directory tree via `dir_fd` + `O_NOFOLLOW`, fixing `0000`/`0500`."""
+    if not path.name or path.name in {".", ".."}:
+        return
+    try:
+        parent_fd = os.open(str(path.parent.resolve()), _DIR_FLAGS)
+    except OSError:
+        return
+    try:
+        with contextlib.suppress(OSError):
+            st_res = os.lstat(path.name, dir_fd=parent_fd)
+            if stat.S_ISDIR(st_res.st_mode):
+                _rmtree_dir_fd_nofollow(parent_fd, path.name)
+            else:
+                os.unlink(path.name, dir_fd=parent_fd)
+    finally:
+        os.close(parent_fd)
 
 
 def _open_or_create_subdir_nofollow(
