@@ -51,8 +51,11 @@ BANNED_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 FORBIDDEN_DRIFT_FK_RE = re.compile(
-    r"`(org_id|tenant_id|employee_id|work_item_id|approval_id|decision_id|run_id)`"
+    r"`(org_id|tenant_id|employee_id|work_item_id|approval_id|decision_id"
+    r"|task_id|session_id|sourdough_spawn_task|waiting_children|blocked_proposal|is_oci)`"
 )
+
+RETIRED_CONCEPT_DRIFT_RE = re.compile(r"\b(?:Merge\s+Gate|workspace\.git)\b")
 
 STALE_PORT_DRIFT_RE = re.compile(
     r"\b(?:AuthProvider|HarnessProvider|StateStore|EventBus|SessionRunner"
@@ -306,8 +309,17 @@ def _check_doc_content(path: Path, rel: str, text: str) -> list[str]:
                 rel,
                 text,
                 FORBIDDEN_DRIFT_FK_RE,
-                "forbidden drift FK identifier {token} "
+                "forbidden drift identifier {token} "
                 "(use canonical names from docs/architecture/glossary.md).",
+            )
+        )
+        problems.extend(
+            _find_pattern_matches(
+                rel,
+                text,
+                RETIRED_CONCEPT_DRIFT_RE,
+                "retired stale concept {repr_token} "
+                "(use Verification Gate / company.git from docs/architecture/glossary.md).",
             )
         )
 

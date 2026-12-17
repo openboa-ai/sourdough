@@ -1,19 +1,18 @@
-"""Typed domain exception hierarchy mapped deterministically to HTTP status codes."""
+"""Typed domain error hierarchy mapped cleanly to HTTP and MCP error envelopes."""
 
 from __future__ import annotations
 
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from pydantic import ValidationError as PydanticValidationError
-
 
 class SourdoughError(Exception):
-    """Base typed exception carrying stable machine code, message, and HTTP status."""
+    """Base error carrying machine-readable code, HTTP status, and structured detail."""
 
-    http_status: int = 500
+    status_code: int = 500
 
     def __init__(
         self,
@@ -21,18 +20,15 @@ class SourdoughError(Exception):
         message: str,
         *,
         detail: Mapping[str, object] | None = None,
-        http_status: int | None = None,
     ) -> None:
-        """Initialize domain error with stable machine `code` and optional structured `detail`."""
+        """Create a structured Sourdough error."""
         super().__init__(message)
         self.code = code
         self.message = message
-        self.detail: dict[str, object] = dict(detail) if detail is not None else {}
-        if http_status is not None:
-            self.http_status = http_status
+        self.detail: Mapping[str, object] = MappingProxyType(dict(detail or {}))
 
     def to_envelope(self) -> dict[str, object]:
-        """Serialize error into the canonical `/api/v1` error JSON envelope."""
+        """Serialize into the canonical `/api/v1` error envelope."""
         return {
             "error": {
                 "code": self.code,
@@ -43,85 +39,62 @@ class SourdoughError(Exception):
 
 
 class ValidationError(SourdoughError):
-    """Invalid request payload, domain field, or policy configuration (`422`)."""
+    """Input or boundary validation rejection (HTTP 422)."""
 
-    http_status = 422
+    status_code = 422
 
 
-class AuthError(SourdoughError):
-    """Missing, invalid, or revoked bearer authentication (`401`)."""
+class UnauthorizedError(SourdoughError):
+    """Authentication or webhook signature verification failure (HTTP 401)."""
 
-    http_status = 401
+    status_code = 401
 
 
 class ForbiddenError(SourdoughError):
-    """Authenticated caller lacks authority or host/origin check failed (`403`)."""
+    """Policy, scope, trust-boundary, or containment denial (HTTP 403)."""
 
-    http_status = 403
+    status_code = 403
 
 
 class NotFoundError(SourdoughError):
-    """Requested resource does not exist (`404`)."""
+    """Requested entity does not exist (HTTP 404)."""
 
-    http_status = 404
+    status_code = 404
 
 
 class ConflictError(SourdoughError):
-    """State transition, idempotency, or optimistic concurrency conflict (`409`)."""
+    """CAS, idempotency, ownership, or state-transition conflict (HTTP 409)."""
 
-    http_status = 409
+    status_code = 409
 
 
 class PausedError(ConflictError):
-    """Company is paused; mutating execution and dispatches fail closed (`409`)."""
+    """Mutation refused because the company is paused (HTTP 409)."""
 
-    http_status = 409
+    def __init__(self, message: str = "Company is currently paused.") -> None:
+        """Initialize with canonical `company_paused` error code."""
+        super().__init__("company_paused", message)
 
 
-class PolicyDeniedError(SourdoughError):
-    """Deterministic server policy or budget ceiling blocked an action (`403`)."""
+class BudgetExceededError(SourdoughError):
+    """Exact integer spend or financial budget ceiling reached (HTTP 429)."""
 
-    http_status = 403
+    status_code = 429
+
+
+class RateLimitError(SourdoughError):
+    """Commons quota, peer post cap, or trigger frequency ceiling reached (HTTP 429)."""
+
+    status_code = 429
+
+
+class ExternalGatewayError(SourdoughError):
+    """Upstream external connector, SSRF, or MCP gateway failure (HTTP 502)."""
+
+    status_code = 502
 
 
 class InvariantError(SourdoughError):
-    """Internal persistence, cryptographic, or containment integrity violation (`500`)."""
+    """Internal safety invariant or host runtime prerequisite failure (HTTP 500)."""
 
-    http_status = 500
-
-
-class PayloadTooLargeError(SourdoughError):
-    """Request or response payload exceeded a hard configured byte ceiling (`413`)."""
-
-    http_status = 413
-
-
-class BadGatewayError(SourdoughError):
-    """Upstream inference or external gateway transport failure (`502`)."""
-
-    http_status = 502
-
-
-class GatewayTimeoutError(SourdoughError):
-    """Upstream inference or external gateway timed out (`504`)."""
-
-    http_status = 504
-
-
-def format_pydantic_errors(exc: PydanticValidationError) -> str:
-    """Format Pydantic validation errors concisely without echoing raw caller input values."""
-    parts: list[str] = []
-    for err in exc.errors(include_url=False, include_input=False):
-        loc = ".".join(str(part) for part in err.get("loc", ()))
-        if err.get("type") == "union_tag_invalid":
-            ctx = err.get("ctx")
-            expected = ctx.get("expected_tags") if isinstance(ctx, dict) else None
-            msg = (
-                f"Expected one of: {expected}"
-                if isinstance(expected, str) and expected
-                else "Invalid discriminated union tag"
-            )
-        else:
-            msg = str(err.get("msg", "invalid"))
-        parts.append(f"{loc}: {msg}" if loc else msg)
-    return "; ".join(parts[:8]) or "validation failed"
+    status_code = 500

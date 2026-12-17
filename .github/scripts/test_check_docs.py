@@ -134,7 +134,8 @@ class CheckDocsTests(unittest.TestCase):
             root = Path(tmp)
             _scaffold_repo(root)
             (root / "docs" / "bad.md").write_text(
-                "# Bad\n\nStore `tenant_id`, `work_item_id`, and `decision_id`.\n",
+                "# Bad\n\nStore `tenant_id`, `work_item_id`, `decision_id`, "
+                "`task_id`, `session_id`, `is_oci`, Merge Gate, and workspace.git.\n",
                 encoding="utf-8",
             )
             (root / "docs" / "README.md").write_text(
@@ -143,10 +144,15 @@ class CheckDocsTests(unittest.TestCase):
                 encoding="utf-8",
             )
             issues = check_docs.check_repository_docs(root)
-            self.assertEqual(len(issues), 3)
+            self.assertEqual(len(issues), 8)
             self.assertTrue(any("`tenant_id`" in i for i in issues))
             self.assertTrue(any("`work_item_id`" in i for i in issues))
             self.assertTrue(any("`decision_id`" in i for i in issues))
+            self.assertTrue(any("`task_id`" in i for i in issues))
+            self.assertTrue(any("`session_id`" in i for i in issues))
+            self.assertTrue(any("`is_oci`" in i for i in issues))
+            self.assertTrue(any("Merge Gate" in i for i in issues))
+            self.assertTrue(any("workspace.git" in i for i in issues))
 
     def test_checks_storage_table_count_parity(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

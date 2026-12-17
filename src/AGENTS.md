@@ -50,7 +50,7 @@
 - **Zero Suppression Escape Hatches:** Fix root typing and lint defects directly; forbid inline `# noqa` and `# type: ignore` suppressions in production code (enforced in `pyproject.toml` and the AST fitness guard).
 - **Three Borrow-First Verification Layers:**
   1. **Unified Format, Lint, Strict Types & Dependency Hygiene (`pyproject.toml`):** Deterministic formatting, correctness/security/complexity/docstring/test linting, strict static type checking, locked dependency auditing, and declarative layer DAGs—with exact enabled rules and options defined solely in `pyproject.toml`.
-  2. **Self-Teaching AST Architecture Fitness Suite (`tests/unit/test_architecture.py`):** Enforces repository-owned structural invariants (layer DAG, pure-core determinism, zero `Any`/suppressions, zero mutable globals, exact numeric types, explicit timeouts and query bounds)—emitting `<file>:<line>: [Principle #N] <violation> -> HOW TO FIX: <repair>`.
+  2. **Self-Teaching AST Architecture Fitness Suite (`tests/architecture/test_architecture.py`):** Enforces repository-owned structural invariants (layer DAG, pure-core determinism, zero `Any`/suppressions, zero mutable globals, exact numeric types, explicit timeouts and query bounds)—emitting `<file>:<line>: [Principle #N] <violation> -> HOW TO FIX: <repair>`.
   3. **Public-Boundary & Property-Based Suites (`pytest`):** Verify normal, denied, boundary, concurrent, failure, and recovery paths against real substrates—never brittle mocks of private internals.
 <!-- coding:python:managed:end -->
 
@@ -64,5 +64,5 @@ This contract applies to all Python code under `src/`, `tests/`, `evals/`, and `
 python -m ruff format --check src tests evals scripts
 python -m ruff check src tests evals scripts
 python -m mypy --strict src tests evals scripts
-python -m pytest -q tests/unit/test_architecture.py
+python -m pytest -q tests/architecture/test_architecture.py
 ```

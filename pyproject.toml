@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "sourdough"
-version = "0.3.0"
+version = "0.4.0"
 description = "put the dough to work"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -13,10 +13,13 @@ dependencies = [
     "pydantic>=2.10,<3",
     "httpx>=0.28,<1",
     "uvicorn>=0.34,<1",
+    "sse-starlette>=2.2,<4",
     "cryptography>=48.0.1,<52",
     "PyYAML>=6.0,<7",
     "cronsim>=2.6,<3",
     "mcp>=1.30,<2",
+    "agent-client-protocol>=1.1,<2",
+    "genai-prices>=0.4,<1",
 ]
 
 [project.optional-dependencies]
@@ -26,6 +29,7 @@ dev = [
     "mypy>=1.14,<3",
     "pytest>=8.3,<10",
     "pytest-asyncio>=0.25,<2",
+    "hypothesis>=6.120,<7",
     "types-PyYAML>=6.0",
 ]
 
@@ -44,7 +48,6 @@ include = ["sourdough*"]
 sourdough = [
     "py.typed",
     "platform/*.sql",
-    "platform/*.json",
 ]
 
 [tool.ruff]
@@ -110,7 +113,19 @@ ignore = [
 ban-relative-imports = "all"
 
 [tool.ruff.lint.flake8-type-checking]
-runtime-evaluated-base-classes = ["pydantic.BaseModel", "sourdough.company.validators.StrictModel"]
+runtime-evaluated-base-classes = ["pydantic.BaseModel", "sourdough.api.schemas.StrictModel"]
+runtime-evaluated-decorators = [
+    "fastapi.FastAPI.get",
+    "fastapi.FastAPI.post",
+    "fastapi.FastAPI.put",
+    "fastapi.FastAPI.patch",
+    "fastapi.FastAPI.delete",
+    "fastapi.APIRouter.get",
+    "fastapi.APIRouter.post",
+    "fastapi.APIRouter.put",
+    "fastapi.APIRouter.patch",
+    "fastapi.APIRouter.delete",
+]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
@@ -122,6 +137,8 @@ max-complexity = 10
 max-branches = 12
 
 [tool.ruff.lint.per-file-ignores]
+"src/sourdough/api/*app*.py" = ["TC001"]
+"src/sourdough/api/routes_*.py" = ["TC001"]
 "tests/**/*.py" = ["SLF001", "S101", "ANN401", "FBT", "D101", "D102", "D103"]
 "evals/**/*.py" = ["S101", "BLE001", "FBT", "D101", "D102", "D103"]
 

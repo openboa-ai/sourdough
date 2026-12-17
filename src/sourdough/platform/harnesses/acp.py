@@ -1,0 +1,268 @@
+"""Universal Agent Client Protocol (`acp`) driver built on `agent-client-protocol` SDK."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import TYPE_CHECKING
+
+import acp
+from acp import schema
+
+from sourdough.domain.errors import ForbiddenError, ValidationError
+from sourdough.platform.harnesses.registry import HarnessInvocation
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from sourdough.domain.ports import SandboxProcess
+    from sourdough.domain.types import GuestPaths, WorkerRunSpec
+    from sourdough.platform.harnesses.usage import UsageAccumulator
+
+
+def _deny_host_callback(method: str) -> ForbiddenError:
+    return ForbiddenError(
+        "acp_host_callback_denied",
+        f"Host-side ACP callback {method!r} is forbidden; execute strictly inside sandbox.",
+    )
+
+
+class _HeadlessAcpClient:
+    """Fail-closed headless ACP Client denying host filesystem/terminal escape callbacks."""
+
+    def __init__(
+        self,
+        acc: UsageAccumulator,
+        on_log: Callable[[str], None],
+        *,
+        allow_sandbox_tools: bool = True,
+    ) -> None:
+        self._acc = acc
+        self._on_log = on_log
+        self._allow_sandbox_tools = allow_sandbox_tools
+        self._chunks: list[str] = []
+
+    def on_connect(self, conn: acp.Agent) -> None:
+        """Accept connection notification without holding mutable global state."""
+        _ = conn
+
+    async def session_update(
+        self,
+        session_id: str,
+        update: object,
+        **_kwargs: object,
+    ) -> None:
+        """Record streamed ACP message chunks and usage notifications losslessly."""
+        _ = session_id
+        if isinstance(update, schema.AgentMessageChunk):
+            content = update.content
+            if isinstance(content, schema.TextContentBlock) and content.text:
+                self._chunks.append(content.text)
+                self._acc.last_summary = "".join(self._chunks).strip()[:2000]
+                self._on_log(content.text)
+        elif isinstance(update, schema.UsageUpdate):
+            used = getattr(update, "used", None)
+            if isinstance(used, int) and used > 0:
+                self._acc.set_totals(input_tokens=used)
+
+    async def request_permission(
+        self,
+        session_id: str,
+        tool_call: schema.ToolCallUpdate,
+        options: list[schema.PermissionOption],
+        **_kwargs: object,
+    ) -> schema.RequestPermissionResponse:
+        """Approve strictly inside-sandbox actions when permitted; deny host-level escapes."""
+        _ = (session_id, tool_call)
+        if self._allow_sandbox_tools:
+            for opt in options:
+                if opt.kind in {"allow_once", "allow_always"}:
+                    return schema.RequestPermissionResponse(
+                        outcome=schema.AllowedOutcome(option_id=opt.option_id)
+                    )
+        return schema.RequestPermissionResponse(outcome=schema.DeniedOutcome())
+
+    async def mcp_message(
+        self,
+        server_id: str,
+        request_id: str,
+        method: str,
+        params: dict[str, object] | None = None,
+        session_id: str | None = None,
+        tool_call_id: str | None = None,
+        **_kwargs: object,
+    ) -> schema.MessageMcpResponse:
+        """Deny client-bridged MCP messages (agents connect directly to Worker Plane `/mcp`)."""
+        _ = (server_id, request_id, method, params, session_id, tool_call_id)
+        raise _deny_host_callback("mcp_message")
+
+    async def write_text_file(
+        self, session_id: str, path: str, content: str, **_kwargs: object
+    ) -> schema.WriteTextFileResponse | None:
+        """Deny host filesystem writes."""
+        _ = (session_id, path, content)
+        raise _deny_host_callback("fs/write_text_file")
+
+    async def read_text_file(
+        self,
+        session_id: str,
+        path: str,
+        line: int | None = None,
+        limit: int | None = None,
+        **_kwargs: object,
+    ) -> schema.ReadTextFileResponse:
+        """Deny host filesystem reads."""
+        _ = (session_id, path, line, limit)
+        raise _deny_host_callback("fs/read_text_file")
+
+    async def create_terminal(
+        self,
+        session_id: str,
+        command: str,
+        args: list[str] | None = None,
+        env: list[schema.EnvVariable] | None = None,
+        cwd: str | None = None,
+        output_byte_limit: int | None = None,
+        **_kwargs: object,
+    ) -> schema.CreateTerminalResponse:
+        """Deny host terminal creation."""
+        _ = (session_id, command, args, env, cwd, output_byte_limit)
+        raise _deny_host_callback("terminal/create")
+
+    async def terminal_output(
+        self, session_id: str, terminal_id: str, **_kwargs: object
+    ) -> schema.TerminalOutputResponse:
+        """Deny host terminal output access."""
+        _ = (session_id, terminal_id)
+        raise _deny_host_callback("terminal/output")
+
+    async def release_terminal(
+        self, session_id: str, terminal_id: str, **_kwargs: object
+    ) -> schema.ReleaseTerminalResponse | None:
+        """Deny host terminal release."""
+        _ = (session_id, terminal_id)
+        raise _deny_host_callback("terminal/release")
+
+    async def wait_for_terminal_exit(
+        self, session_id: str, terminal_id: str, **_kwargs: object
+    ) -> schema.WaitForTerminalExitResponse:
+        """Deny host terminal wait."""
+        _ = (session_id, terminal_id)
+        raise _deny_host_callback("terminal/wait_for_exit")
+
+    async def kill_terminal(
+        self, session_id: str, terminal_id: str, **_kwargs: object
+    ) -> schema.KillTerminalResponse | None:
+        """Deny host terminal kill."""
+        _ = (session_id, terminal_id)
+        raise _deny_host_callback("terminal/kill")
+
+    async def create_elicitation(
+        self, message: str, mode: schema.ElicitationMode, **_kwargs: object
+    ) -> schema.CreateElicitationResponse:
+        """Deny interactive host elicitations (use `sourdough_request_decision` instead)."""
+        _ = (message, mode)
+        raise _deny_host_callback("elicitation/create")
+
+    async def complete_elicitation(self, elicitation_id: str, **_kwargs: object) -> None:
+        """Ignore elicitation completion notifications."""
+        _ = elicitation_id
+
+    async def auth_status_update(
+        self,
+        state: str,
+        accounts: list[schema.AuthAccount] | None = None,
+        **_kwargs: object,
+    ) -> None:
+        """Ignore auth status notifications."""
+        _ = (state, accounts)
+
+    async def ext_method(self, method: str, params: dict[str, object]) -> dict[str, object]:
+        """Deny unknown host extension methods."""
+        _ = params
+        raise _deny_host_callback(f"ext/{method}")
+
+    async def ext_notification(self, method: str, params: dict[str, object]) -> None:
+        """Ignore unknown extension notifications."""
+        _ = (method, params)
+
+
+class AcpHarnessDriver:
+    """Universal portable ACP driver launching any ACP-compatible binary inside the `Sandbox`."""
+
+    @property
+    def driver_id(self) -> str:
+        """Return `acp`."""
+        return "acp"
+
+    @property
+    def default_provider(self) -> str | None:
+        """Return None (provider depends on configured ACP agent binary)."""
+        return None
+
+    def prepare_invocation(
+        self,
+        spec: WorkerRunSpec,
+        guest_paths: GuestPaths,
+    ) -> HarnessInvocation:
+        """Read `command` argv from `harness_options` and prepare stdio ACP launch."""
+        _ = guest_paths
+        opts = dict(spec.harness_options)
+        raw_cmd = opts.get("command")
+        if (
+            not isinstance(raw_cmd, list)
+            or not raw_cmd
+            or not all(isinstance(part, str) and part.strip() for part in raw_cmd)
+        ):
+            raise ValidationError(
+                "invalid_acp_command",
+                "ACP harness requires harness_options['command'] as a non-empty list of strings.",
+            )
+        env_pairs: list[tuple[str, str]] = [
+            ("SOURDOUGH_MCP_TOKEN", spec.mcp_token),
+        ]
+        return HarnessInvocation(
+            command=tuple(str(p) for p in raw_cmd),
+            env=tuple(env_pairs),
+            use_acp_stdio=True,
+        )
+
+    def parse_output_line(self, line: str, acc: UsageAccumulator) -> None:
+        """ACP parses structured RPC notifications directly rather than raw stdout lines."""
+        _ = (line, acc)
+
+
+async def run_acp_session(
+    *,
+    proc: SandboxProcess,
+    spec: WorkerRunSpec,
+    guest_paths: GuestPaths,
+    acc: UsageAccumulator,
+    on_log: Callable[[str], None],
+) -> None:
+    """Drive one ACP JSON-RPC 2.0 session over the sandboxed process's stdio streams."""
+    if proc.stdin is None or proc.stdout is None:
+        raise ValidationError("acp_pipes_missing", "SandboxProcess missing stdin/stdout for ACP.")
+    client: acp.Client = _HeadlessAcpClient(acc, on_log)
+    conn = acp.connect_to_agent(client, proc.stdin, proc.stdout)
+    try:
+        await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+        mcp_url = f"{spec.worker_plane_url.rstrip('/')}/mcp"
+        mcp_server = schema.HttpMcpServer(
+            name="sourdough",
+            url=mcp_url,
+            headers=[schema.HttpHeader(name="Authorization", value=f"Bearer {spec.mcp_token}")],
+        )
+        new_sess = await conn.new_session(
+            cwd=guest_paths.work_dir,
+            mcp_servers=[mcp_server],
+        )
+        await conn.prompt(
+            session_id=new_sess.session_id,
+            prompt=[schema.TextContentBlock(text=spec.prompt)],
+        )
+    finally:
+        with_close = getattr(conn, "close", None)
+        if callable(with_close):
+            maybe = with_close()
+            if asyncio.iscoroutine(maybe):
+                await maybe

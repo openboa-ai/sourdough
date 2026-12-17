@@ -1,99 +1,92 @@
-"""Injected Clock protocol and fixed-width 27-char canonical UTC timestamp codec."""
+"""Deterministic UTC clock protocol and canonical 27-character ISO-8601 formatting."""
 
 from __future__ import annotations
 
+import datetime as dt
 import re
-from datetime import UTC, datetime, timedelta
 from typing import Final, Protocol
 
-_CANONICAL_TS_RE: Final[re.Pattern[str]] = re.compile(
-    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.[0-9]{6}Z\Z"
-)
-_RFC3339_RE: Final[re.Pattern[str]] = re.compile(
-    r"^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt ][0-9]{2}:[0-9]{2}:[0-9]{2}"
-    r"(?:\.[0-9]{1,6})?(?:[Zz]|[+-][0-9]{2}:[0-9]{2})\Z"
-)
-
-
-def _require_aware_utc(dt: datetime) -> datetime:
-    if dt.tzinfo is None or dt.utcoffset() is None:
-        raise ValueError("Naive datetime rejected; timezone-aware UTC datetime is required.")
-    return dt.astimezone(UTC)
+UTC_ISO_FORMAT: Final[str] = "%Y-%m-%dT%H:%M:%S.%fZ"
+_UTC_ISO_RE: Final[re.Pattern[str]] = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z\Z")
 
 
 class Clock(Protocol):
-    """Injected deterministic time source used across all domain and security logic."""
+    """Injected time source keeping pure core layers free of wall-clock reads."""
 
-    def now_utc(self) -> datetime:
-        """Return current timezone-aware UTC datetime."""
+    def now(self) -> dt.datetime:
+        """Return the current timezone-aware UTC datetime."""
 
 
 class SystemClock:
     """Production UTC wall-clock implementation."""
 
-    def now_utc(self) -> datetime:
+    def now(self) -> dt.datetime:
         """Return current UTC datetime."""
-        return datetime.now(tz=UTC)
+        return dt.datetime.now(dt.UTC)
 
 
-class FixedClock:
-    """Mutable deterministic clock for unit, contract, and longevity tests."""
+class FakeClock:
+    """Deterministic mutable clock for unit, property, and model-based tests."""
 
-    def __init__(self, initial: datetime | None = None) -> None:
-        """Initialize fixed clock at an explicit UTC instant."""
-        base = initial if initial is not None else datetime(2026, 1, 1, 0, 0, 0, tzinfo=UTC)
-        self._now = _require_aware_utc(base)
+    def __init__(self, initial: dt.datetime | None = None) -> None:
+        """Initialize the fake clock to a timezone-aware UTC timestamp."""
+        base = initial if initial is not None else dt.datetime(2026, 1, 1, 0, 0, 0, tzinfo=dt.UTC)
+        self._current = ensure_utc(base)
 
-    def now_utc(self) -> datetime:
-        """Return current deterministic UTC instant."""
-        return self._now
+    def now(self) -> dt.datetime:
+        """Return the current simulated UTC timestamp."""
+        return self._current
 
-    def advance(self, delta: timedelta) -> datetime:
-        """Advance UTC wall clock forward by non-negative `delta`."""
-        if delta < timedelta(0):
-            raise ValueError("FixedClock.advance requires a non-negative timedelta.")
-        self._now = self._now + delta
-        return self._now
+    def set(self, value: dt.datetime) -> None:
+        """Set the simulated UTC timestamp."""
+        self._current = ensure_utc(value)
 
-    def set(self, target: datetime) -> None:
-        """Set wall clock explicitly to a timezone-aware UTC instant."""
-        self._now = _require_aware_utc(target)
+    def advance(self, seconds: float) -> dt.datetime:
+        """Advance the clock forward by `seconds` and return the new UTC timestamp."""
+        self._current = self._current + dt.timedelta(seconds=seconds)
+        return self._current
 
 
-def format_utc(dt: datetime) -> str:
-    """Format a timezone-aware datetime into fixed-width 27-char UTC RFC 3339."""
-    return _require_aware_utc(dt).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+def ensure_utc(value: dt.datetime) -> dt.datetime:
+    """Validate timezone awareness and normalize `value` to UTC."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        raise ValueError("Naive datetime rejected; timezone-aware UTC datetime is required.")
+    return value.astimezone(dt.UTC)
 
 
-def now_utc_str(clock: Clock) -> str:
-    """Return canonical 27-char UTC timestamp string from `clock`."""
-    return format_utc(clock.now_utc())
+def format_utc(value: dt.datetime) -> str:
+    """Format a timezone-aware datetime into canonical 27-char UTC ISO-8601."""
+    return ensure_utc(value).strftime(UTC_ISO_FORMAT)
 
 
-def parse_utc(raw: str) -> datetime:
-    """Parse a strict ASCII RFC 3339 timestamp string into a timezone-aware UTC datetime."""
-    if not raw or _RFC3339_RE.fullmatch(raw) is None:
-        raise ValueError(f"Timestamp {raw!r} is not valid RFC 3339 with timezone offset.")
-    normalized = f"{raw[:-1]}Z" if raw.endswith("z") else raw
-    return _require_aware_utc(datetime.fromisoformat(normalized))
+def parse_utc(raw: str) -> dt.datetime:
+    """Parse an ISO-8601 UTC timestamp into a timezone-aware UTC datetime."""
+    if _UTC_ISO_RE.fullmatch(raw) is not None:
+        return dt.datetime.strptime(raw, UTC_ISO_FORMAT).replace(tzinfo=dt.UTC)
+    normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+    parsed = dt.datetime.fromisoformat(normalized)
+    return ensure_utc(parsed)
 
 
-def is_canonical_utc_str(raw: str) -> bool:
-    """Return True when `raw` is a valid 27-char canonical UTC timestamp."""
-    if len(raw) != 27 or _CANONICAL_TS_RE.fullmatch(raw) is None:
-        return False
-    try:
-        parse_utc(raw)
-    except ValueError:
-        return False
-    return True
+def utc_day_key(value: dt.datetime) -> str:
+    """Return canonical `YYYY-MM-DD` UTC day bucket."""
+    return ensure_utc(value).strftime("%Y-%m-%d")
 
 
-def utc_day_key(dt: datetime) -> str:
-    """Return canonical UTC `YYYY-MM-DD` daily budget window key."""
-    return _require_aware_utc(dt).strftime("%Y-%m-%d")
+def utc_month_key(value: dt.datetime) -> str:
+    """Return canonical `YYYY-MM` UTC month bucket."""
+    return ensure_utc(value).strftime("%Y-%m")
 
 
-def utc_month_key(dt: datetime) -> str:
-    """Return canonical UTC `YYYY-MM` monthly budget window key."""
-    return _require_aware_utc(dt).strftime("%Y-%m")
+def utc_hour_key(value: dt.datetime) -> str:
+    """Return canonical `YYYY-MM-DDTHH` UTC hour bucket."""
+    return ensure_utc(value).strftime("%Y-%m-%dT%H")
+
+
+def utc_window_key(value: dt.datetime, window_seconds: int) -> str:
+    """Return deterministic epoch-aligned window bucket key for `window_seconds`."""
+    if window_seconds <= 0:
+        raise ValueError("window_seconds must be positive.")
+    epoch_sec = int(ensure_utc(value).timestamp())
+    bucket_start = (epoch_sec // window_seconds) * window_seconds
+    return f"w{window_seconds}:{bucket_start}"

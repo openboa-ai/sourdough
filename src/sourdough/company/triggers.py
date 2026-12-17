@@ -1,561 +1,400 @@
-"""L2 `$0`-idle Trigger CRUD, cron progression, precheck execution, and circuit breaker."""
+"""`$0`-idle `Trigger` engine (`cron` via `cronsim`, `timer`, `signal`, air-gapped prechecks)."""
 
 from __future__ import annotations
 
-import asyncio
+import datetime as dt
 import json
-import threading
-from datetime import UTC, datetime
+import logging
+import pathlib
+import shutil
+import tempfile
 from typing import TYPE_CHECKING, Final
 
 from cronsim import CronSim, CronSimError
-from pydantic import ValidationError as PydanticValidationError
 
-from sourdough.company import validators as v
-from sourdough.company.session_ops import remove_path_sync
-from sourdough.company.tasks import coerce_task_mode, insert_task_tx
-from sourdough.company.validators import (
-    TriggerTaskTemplate,
-    await_shielded,
-    policy_from_mapping,
-    require_row,
-    validate_page_bounds,
-    validate_precheck_cmd,
+from sourdough.company.runtime import (
+    CompanyRuntime,
+    assert_company_active,
+    get_company_required,
+    row_to_trigger,
+    write_audit,
 )
-from sourdough.domain.clock import format_utc, is_canonical_utc_str, parse_utc
+from sourdough.company.work import create_work, record_finding
+from sourdough.company.workspaces import get_workspace_by_slug
+from sourdough.domain.clock import format_utc
 from sourdough.domain.errors import (
     ConflictError,
+    ForbiddenError,
+    InvariantError,
     NotFoundError,
-    SourdoughError,
     ValidationError,
-    format_pydantic_errors,
 )
-from sourdough.platform.db import DatabaseError
+from sourdough.domain.ids import new_id
+from sourdough.platform.git_cli import clone_standalone, resolve_ref_sha
 
 if TYPE_CHECKING:
-    import pathlib
     from collections.abc import Mapping, Sequence
 
-    from sourdough.company.company import CompanyService
-    from sourdough.domain.ports import SandboxProvider
-    from sourdough.domain.types import ActorType, CompanyPolicy, TriggerKind
-    from sourdough.platform.db import SqlTx
+    from sourdough.domain.types import ActorType, TriggerKind, TriggerRecord, WorkPriority
 
-TRIGGER_CIRCUIT_THRESHOLD: Final[int] = 3
-_PRECHECK_TIMEOUT_SECONDS: Final[int] = 30
+TRIGGER_CIRCUIT_BREAKER_THRESHOLD: Final[int] = 3
 
 
-def compute_next_cron_utc(expr: str, after_utc: datetime) -> datetime:
-    """Compute the earliest strictly-future UTC timestamp matching 5-field Vixie cron `expr`."""
-    clean = expr.strip()
-    if not clean or len(clean) > 256 or len(clean.split()) != 5:
-        raise ValidationError("invalid_schedule", f"Expected 5-field cron expression: {expr!r}")
-    anchor = after_utc.astimezone(UTC).replace(second=0, microsecond=0)
+def compute_next_fire_at(
+    *,
+    kind: TriggerKind,
+    schedule_expr: str | None,
+    base_time: dt.datetime,
+    min_interval_seconds: int,
+) -> str | None:
+    """Calculate next UTC firing timestamp for `cron` or `timer` triggers."""
+    if kind == "signal":
+        return None
+    if not schedule_expr or not schedule_expr.strip():
+        raise ValidationError(
+            "missing_schedule_expr", f"Trigger kind={kind!r} needs schedule_expr."
+        )
+    expr = schedule_expr.strip()
+    if kind == "timer":
+        try:
+            seconds = int(expr)
+        except ValueError as exc:
+            raise ValidationError(
+                "invalid_timer_seconds", "Timer schedule_expr must be integer seconds."
+            ) from exc
+        if seconds < min_interval_seconds:
+            raise ValidationError(
+                "trigger_interval_too_short",
+                f"Timer interval {seconds}s below policy minimum {min_interval_seconds}s.",
+            )
+        return format_utc(base_time + dt.timedelta(seconds=seconds))
     try:
-        return next(CronSim(clean, anchor)).astimezone(UTC)
+        it = CronSim(expr, base_time)
+        first = next(it)
+        second = next(it)
     except (CronSimError, StopIteration) as exc:
         raise ValidationError(
-            "invalid_schedule", f"Cron expression never matches: {expr!r}"
+            "invalid_cron_expr", f"Invalid cron expression {expr!r}: {exc}"
         ) from exc
+    if (second - first).total_seconds() < min_interval_seconds:
+        raise ValidationError(
+            "trigger_interval_too_short",
+            f"Cron interval shorter than policy minimum {min_interval_seconds}s.",
+        )
+    return format_utc(first)
 
 
-def _check_trigger_agent_capacity(
-    tx: SqlTx,
-    agent_id: str,
-    policy: CompanyPolicy,
-    actor_type: ActorType,
-    pre: list[str] | None,
-) -> None:
-    agent = tx.fetchone("SELECT status FROM agents WHERE agent_id = ?", (agent_id,))
-    if agent is None:
-        raise NotFoundError("agent_not_found", f"Agent not found: {agent_id}")
-    if agent["status"] != "active":
-        raise ConflictError("agent_not_active", "Cannot attach trigger to inactive agent.")
-    cnt = tx.fetch_int(
-        "SELECT COUNT(*) FROM triggers WHERE agent_id = ? AND enabled = 1", (agent_id,)
-    )
-    if cnt >= policy.max_triggers_per_agent:
-        raise ConflictError("trigger_limit_reached", "Agent reached max_triggers_per_agent.")
-    if pre is not None and actor_type == "agent" and not policy.allow_agent_precheck_cmds:
-        raise ValidationError("precheck_forbidden", "Agents cannot set precheck_cmd.")
+def _validate_work_template(raw: Mapping[str, object] | None) -> dict[str, object]:
+    """Validate trigger `work_template` fields at creation so firing cannot crash the scheduler."""
+    tpl = dict(raw or {})
+    if "priority" in tpl:
+        prio = tpl["priority"]
+        if not isinstance(prio, int) or isinstance(prio, bool) or prio not in (1, 2, 3):
+            raise ValidationError(
+                "invalid_work_template",
+                "work_template.priority must be integer 1, 2, or 3.",
+            )
+    for key in ("title", "instructions", "workspace_slug", "partition_key", "claim_key"):
+        if key in tpl:
+            val = tpl[key]
+            if not isinstance(val, str) or not val.strip():
+                raise ValidationError(
+                    "invalid_work_template",
+                    f"work_template.{key} must be a non-empty string.",
+                )
+    return tpl
 
 
 def create_trigger(
-    company: CompanyService,
+    rt: CompanyRuntime,
     *,
-    agent_id: str,
     kind: TriggerKind,
-    schedule_expr: str,
-    task_template: Mapping[str, object],
-    next_fire_at: str,
+    agent_id: str | None = None,
+    schedule_expr: str | None = None,
+    connector_slug: str | None = None,
+    signal_filter: Mapping[str, object] | None = None,
     precheck_cmd: Sequence[str] | None = None,
+    work_template: Mapping[str, object] | None = None,
     actor_type: ActorType = "founder",
     actor_id: str = "founder",
-) -> dict[str, object]:
-    """Create one validated `$0`-idle cron/timer trigger enforcing policy caps."""
-    if kind not in v.VALID_TRIGGER_KINDS:
-        raise ValidationError("invalid_trigger", f"Unsupported trigger kind: {kind!r}")
-    clean_expr = schedule_expr.strip()
-    if not clean_expr or not is_canonical_utc_str(next_fire_at):
-        raise ValidationError("invalid_trigger", "Valid schedule_expr and UTC next_fire_at req.")
-    clean_pre = validate_precheck_cmd(precheck_cmd)
-    try:
-        validated_tpl = TriggerTaskTemplate.model_validate(dict(task_template))
-    except PydanticValidationError as exc:
-        raise ValidationError("invalid_trigger", format_pydantic_errors(exc)) from exc
-    scrubbed_tpl = v.scrub_json_value(company.scrubber, validated_tpl.model_dump(exclude_none=True))
-    now_dt, trigger_id = company.clock.now_utc(), company.ids.new_id("trigger")
-    now = format_utc(now_dt)
-    with company.db.write_tx() as tx:
-        if actor_type == "agent":
-            _, policy = company.require_active_company(tx)
-        else:
-            policy = policy_from_mapping(
-                json.loads(str(company.require_company_row(tx)["policy_json"]))
+) -> TriggerRecord:
+    """Register a `$0`-idle trigger enforcing per-agent caps and precheck policy."""
+    validated_tpl = _validate_work_template(work_template)
+    now = rt.now_iso()
+    tid = new_id("trigger")
+    with rt.db.write_tx() as tx:
+        company = get_company_required(rt, tx=tx)
+        if precheck_cmd and actor_type == "agent" and not company.policy.allow_agent_prechecks:
+            raise ForbiddenError(
+                "agent_precheck_forbidden",
+                "Policy forbids agent-registered precheck commands.",
             )
-        if kind == "cron":
-            v.validate_cron_min_interval(clean_expr, policy.min_trigger_interval_seconds)
-        else:
-            v.validate_timer_schedule(
-                clean_expr, next_fire_at, now_dt, policy.min_trigger_interval_seconds
+        if agent_id is not None:
+            cnt_row = tx.fetchone(
+                "SELECT COUNT(*) AS cnt FROM triggers WHERE agent_id = ? AND enabled = 1",
+                (agent_id,),
             )
-        _check_trigger_agent_capacity(tx, agent_id, policy, actor_type, clean_pre)
-        pre_json = json.dumps(clean_pre) if clean_pre is not None else None
-        tpl_json = json.dumps(scrubbed_tpl, sort_keys=True)
-        t_params = (
-            trigger_id,
-            agent_id,
-            kind,
-            clean_expr,
-            pre_json,
-            tpl_json,
-            next_fire_at,
-            now,
-            now,
+            if int(cnt_row["cnt"] if cnt_row else 0) >= company.policy.max_triggers_per_agent:
+                raise ForbiddenError(
+                    "trigger_cap_reached",
+                    f"Agent trigger cap ({company.policy.max_triggers_per_agent}) reached.",
+                )
+        connector_id: str | None = None
+        if kind == "signal":
+            if not connector_slug:
+                raise ValidationError(
+                    "missing_connector_slug", "Signal trigger requires connector_slug."
+                )
+            c_row = tx.fetchone(
+                "SELECT connector_id FROM connectors WHERE slug = ?", (connector_slug,)
+            )
+            if c_row is None:
+                raise NotFoundError(
+                    "connector_not_found", f"Connector {connector_slug!r} not found."
+                )
+            connector_id = str(c_row["connector_id"])
+        next_fire = compute_next_fire_at(
+            kind=kind,
+            schedule_expr=schedule_expr,
+            base_time=rt.clock.now(),
+            min_interval_seconds=company.policy.min_trigger_interval_seconds,
         )
         tx.execute(
-            "INSERT INTO triggers (trigger_id, agent_id, kind, schedule_expr, "
-            "precheck_cmd_json, task_template_json, enabled, next_fire_at, last_fired_at, "
-            "consecutive_failures, created_at, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, 1, ?, NULL, 0, ?, ?)",
-            t_params,
+            """
+            INSERT INTO triggers (
+              trigger_id, agent_id, kind, schedule_expr, connector_id, signal_filter_json,
+              precheck_cmd_json, work_template_json, enabled, next_fire_at,
+              consecutive_failures, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, 0, ?, ?)
+            """,
+            (
+                tid,
+                agent_id,
+                kind,
+                schedule_expr,
+                connector_id,
+                json.dumps(dict(signal_filter)) if signal_filter is not None else None,
+                json.dumps(list(precheck_cmd)) if precheck_cmd else None,
+                json.dumps(validated_tpl),
+                next_fire,
+                now,
+                now,
+            ),
         )
-        company.record_audit(
+        write_audit(
+            rt,
             tx,
             actor_type=actor_type,
             actor_id=actor_id,
             event_type="trigger.created",
             resource_type="trigger",
-            resource_id=trigger_id,
-            detail={"agent_id": agent_id, "kind": kind, "schedule_expr": clean_expr},
+            resource_id=tid,
+            detail={"kind": kind, "next_fire_at": next_fire},
         )
-        created = tx.fetchone("SELECT * FROM triggers WHERE trigger_id = ?", (trigger_id,))
-    return require_row(created, "trigger")
+        row = tx.fetchone("SELECT * FROM triggers WHERE trigger_id = ?", (tid,))
+    if row is None:
+        raise InvariantError("trigger_missing", "Inserted trigger missing.")
+    return row_to_trigger(dict(row))
 
 
-def list_triggers(
-    company: CompanyService, *, limit: int = 100, offset: int = 0
-) -> dict[str, object]:
-    """List triggers ordered chronologically with bounded pagination."""
-    lim, off = validate_page_bounds(limit, offset)
-    with company.db.read_tx() as tx:
-        rows, trunc = tx.fetch_bounded(
-            "SELECT * FROM triggers ORDER BY created_at ASC, trigger_id ASC LIMIT ? OFFSET ?",
-            (lim + 1, off),
-            limit=lim,
-        )
-    return {"triggers": rows, "truncated": trunc, "limit": lim, "offset": off}
-
-
-def patch_trigger(
-    company: CompanyService,
-    *,
+def update_trigger(
+    rt: CompanyRuntime,
     trigger_id: str,
-    enabled: bool | None,
-    reset_failures: bool,
-) -> dict[str, object]:
-    """Enable/disable a trigger or reset its circuit-breaker counter with audit logging."""
-    if enabled is None and not reset_failures:
-        raise ValidationError("invalid_patch", "Provide 'enabled' or 'reset_failures'.")
-    now_dt = company.clock.now_utc()
-    now = format_utc(now_dt)
-    with company.db.write_tx() as tx:
-        comp = company.require_company_row(tx)
-        policy = policy_from_mapping(json.loads(str(comp["policy_json"])))
+    *,
+    enabled: bool | None = None,
+) -> TriggerRecord:
+    """Enable/disable a trigger (re-enabling resets `consecutive_failures`)."""
+    now = rt.now_iso()
+    with rt.db.write_tx() as tx:
         row = tx.fetchone("SELECT * FROM triggers WHERE trigger_id = ?", (trigger_id,))
         if row is None:
-            raise NotFoundError("trigger_not_found", f"Trigger not found: {trigger_id}")
-        was_en = int(str(row["enabled"])) == 1
-        new_en = (1 if enabled else 0) if enabled is not None else int(str(row["enabled"]))
-        raw_next = row["next_fire_at"]
-        next_fire: str | None = str(raw_next) if raw_next is not None else None
-        if not was_en and new_en == 1:
-            next_fire = _validate_trigger_reenable_tx(
-                tx,
-                row=row,
-                next_fire=next_fire,
-                now_dt=now_dt,
-                max_triggers=policy.max_triggers_per_agent,
-            )
-        new_fails = 0 if reset_failures else int(str(row["consecutive_failures"]))
-        updated = tx.returning_one(
-            "UPDATE triggers SET enabled = ?, consecutive_failures = ?, next_fire_at = ?, "
-            "updated_at = ? WHERE trigger_id = ? RETURNING *",
-            (new_en, new_fails, next_fire, now, trigger_id),
-        )
-        company.record_audit(
-            tx,
-            actor_type="founder",
-            actor_id="founder",
-            event_type="trigger.updated",
-            resource_type="trigger",
-            resource_id=trigger_id,
-            detail={"enabled": bool(new_en), "consecutive_failures": new_fails},
-        )
-    return require_row(updated, "trigger")
-
-
-def _validate_trigger_reenable_tx(
-    tx: SqlTx,
-    *,
-    row: dict[str, object],
-    next_fire: str | None,
-    now_dt: datetime,
-    max_triggers: int,
-) -> str | None:
-    ag = tx.fetchone("SELECT status FROM agents WHERE agent_id = ?", (str(row["agent_id"]),))
-    if ag is None or str(ag["status"]) != "active":
-        raise ConflictError("agent_not_active", "Cannot enable trigger for inactive agent.")
-    cnt = tx.fetch_int(
-        "SELECT COUNT(*) FROM triggers WHERE agent_id = ? AND enabled = 1",
-        (str(row["agent_id"]),),
-    )
-    if cnt >= max_triggers:
-        raise ConflictError("trigger_limit_reached", "Agent trigger limit reached.")
-    if str(row["kind"]) == "timer":
-        if next_fire is None or parse_utc(next_fire) <= now_dt:
-            raise ConflictError("trigger_expired", "Cannot re-enable expired timer.")
-        return next_fire
-    if next_fire is None or parse_utc(next_fire) <= now_dt:
-        return format_utc(compute_next_cron_utc(str(row["schedule_expr"]), now_dt))
-    return next_fire
-
-
-def record_trigger_failure_tx(
-    company: CompanyService, tx: SqlTx, *, trigger_id: str, reason: str, now: str
-) -> None:
-    """Increment trigger consecutive failures and trip the circuit breaker at threshold."""
-    row = tx.fetchone(
-        "SELECT consecutive_failures FROM triggers WHERE trigger_id = ?", (trigger_id,)
-    )
-    if row is None:
-        return
-    fails = int(str(row["consecutive_failures"])) + 1
-    disable = 1 if fails >= TRIGGER_CIRCUIT_THRESHOLD else 0
-    tx.execute(
-        "UPDATE triggers SET consecutive_failures = ?, enabled = CASE WHEN ? = 1 THEN 0 "
-        "ELSE enabled END, updated_at = ? WHERE trigger_id = ?",
-        (fails, disable, now, trigger_id),
-    )
-    if disable:
-        company.record_finding_tx(
-            tx,
-            dedup_key=f"trigger_circuit:{trigger_id}",
-            severity="warning",
-            title=f"Trigger {trigger_id} circuit breaker tripped",
-            summary=f"Disabled after {fails} consecutive failures: {reason}",
-            update_if_exists=False,
-        )
-
-
-class TriggerEvaluator:
-    """`$0`-idle cron/timer trigger evaluator with overlap skip and air-gapped pre-checks."""
-
-    def __init__(self, *, company: CompanyService, sandbox: SandboxProvider) -> None:
-        """Bind `CompanyService` and air-gapped `SandboxProvider`."""
-        self._company = company
-        self._sandbox = sandbox
-        self._lock = threading.RLock()
-        self._active_prechecks: set[asyncio.Task[str]] = set()
-
-    async def cancel_all_prechecks(self) -> None:
-        """Cancel and await all running air-gapped precheck subprocesses (`0ms` Pause)."""
-        with self._lock:
-            tasks = list(self._active_prechecks)
-        for task in tasks:
-            task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-
-    async def _run_precheck_inner(self, trigger_id: str, precheck_cmd: list[str]) -> str:
-        snap_id = f"precheck-{trigger_id}-{self._company.ids.new_id('session')[-8:]}"
-        snap_dir: pathlib.Path | None = None
-        try:
-            head_sha = await asyncio.to_thread(self._company.git_ws.main_sha)
-            try:
-                cloned_dir, cancelled = await await_shielded(
-                    asyncio.to_thread(
-                        self._company.git_ws.prepare_worker_clone,
-                        snap_id,
-                        mode="review",
-                        ref_sha=head_sha,
-                    )
-                )
-            except SourdoughError, OSError:
-                cur = asyncio.current_task()
-                if cur is not None and cur.cancelling() > 0:
-                    raise asyncio.CancelledError from None
-                return "error"
-            snap_dir = cloned_dir
-            if cancelled:
-                raise asyncio.CancelledError
-            res = await self._sandbox.run_airgapped_command(
-                work_dir=cloned_dir,
-                command=precheck_cmd,
-                timeout_seconds=_PRECHECK_TIMEOUT_SECONDS,
-            )
-        except SourdoughError, OSError:
-            return "error"
-        else:
-            if res.timed_out:
-                return "error"
-            return "ok" if res.exit_code == 0 else "skip"
-        finally:
-            if snap_dir is not None:
-                await await_shielded(asyncio.to_thread(remove_path_sync, snap_dir))
-
-    async def _run_precheck(self, trigger_id: str, precheck_cmd: list[str]) -> str:
-        task = asyncio.create_task(self._run_precheck_inner(trigger_id, precheck_cmd))
-        with self._lock:
-            self._active_prechecks.add(task)
-        try:
-            return await task
-        except asyncio.CancelledError:
-            cur = asyncio.current_task()
-            if cur is None or cur.cancelling() == 0:
-                return "cancelled"
-            raise
-        finally:
-            with self._lock:
-                self._active_prechecks.discard(task)
-
-    async def tick(self) -> int:
-        """Evaluate all due triggers across keyset pages for active agents when company active."""
-        now_dt = self._company.clock.now_utc()
-        now = format_utc(now_dt)
-        fired = 0
-        cursor_fire = ""
-        cursor_id = ""
-        while True:
-            with self._company.db.read_tx() as tx:
-                comp = tx.fetchone("SELECT status FROM company WHERE singleton_slot = 1")
-                if comp is None or comp["status"] != "active":
-                    return fired
-                due, trunc = tx.fetch_bounded(
-                    "SELECT t.* FROM triggers t JOIN agents a ON a.agent_id = t.agent_id "
-                    "WHERE t.enabled = 1 AND a.status = 'active' AND t.next_fire_at <= ? "
-                    "AND (t.next_fire_at > ? OR (t.next_fire_at = ? AND t.trigger_id > ?)) "
-                    "ORDER BY t.next_fire_at ASC, t.trigger_id ASC",
-                    (now, cursor_fire, cursor_fire, cursor_id),
-                    limit=50,
-                )
-            if not due:
-                return fired
-            for trig in due:
-                with self._company.db.read_tx() as tx:
-                    comp_now = tx.fetchone("SELECT status FROM company WHERE singleton_slot = 1")
-                    if comp_now is None or comp_now["status"] != "active":
-                        return fired
-                cursor_fire = str(trig["next_fire_at"])
-                cursor_id = str(trig["trigger_id"])
-                try:
-                    if await self._evaluate_one(trig, now_dt=now_dt, now=now):
-                        fired += 1
-                except (
-                    SourdoughError,
-                    DatabaseError,
-                    ValueError,
-                    OSError,
-                    json.JSONDecodeError,
-                ) as exc:
-                    self._record_corrupt_trigger_failure(cursor_id, str(exc), now)
-            if not trunc:
-                return fired
-
-    def _record_corrupt_trigger_failure(self, trigger_id: str, detail: str, now: str) -> None:
-        safe = self._company.scrubber.scrub_text(detail)[:200]
-        with self._company.db.write_tx() as tx:
-            record_trigger_failure_tx(
-                self._company,
-                tx,
-                trigger_id=trigger_id,
-                reason=f"Invalid trigger configuration: {safe}",
-                now=now,
-            )
-
-    def _enqueue_from_trigger_tx(
-        self,
-        tx: SqlTx,
-        *,
-        trig: dict[str, object],
-        next_fire: str,
-        new_enabled: int,
-        precheck_status: str,
-        main_sha: str | None,
-        now: str,
-    ) -> str | None:
-        tid = str(trig["trigger_id"])
-        aid = str(trig["agent_id"])
-        comp = tx.fetchone("SELECT status FROM company WHERE singleton_slot = 1")
-        ag = tx.fetchone("SELECT status FROM agents WHERE agent_id = ?", (aid,))
-        if comp is None or comp["status"] != "active" or ag is None or ag["status"] != "active":
-            return None
-        cur_row = tx.fetchone(
-            "SELECT enabled, next_fire_at FROM triggers WHERE trigger_id = ?", (tid,)
-        )
-        if (
-            cur_row is None
-            or int(str(cur_row["enabled"])) != 1
-            or str(cur_row["next_fire_at"]) > now
-        ):
-            return None
-        if precheck_status in {"overlap_skip", "error"}:
-            tx.execute(
-                "UPDATE triggers SET next_fire_at = ?, enabled = ?, updated_at = ? "
-                "WHERE trigger_id = ?",
-                (next_fire, new_enabled, now, tid),
-            )
-            if precheck_status == "error":
-                record_trigger_failure_tx(
-                    self._company,
-                    tx,
-                    trigger_id=tid,
-                    reason="Precheck command timed out or errored.",
-                    now=now,
-                )
-            return None
-        open_cnt = tx.fetch_int(
-            "SELECT COUNT(*) FROM tasks WHERE trigger_id = ? "
-            "AND status IN ('queued','running','waiting_children','blocked_proposal')",
-            (tid,),
-        )
-        if precheck_status == "skip" or open_cnt > 0:
-            tx.execute(
-                "UPDATE triggers SET next_fire_at = ?, enabled = ?, consecutive_failures = 0, "
-                "updated_at = ? WHERE trigger_id = ?",
-                (next_fire, new_enabled, now, tid),
-            )
-            return None
-        tpl = json.loads(str(trig["task_template_json"]))
-        if not isinstance(tpl, dict):
-            raise ValidationError("invalid_trigger", "task_template_json must be a JSON object.")
-        raw_mode = tpl.get("mode", "standard")
-        if raw_mode == "review":
-            raise ValidationError("invalid_trigger", "Triggers cannot enqueue review mode tasks.")
-        mode = coerce_task_mode(raw_mode)
-        prio_raw = tpl.get("priority", 3)
-        prio = (
-            prio_raw
-            if (
-                isinstance(prio_raw, int)
-                and not isinstance(prio_raw, bool)
-                and prio_raw in {1, 2, 3}
-            )
-            else 3
-        )
-        raw_title = str(tpl.get("title", f"Trigger {tid}")).strip()
-        if not raw_title:
-            raise ValidationError("invalid_trigger", "Trigger task title cannot be blank.")
-        task_id = self._company.ids.new_id("task")
+            raise NotFoundError("trigger_not_found", f"Trigger {trigger_id!r} not found.")
+        trg = row_to_trigger(dict(row))
+        new_en = trg.enabled if enabled is None else enabled
+        fails = 0 if (enabled is True) else trg.consecutive_failures
         tx.execute(
-            "UPDATE triggers SET next_fire_at = ?, last_fired_at = ?, enabled = ?, "
-            "consecutive_failures = 0, updated_at = ? WHERE trigger_id = ?",
-            (next_fire, now, new_enabled, now, tid),
+            """
+            UPDATE triggers
+            SET enabled = ?, consecutive_failures = ?, updated_at = ?
+            WHERE trigger_id = ?
+            """,
+            (1 if new_en else 0, fails, now, trigger_id),
         )
-        insert_task_tx(
-            tx,
-            task_id=task_id,
-            agent_id=aid,
-            trigger_id=tid,
-            mode=mode,
-            priority=prio,
-            depth=0,
-            title=raw_title,
-            instructions=str(tpl.get("instructions", "")),
-            base_sha=None if mode == "blind_research" else main_sha,
-            now=now,
-        )
-        self._company.record_audit(
-            tx,
-            actor_type="system",
-            actor_id="scheduler",
-            event_type="trigger.fired",
-            resource_type="trigger",
-            resource_id=tid,
-            detail={"task_id": task_id},
-        )
-        return task_id
+        updated = tx.fetchone("SELECT * FROM triggers WHERE trigger_id = ?", (trigger_id,))
+    if updated is None:
+        raise InvariantError("trigger_missing", f"Trigger {trigger_id!r} missing.")
+    return row_to_trigger(dict(updated))
 
-    async def _evaluate_one(self, trig: dict[str, object], *, now_dt: datetime, now: str) -> bool:
-        tid, kind = str(trig["trigger_id"]), str(trig["kind"])
-        next_fire = (
-            format_utc(compute_next_cron_utc(str(trig["schedule_expr"]), now_dt))
-            if kind == "cron"
-            else str(trig["next_fire_at"])
-        )
-        new_enabled = 1 if kind == "cron" else 0
-        with self._company.db.read_tx() as tx:
-            comp = tx.fetchone("SELECT status FROM company WHERE singleton_slot = 1")
-            if comp is None or comp["status"] != "active":
-                return False
-            has_open = (
-                tx.fetch_int(
-                    "SELECT COUNT(*) FROM tasks WHERE trigger_id = ? "
-                    "AND status IN ('queued','running','waiting_children','blocked_proposal')",
-                    (tid,),
-                )
-                > 0
+
+def list_triggers(rt: CompanyRuntime) -> tuple[TriggerRecord, ...]:
+    """List all registered triggers."""
+    rows = rt.db.fetchall("SELECT * FROM triggers ORDER BY created_at ASC LIMIT 200")
+    return tuple(row_to_trigger(dict(r)) for r in rows)
+
+
+async def evaluate_due_triggers(rt: CompanyRuntime) -> int:
+    """Evaluate due `cron`/`timer` triggers with `$0` air-gapped prechecks and circuit breaker."""
+    company = get_company_required(rt)
+    if company.status != "active":
+        return 0
+    now_dt = rt.clock.now()
+    now_iso = format_utc(now_dt)
+    due_rows = rt.db.fetchall(
+        """
+        SELECT * FROM triggers
+        WHERE enabled = 1 AND kind IN ('cron', 'timer')
+          AND next_fire_at IS NOT NULL AND next_fire_at <= ?
+        ORDER BY next_fire_at ASC LIMIT 50
+        """,
+        (now_iso,),
+    )
+    fired = 0
+    for row in due_rows:
+        trg = row_to_trigger(dict(row))
+        try:
+            if await _fire_single_trigger(
+                rt, trg, now_dt=now_dt, min_interval=company.policy.min_trigger_interval_seconds
+            ):
+                fired += 1
+        except Exception as exc:
+            logging.getLogger(__name__).exception(
+                "Trigger %s failed during evaluation; isolating failure.", trg.trigger_id
             )
-        precheck_status = "overlap_skip" if has_open else "ok"
-        if not has_open:
-            precheck_raw = trig.get("precheck_cmd_json")
-            if isinstance(precheck_raw, str) and precheck_raw:
-                cmd = validate_precheck_cmd(json.loads(precheck_raw))
-                if cmd:
-                    precheck_status = await self._run_precheck(tid, cmd)
-                    if precheck_status == "cancelled":
-                        return False
-        main_sha: str | None = None
-        if precheck_status == "ok":
-            tpl = json.loads(str(trig["task_template_json"]))
-            if not isinstance(tpl, dict):
-                raise ValidationError(
-                    "invalid_trigger", "task_template_json must be a JSON object."
+            try:
+                fallback_next = compute_next_fire_at(
+                    kind=trg.kind,
+                    schedule_expr=trg.schedule_expr,
+                    base_time=now_dt,
+                    min_interval_seconds=company.policy.min_trigger_interval_seconds,
                 )
-            if tpl.get("mode", "standard") != "blind_research":
-                main_sha = await asyncio.to_thread(self._company.git_ws.main_sha)
-        with self._company.db.write_tx() as tx:
-            fired_task_id = self._enqueue_from_trigger_tx(
-                tx,
-                trig=trig,
-                next_fire=next_fire,
-                new_enabled=new_enabled,
-                precheck_status=precheck_status,
-                main_sha=main_sha,
-                now=now,
+            except ValidationError, ValueError, OverflowError:
+                fallback_next = None
+            _record_trigger_precheck_failure(
+                rt, trg, next_fire=fallback_next, detail=f"Trigger execution error: {exc}"
             )
-        if fired_task_id is not None:
-            self._company.emit_event("task.created", {"task_id": fired_task_id, "trigger_id": tid})
-            return True
+    return fired
+
+
+async def _fire_single_trigger(
+    rt: CompanyRuntime,
+    trg: TriggerRecord,
+    *,
+    now_dt: dt.datetime,
+    min_interval: int,
+) -> bool:
+    next_fire = compute_next_fire_at(
+        kind=trg.kind,
+        schedule_expr=trg.schedule_expr,
+        base_time=now_dt,
+        min_interval_seconds=min_interval,
+    )
+    now_iso = format_utc(now_dt)
+    if trg.precheck_cmd:
+        ws = get_workspace_by_slug(rt, "company")
+        rt.checks_dir.mkdir(parents=True, exist_ok=True)
+        pre_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-pre-", dir=str(rt.checks_dir)))
+        try:
+            repo_path = pathlib.Path(ws.root_path)
+            head_sha = await resolve_ref_sha(repo_path, f"refs/heads/{ws.default_branch}")
+            await clone_standalone(repo_path, pre_dir, commit_sha=head_sha)
+            res = await rt.sandbox.run_airgapped_command(
+                work_dir=pre_dir,
+                command=trg.precheck_cmd,
+                timeout_seconds=30,
+            )
+        finally:
+            shutil.rmtree(pre_dir, ignore_errors=True)
+        if res.exit_code == 1 and not res.timed_out:
+            # Exit 1 = quiet `$0` skip (zero failure counter increment!)
+            with rt.db.write_tx() as tx:
+                tx.execute(
+                    """
+                    UPDATE triggers
+                    SET next_fire_at = ?, last_fired_at = ?, updated_at = ?
+                    WHERE trigger_id = ?
+                    """,
+                    (next_fire, now_iso, now_iso, trg.trigger_id),
+                )
+            return False
+        if res.exit_code != 0 or res.timed_out:
+            _record_trigger_precheck_failure(
+                rt, trg, next_fire=next_fire, detail=res.stderr or "timeout"
+            )
+            return False
+
+    tpl = json.loads(trg.work_template_json or "{}")
+    claim_key = str(tpl.get("claim_key") or f"trg:{trg.trigger_id}")
+    prio_raw = int(tpl.get("priority", 2))
+    prio: WorkPriority = 1 if prio_raw == 1 else (3 if prio_raw == 3 else 2)
+    try:
+        with rt.db.write_tx() as tx:
+            assert_company_active(rt, tx=tx)
+            tx.execute(
+                """
+                UPDATE triggers
+                SET next_fire_at = ?, last_fired_at = ?, consecutive_failures = 0, updated_at = ?
+                WHERE trigger_id = ?
+                """,
+                (next_fire, now_iso, now_iso, trg.trigger_id),
+            )
+            create_work(
+                rt,
+                title=str(tpl.get("title") or f"Triggered check {trg.trigger_id}"),
+                instructions=str(tpl.get("instructions") or "Run scheduled trigger check."),
+                origin="trigger",
+                trust_level="system",
+                agent_id=trg.agent_id,
+                workspace_slug=str(tpl.get("workspace_slug", "company")),
+                partition_key=str(tpl.get("partition_key") or f"trg:{trg.trigger_id}"),
+                priority=prio,
+                claim_key=claim_key,
+                trigger_id=trg.trigger_id,
+                actor_type="system",
+                actor_id="trigger_engine",
+                tx=tx,
+            )
+    except ConflictError:
+        # Active claim_key already exists -> advance schedule to avoid overdue pile-up/starvation
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                """
+                UPDATE triggers
+                SET next_fire_at = ?, last_fired_at = ?, updated_at = ?
+                WHERE trigger_id = ?
+                """,
+                (next_fire, now_iso, now_iso, trg.trigger_id),
+            )
         return False
+    return True
 
 
-__all__ = (
-    "TRIGGER_CIRCUIT_THRESHOLD",
-    "TriggerEvaluator",
-    "compute_next_cron_utc",
-    "create_trigger",
-    "list_triggers",
-    "patch_trigger",
-    "record_trigger_failure_tx",
-)
+def _record_trigger_precheck_failure(
+    rt: CompanyRuntime,
+    trg: TriggerRecord,
+    *,
+    next_fire: str | None,
+    detail: str,
+) -> None:
+    now = rt.now_iso()
+    next_fails = trg.consecutive_failures + 1
+    tripped = next_fails >= TRIGGER_CIRCUIT_BREAKER_THRESHOLD
+    with rt.db.write_tx() as tx:
+        tx.execute(
+            """
+            UPDATE triggers
+            SET consecutive_failures = ?, enabled = CASE WHEN ? THEN 0 ELSE enabled END,
+                next_fire_at = ?, updated_at = ?
+            WHERE trigger_id = ?
+            """,
+            (next_fails, 1 if tripped else 0, next_fire, now, trg.trigger_id),
+        )
+        if tripped:
+            record_finding(
+                rt,
+                severity="warning",
+                title=f"Trigger circuit breaker tripped: {trg.trigger_id}",
+                summary=f"Precheck failed {next_fails} consecutive times: {detail[:300]}",
+                evidence={"trigger_id": trg.trigger_id, "consecutive_failures": next_fails},
+                dedup_key=f"trigger_circuit:{trg.trigger_id}",
+                tx=tx,
+            )

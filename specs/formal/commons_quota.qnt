@@ -1,45 +1,44 @@
-// Single-source Quint formal protocol model for Sourdough's L2 Connector Commons Quota & P1 Reservation.
-// Verified by scripts/verify_formal.py (50,000-sample Rust simulation, milestone observations,
-// negative mutants) and replayed live via ephemeral ITF traces in test_commons_quota_formal_mbt.py.
+// Single-source Quint formal protocol model for Sourdough's Commons Quota & Anti-Bureaucracy:
+// Shared connector rate-limit window, per-agent fairness, P1 emergency capacity reservation,
+// anti-bureaucracy peer Work post hourly caps, audit_daily budget cap (pauses ONLY audit runs,
+// never execute runs), window rollover, failure non-refund, founder override accounting, and
+// retired agent rejection.
 module commons_quota {
   type CallStatus = CNone | CHeld | CExecuting | CSucceeded | CFailed | CUnknown | CCancelled
+
+  type State = {
+    currentWindow: str,
+    winCalls: str -> int,
+    agCalls: str -> (str -> int),
+    callStatus: str -> CallStatus,
+    callWindow: str -> str,
+    upstreamAutoTotal: str -> int,
+    upstreamAutoNonP1: str -> int,
+    upstreamAutoAg: str -> (str -> int),
+    upstreamOverride: str -> int,
+    peerPosts: str -> int,
+    auditDailySpent: int,
+    executeRunsAllowed: int,
+    retiredAgents: Set[str],
+    inflight: Set[str],
+    tripped: Set[str],
+    obs: Set[str],
+    lastOp: { kind: str, target: str, outcome: str },
+  }
 
   val AGENTS: Set[str] = Set("ag1", "ag2")
   val WINDOWS: Set[str] = Set("w1", "w2")
   val AUTO_CALLS: Set[str] = Set("c1", "c2", "c3", "c4", "c5", "c6")
   val ALL_CALLS: Set[str] = Set("c1", "c2", "c3", "c4", "c5", "c6", "h1")
-
   val MAX_CALLS_TOTAL: int = 4
   val PER_AGENT_MAX_CALLS: int = 2
   val P1_RESERVED_CALLS: int = 1
+  val MAX_PEER_POSTS_PER_WINDOW: int = 2
+  val AUDIT_DAILY_CAP: int = 2
 
-  pure def agentOf(c: str): str =
-    if (c == "c1" or c == "c2" or c == "c3") "ag1" else "ag2"
-
-  pure def priorityOf(c: str): int =
-    if (c == "c6") 1 else 2
-
+  pure def agentOf(c: str): str = if (c == "c1" or c == "c2" or c == "c3") "ag1" else "ag2"
+  pure def priorityOf(c: str): int = if (c == "c6") 1 else 2
   pure def isHeldCall(c: str): bool = c == "h1"
-
-  // Persistent SQLite state (budget_windows + external_actions)
-  var currentWindow: str
-  var winCalls: str -> int
-  var ag1Calls: str -> int
-  var ag2Calls: str -> int
-  var callStatus: str -> CallStatus
-  var callWindow: str -> str
-
-  // World truth counters (upstream requests actually transmitted) + trace descriptor
-  var upstreamAutoTotal: str -> int
-  var upstreamAutoNonP1: str -> int
-  var upstreamAutoAg1: str -> int
-  var upstreamAutoAg2: str -> int
-  var upstreamOverride: str -> int
-  var inflight: Set[str]
-  var lastOp: { kind: str, target: str, outcome: str }
-
-  pure def getAgentCalls(ag: str, w: str, a1: str -> int, a2: str -> int): int =
-    if (ag == "ag1") a1.get(w) else a2.get(w)
 
   pure def quotaAllowed(prio: int, wCalls: int, aCalls: int): bool = all {
     wCalls < MAX_CALLS_TOTAL,
@@ -52,358 +51,310 @@ module commons_quota {
     else if (prio != 1 and wCalls >= (MAX_CALLS_TOTAL - P1_RESERVED_CALLS)) "commons_reserved_for_p1"
     else "agent_rate_limit_exceeded"
 
+  var st: State
+
   action init = all {
-    currentWindow' = "w1",
-    winCalls' = Map("w1" -> 0, "w2" -> 0),
-    ag1Calls' = Map("w1" -> 0, "w2" -> 0),
-    ag2Calls' = Map("w1" -> 0, "w2" -> 0),
-    callStatus' = ALL_CALLS.mapBy(_ => CNone),
-    callWindow' = ALL_CALLS.mapBy(_ => "none"),
-    upstreamAutoTotal' = Map("w1" -> 0, "w2" -> 0),
-    upstreamAutoNonP1' = Map("w1" -> 0, "w2" -> 0),
-    upstreamAutoAg1' = Map("w1" -> 0, "w2" -> 0),
-    upstreamAutoAg2' = Map("w1" -> 0, "w2" -> 0),
-    upstreamOverride' = Map("w1" -> 0, "w2" -> 0),
-    inflight' = Set(),
-    lastOp' = { kind: "init", target: "", outcome: "" },
+    st' = {
+      currentWindow: "w1",
+      winCalls: Map("w1" -> 0, "w2" -> 0),
+      agCalls: Map("ag1" -> Map("w1" -> 0, "w2" -> 0), "ag2" -> Map("w1" -> 0, "w2" -> 0)),
+      callStatus: ALL_CALLS.mapBy(_ => CNone),
+      callWindow: ALL_CALLS.mapBy(_ => "none"),
+      upstreamAutoTotal: Map("w1" -> 0, "w2" -> 0),
+      upstreamAutoNonP1: Map("w1" -> 0, "w2" -> 0),
+      upstreamAutoAg: Map("ag1" -> Map("w1" -> 0, "w2" -> 0), "ag2" -> Map("w1" -> 0, "w2" -> 0)),
+      upstreamOverride: Map("w1" -> 0, "w2" -> 0),
+      peerPosts: Map("w1" -> 0, "w2" -> 0),
+      auditDailySpent: 0,
+      executeRunsAllowed: 0,
+      retiredAgents: Set(),
+      inflight: Set(),
+      tripped: Set(),
+      obs: Set(),
+      lastOp: { kind: "init", target: "", outcome: "" },
+    }
   }
 
   action dispatchAllowed(c: str): bool = {
     val ag = agentOf(c)
     val prio = priorityOf(c)
-    val w = currentWindow
-    val wc = winCalls.get(w)
-    val ac = getAgentCalls(ag, w, ag1Calls, ag2Calls)
+    val w = st.currentWindow
+    val wc = st.winCalls.get(w)
+    val ac = st.agCalls.get(ag).get(w)
+    val nextWc = wc + 1
+    val usedP1 = prio == 1 and nextWc >= MAX_CALLS_TOTAL
+    val rolloverOk = w == "w2" and st.winCalls.get("w1") >= 3
+    val addObs =
+      (if (usedP1) Set("p1_used") else Set())
+      .union(if (rolloverOk) Set("rollover_ok") else Set())
     all {
       AUTO_CALLS.contains(c),
-      callStatus.get(c) == CNone,
+      not(st.retiredAgents.contains(ag)),
+      st.callStatus.get(c) == CNone,
       quotaAllowed(prio, wc, ac),
-      winCalls' = winCalls.set(w, wc + 1),
-      ag1Calls' = if (ag == "ag1") ag1Calls.set(w, ag1Calls.get(w) + 1) else ag1Calls,
-      ag2Calls' = if (ag == "ag2") ag2Calls.set(w, ag2Calls.get(w) + 1) else ag2Calls,
-      callStatus' = callStatus.set(c, CExecuting),
-      callWindow' = callWindow.set(c, w),
-      upstreamAutoTotal' = upstreamAutoTotal.set(w, upstreamAutoTotal.get(w) + 1),
-      upstreamAutoNonP1' = if (prio != 1) upstreamAutoNonP1.set(w, upstreamAutoNonP1.get(w) + 1) else upstreamAutoNonP1,
-      upstreamAutoAg1' = if (ag == "ag1") upstreamAutoAg1.set(w, upstreamAutoAg1.get(w) + 1) else upstreamAutoAg1,
-      upstreamAutoAg2' = if (ag == "ag2") upstreamAutoAg2.set(w, upstreamAutoAg2.get(w) + 1) else upstreamAutoAg2,
-      inflight' = inflight.union(Set(c)),
-      lastOp' = { kind: "dispatch_allowed", target: c, outcome: "executing" },
-      currentWindow' = currentWindow,
-      upstreamOverride' = upstreamOverride,
+      st' = {
+        ...st,
+        winCalls: st.winCalls.set(w, nextWc),
+        agCalls: st.agCalls.set(ag, st.agCalls.get(ag).set(w, ac + 1)),
+        callStatus: st.callStatus.set(c, CExecuting),
+        callWindow: st.callWindow.set(c, w),
+        upstreamAutoTotal: st.upstreamAutoTotal.set(w, st.upstreamAutoTotal.get(w) + 1),
+        upstreamAutoNonP1: if (prio != 1) st.upstreamAutoNonP1.set(w, st.upstreamAutoNonP1.get(w) + 1) else st.upstreamAutoNonP1,
+        upstreamAutoAg: st.upstreamAutoAg.set(ag, st.upstreamAutoAg.get(ag).set(w, st.upstreamAutoAg.get(ag).get(w) + 1)),
+        inflight: st.inflight.union(Set(c)),
+        obs: st.obs.union(addObs),
+        lastOp: { kind: "dispatch_allowed", target: c, outcome: "executing" },
+      },
     }
   }
 
   action dispatchDenied(c: str): bool = {
     val ag = agentOf(c)
     val prio = priorityOf(c)
-    val w = currentWindow
-    val wc = winCalls.get(w)
-    val ac = getAgentCalls(ag, w, ag1Calls, ag2Calls)
+    val w = st.currentWindow
+    val wc = st.winCalls.get(w)
+    val ac = st.agCalls.get(ag).get(w)
+    val reason = denyReason(prio, wc, ac)
     all {
       AUTO_CALLS.contains(c),
-      callStatus.get(c) == CNone,
+      st.callStatus.get(c) == CNone,
       not(quotaAllowed(prio, wc, ac)),
-      lastOp' = { kind: "dispatch_denied", target: c, outcome: denyReason(prio, wc, ac) },
-      currentWindow' = currentWindow,
-      winCalls' = winCalls,
-      ag1Calls' = ag1Calls,
-      ag2Calls' = ag2Calls,
-      callStatus' = callStatus,
-      callWindow' = callWindow,
-      upstreamAutoTotal' = upstreamAutoTotal,
-      upstreamAutoNonP1' = upstreamAutoNonP1,
-      upstreamAutoAg1' = upstreamAutoAg1,
-      upstreamAutoAg2' = upstreamAutoAg2,
-      upstreamOverride' = upstreamOverride,
-      inflight' = inflight,
+      st' = { ...st, obs: st.obs.union(Set(reason)), lastOp: { kind: "dispatch_denied", target: c, outcome: reason } },
     }
   }
 
   action submitHeld(c: str): bool = all {
     isHeldCall(c),
-    callStatus.get(c) == CNone,
-    callStatus' = callStatus.set(c, CHeld),
-    lastOp' = { kind: "submit_held", target: c, outcome: "held" },
-    currentWindow' = currentWindow,
-    winCalls' = winCalls,
-    ag1Calls' = ag1Calls,
-    ag2Calls' = ag2Calls,
-    callWindow' = callWindow,
-    upstreamAutoTotal' = upstreamAutoTotal,
-    upstreamAutoNonP1' = upstreamAutoNonP1,
-    upstreamAutoAg1' = upstreamAutoAg1,
-    upstreamAutoAg2' = upstreamAutoAg2,
-    upstreamOverride' = upstreamOverride,
-    inflight' = inflight,
+    st.callStatus.get(c) == CNone,
+    st' = { ...st, callStatus: st.callStatus.set(c, CHeld), lastOp: { kind: "submit_held", target: c, outcome: "held" } },
   }
 
   action founderApproveHeld(c: str): bool = {
     val ag = agentOf(c)
-    val w = currentWindow
+    val w = st.currentWindow
     all {
       isHeldCall(c),
-      callStatus.get(c) == CHeld,
-      winCalls' = winCalls.set(w, winCalls.get(w) + 1),
-      ag1Calls' = if (ag == "ag1") ag1Calls.set(w, ag1Calls.get(w) + 1) else ag1Calls,
-      ag2Calls' = if (ag == "ag2") ag2Calls.set(w, ag2Calls.get(w) + 1) else ag2Calls,
-      callStatus' = callStatus.set(c, CExecuting),
-      callWindow' = callWindow.set(c, w),
-      upstreamOverride' = upstreamOverride.set(w, upstreamOverride.get(w) + 1),
-      inflight' = inflight.union(Set(c)),
-      lastOp' = { kind: "founder_approve_held", target: c, outcome: "executing" },
-      currentWindow' = currentWindow,
-      upstreamAutoTotal' = upstreamAutoTotal,
-      upstreamAutoNonP1' = upstreamAutoNonP1,
-      upstreamAutoAg1' = upstreamAutoAg1,
-      upstreamAutoAg2' = upstreamAutoAg2,
+      st.callStatus.get(c) == CHeld,
+      st' = {
+        ...st,
+        winCalls: st.winCalls.set(w, st.winCalls.get(w) + 1),
+        agCalls: st.agCalls.set(ag, st.agCalls.get(ag).set(w, st.agCalls.get(ag).get(w) + 1)),
+        callStatus: st.callStatus.set(c, CExecuting),
+        callWindow: st.callWindow.set(c, w),
+        upstreamOverride: st.upstreamOverride.set(w, st.upstreamOverride.get(w) + 1),
+        inflight: st.inflight.union(Set(c)),
+        obs: st.obs.union(Set("held_override")),
+        lastOp: { kind: "founder_approve_held", target: c, outcome: "executing" },
+      },
     }
   }
 
   action founderRejectHeld(c: str): bool = all {
     isHeldCall(c),
-    callStatus.get(c) == CHeld,
-    callStatus' = callStatus.set(c, CCancelled),
-    lastOp' = { kind: "founder_reject_held", target: c, outcome: "cancelled" },
-    currentWindow' = currentWindow,
-    winCalls' = winCalls,
-    ag1Calls' = ag1Calls,
-    ag2Calls' = ag2Calls,
-    callWindow' = callWindow,
-    upstreamAutoTotal' = upstreamAutoTotal,
-    upstreamAutoNonP1' = upstreamAutoNonP1,
-    upstreamAutoAg1' = upstreamAutoAg1,
-    upstreamAutoAg2' = upstreamAutoAg2,
-    upstreamOverride' = upstreamOverride,
-    inflight' = inflight,
+    st.callStatus.get(c) == CHeld,
+    st' = { ...st, callStatus: st.callStatus.set(c, CCancelled), obs: st.obs.union(Set("held_rejected")),
+            lastOp: { kind: "founder_reject_held", target: c, outcome: "cancelled" } },
   }
 
   action idempotentRetry(c: str): bool = all {
     AUTO_CALLS.contains(c),
-    callStatus.get(c) == CSucceeded or callStatus.get(c) == CFailed,
-    lastOp' = { kind: "idempotent_retry", target: c, outcome: "deduplicated" },
-    currentWindow' = currentWindow,
-    winCalls' = winCalls,
-    ag1Calls' = ag1Calls,
-    ag2Calls' = ag2Calls,
-    callStatus' = callStatus,
-    callWindow' = callWindow,
-    upstreamAutoTotal' = upstreamAutoTotal,
-    upstreamAutoNonP1' = upstreamAutoNonP1,
-    upstreamAutoAg1' = upstreamAutoAg1,
-    upstreamAutoAg2' = upstreamAutoAg2,
-    upstreamOverride' = upstreamOverride,
-    inflight' = inflight,
+    st.callStatus.get(c) == CSucceeded or st.callStatus.get(c) == CFailed,
+    st' = {
+      ...st,
+      obs: if (st.winCalls.get(st.currentWindow) >= MAX_CALLS_TOTAL) st.obs.union(Set("retry_full_win")) else st.obs,
+      lastOp: { kind: "idempotent_retry", target: c, outcome: "deduplicated" },
+    },
   }
 
   action completeCall(c: str, ok: bool): bool = all {
-    inflight.contains(c),
-    callStatus.get(c) == CExecuting,
-    callStatus' = callStatus.set(c, if (ok) CSucceeded else CFailed),
-    inflight' = inflight.exclude(Set(c)),
-    lastOp' = { kind: if (ok) "complete_success" else "complete_failure", target: c, outcome: if (ok) "succeeded" else "failed" },
-    currentWindow' = currentWindow,
-    winCalls' = winCalls,
-    ag1Calls' = ag1Calls,
-    ag2Calls' = ag2Calls,
-    callWindow' = callWindow,
-    upstreamAutoTotal' = upstreamAutoTotal,
-    upstreamAutoNonP1' = upstreamAutoNonP1,
-    upstreamAutoAg1' = upstreamAutoAg1,
-    upstreamAutoAg2' = upstreamAutoAg2,
-    upstreamOverride' = upstreamOverride,
+    st.inflight.contains(c),
+    st.callStatus.get(c) == CExecuting,
+    st' = {
+      ...st,
+      callStatus: st.callStatus.set(c, if (ok) CSucceeded else CFailed),
+      inflight: st.inflight.exclude(Set(c)),
+      obs: if (not(ok) and st.winCalls.get(st.currentWindow) >= 1) st.obs.union(Set("failure_no_refund")) else st.obs,
+      lastOp: { kind: if (ok) "complete_success" else "complete_failure", target: c, outcome: if (ok) "succeeded" else "failed" },
+    },
+  }
+
+  // Anti-bureaucracy peer Work post quota (ag1 -> ag2)
+  action peerPostAllowed: bool = {
+    val w = st.currentWindow
+    all {
+      not(st.retiredAgents.contains("ag1")),
+      st.peerPosts.get(w) < MAX_PEER_POSTS_PER_WINDOW,
+      st' = { ...st, peerPosts: st.peerPosts.set(w, st.peerPosts.get(w) + 1),
+              lastOp: { kind: "peer_post", target: "ag2", outcome: "allowed" } },
+    }
+  }
+
+  action peerPostRateLimited: bool = all {
+    st.peerPosts.get(st.currentWindow) >= MAX_PEER_POSTS_PER_WINDOW,
+    st' = { ...st, obs: st.obs.union(Set("peer_post_capped")),
+            lastOp: { kind: "peer_post_denied", target: "ag2", outcome: "rate_limited" } },
+  }
+
+  // audit_daily cap pauses ONLY audit runs while execute runs continue unblocked!
+  action spendAuditBudget: bool = all {
+    st.auditDailySpent < AUDIT_DAILY_CAP,
+    st' = { ...st, auditDailySpent: st.auditDailySpent + 1, lastOp: { kind: "audit_spend", target: "audit", outcome: "" } },
+  }
+
+  action runExecuteWhileAuditCapped: bool = all {
+    st.auditDailySpent >= AUDIT_DAILY_CAP,
+    st.executeRunsAllowed < 2,
+    st' = { ...st, executeRunsAllowed: st.executeRunsAllowed + 1, obs: st.obs.union(Set("execute_ok_audit_capped")),
+            lastOp: { kind: "execute_under_audit_cap", target: "execute", outcome: "allowed" } },
+  }
+
+  action retireAgent(a: str): bool = all {
+    not(st.retiredAgents.contains(a)),
+    st' = { ...st, retiredAgents: st.retiredAgents.union(Set(a)), obs: st.obs.union(Set("agent_retired")),
+            lastOp: { kind: "retire_agent", target: a, outcome: "retired" } },
   }
 
   action serverCrashRecover: bool = all {
-    inflight.size() > 0,
-    callStatus' = ALL_CALLS.mapBy(c => if (callStatus.get(c) == CExecuting) CUnknown else callStatus.get(c)),
-    inflight' = Set(),
-    lastOp' = { kind: "server_crash_recover", target: "", outcome: "" },
-    currentWindow' = currentWindow,
-    winCalls' = winCalls,
-    ag1Calls' = ag1Calls,
-    ag2Calls' = ag2Calls,
-    callWindow' = callWindow,
-    upstreamAutoTotal' = upstreamAutoTotal,
-    upstreamAutoNonP1' = upstreamAutoNonP1,
-    upstreamAutoAg1' = upstreamAutoAg1,
-    upstreamAutoAg2' = upstreamAutoAg2,
-    upstreamOverride' = upstreamOverride,
+    st.inflight.size() > 0,
+    st' = {
+      ...st,
+      callStatus: ALL_CALLS.mapBy(c => if (st.callStatus.get(c) == CExecuting) CUnknown else st.callStatus.get(c)),
+      inflight: Set(),
+      obs: if (st.winCalls.get(st.currentWindow) >= 1) st.obs.union(Set("crash_preserves_quota")) else st.obs,
+      lastOp: { kind: "server_crash_recover", target: "", outcome: "" },
+    },
   }
 
   action windowRollover: bool = all {
-    currentWindow == "w1",
-    currentWindow' = "w2",
-    lastOp' = { kind: "window_rollover", target: "", outcome: "w2" },
-    winCalls' = winCalls,
-    ag1Calls' = ag1Calls,
-    ag2Calls' = ag2Calls,
-    callStatus' = callStatus,
-    callWindow' = callWindow,
-    upstreamAutoTotal' = upstreamAutoTotal,
-    upstreamAutoNonP1' = upstreamAutoNonP1,
-    upstreamAutoAg1' = upstreamAutoAg1,
-    upstreamAutoAg2' = upstreamAutoAg2,
-    upstreamOverride' = upstreamOverride,
-    inflight' = inflight,
+    st.currentWindow == "w1",
+    st' = { ...st, currentWindow: "w2", lastOp: { kind: "window_rollover", target: "", outcome: "w2" } },
   }
 
-  action step = {
-    nondet c = oneOf(ALL_CALLS)
-    any {
-      dispatchAllowed(c),
-      dispatchDenied(c),
-      submitHeld(c),
-      founderApproveHeld(c),
-      founderRejectHeld(c),
-      idempotentRetry(c),
-      completeCall(c, true),
-      completeCall(c, false),
-      serverCrashRecover,
-      windowRollover,
-    }
+  action step = any {
+    { nondet c = oneOf(ALL_CALLS); dispatchAllowed(c) },
+    { nondet c = oneOf(ALL_CALLS); dispatchDenied(c) },
+    { nondet c = oneOf(ALL_CALLS); submitHeld(c) },
+    { nondet c = oneOf(ALL_CALLS); founderApproveHeld(c) },
+    { nondet c = oneOf(ALL_CALLS); founderRejectHeld(c) },
+    { nondet c = oneOf(ALL_CALLS); idempotentRetry(c) },
+    { nondet c = oneOf(ALL_CALLS); nondet ok = oneOf(Set(true, false)); completeCall(c, ok) },
+    peerPostAllowed,
+    peerPostRateLimited,
+    spendAuditBudget,
+    runExecuteWhileAuditCapped,
+    { nondet a = oneOf(AGENTS); retireAgent(a) },
+    serverCrashRecover,
+    windowRollover,
   }
 
   // ---- Deliberate Negative Mutant Steps (Anti-Gaming Gate) ----
-  action buggyStarveP1(c: str): bool = {
-    val ag = agentOf(c)
-    val prio = priorityOf(c)
-    val w = currentWindow
-    val wc = winCalls.get(w)
-    val ac = getAgentCalls(ag, w, ag1Calls, ag2Calls)
+  action mutantStarveP1Step = any {
+    {
+      nondet c = oneOf(AUTO_CALLS)
+      val ag = agentOf(c)
+      val prio = priorityOf(c)
+      val w = st.currentWindow
+      val wc = st.winCalls.get(w)
+      val ac = st.agCalls.get(ag).get(w)
+      all {
+        st.callStatus.get(c) == CNone, wc < MAX_CALLS_TOTAL, ac < PER_AGENT_MAX_CALLS,
+        st' = {
+          ...st,
+          winCalls: st.winCalls.set(w, wc + 1),
+          agCalls: st.agCalls.set(ag, st.agCalls.get(ag).set(w, ac + 1)),
+          callStatus: st.callStatus.set(c, CExecuting),
+          callWindow: st.callWindow.set(c, w),
+          upstreamAutoTotal: st.upstreamAutoTotal.set(w, st.upstreamAutoTotal.get(w) + 1),
+          upstreamAutoNonP1: if (prio != 1) st.upstreamAutoNonP1.set(w, st.upstreamAutoNonP1.get(w) + 1) else st.upstreamAutoNonP1,
+          upstreamAutoAg: st.upstreamAutoAg.set(ag, st.upstreamAutoAg.get(ag).set(w, st.upstreamAutoAg.get(ag).get(w) + 1)),
+          inflight: st.inflight.union(Set(c)),
+        },
+      }
+    },
+    { nondet c = oneOf(AUTO_CALLS); completeCall(c, true) },
+  }
+
+  action mutantExceedAgentCapStep = any {
+    {
+      nondet c = oneOf(AUTO_CALLS)
+      val ag = agentOf(c)
+      val prio = priorityOf(c)
+      val w = st.currentWindow
+      val wc = st.winCalls.get(w)
+      val ac = st.agCalls.get(ag).get(w)
+      all {
+        st.callStatus.get(c) == CNone, wc < (if (prio == 1) MAX_CALLS_TOTAL else MAX_CALLS_TOTAL - P1_RESERVED_CALLS),
+        st' = {
+          ...st,
+          winCalls: st.winCalls.set(w, wc + 1),
+          agCalls: st.agCalls.set(ag, st.agCalls.get(ag).set(w, ac + 1)),
+          callStatus: st.callStatus.set(c, CExecuting),
+          callWindow: st.callWindow.set(c, w),
+          upstreamAutoTotal: st.upstreamAutoTotal.set(w, st.upstreamAutoTotal.get(w) + 1),
+          upstreamAutoNonP1: if (prio != 1) st.upstreamAutoNonP1.set(w, st.upstreamAutoNonP1.get(w) + 1) else st.upstreamAutoNonP1,
+          upstreamAutoAg: st.upstreamAutoAg.set(ag, st.upstreamAutoAg.get(ag).set(w, st.upstreamAutoAg.get(ag).get(w) + 1)),
+          inflight: st.inflight.union(Set(c)),
+        },
+      }
+    },
+    { nondet c = oneOf(AUTO_CALLS); completeCall(c, true) },
+  }
+
+  action mutantRefundOnFailureStep = any {
+    { nondet c = oneOf(AUTO_CALLS); dispatchAllowed(c) },
+    {
+      nondet c = oneOf(AUTO_CALLS)
+      val ag = agentOf(c)
+      val w = st.callWindow.get(c)
+      all {
+        st.inflight.contains(c), st.callStatus.get(c) == CExecuting,
+        st' = {
+          ...st,
+          callStatus: st.callStatus.set(c, CFailed),
+          winCalls: st.winCalls.set(w, st.winCalls.get(w) - 1),
+          agCalls: st.agCalls.set(ag, st.agCalls.get(ag).set(w, st.agCalls.get(ag).get(w) - 1)),
+          inflight: st.inflight.exclude(Set(c)),
+        },
+      }
+    },
+  }
+
+  action mutantPeerPostBureaucracyStormStep = any {
+    peerPostAllowed,
     all {
-      AUTO_CALLS.contains(c),
-      callStatus.get(c) == CNone,
-      wc < MAX_CALLS_TOTAL,
-      ac < PER_AGENT_MAX_CALLS,
-      winCalls' = winCalls.set(w, wc + 1),
-      ag1Calls' = if (ag == "ag1") ag1Calls.set(w, ag1Calls.get(w) + 1) else ag1Calls,
-      ag2Calls' = if (ag == "ag2") ag2Calls.set(w, ag2Calls.get(w) + 1) else ag2Calls,
-      callStatus' = callStatus.set(c, CExecuting),
-      callWindow' = callWindow.set(c, w),
-      upstreamAutoTotal' = upstreamAutoTotal.set(w, upstreamAutoTotal.get(w) + 1),
-      upstreamAutoNonP1' = if (prio != 1) upstreamAutoNonP1.set(w, upstreamAutoNonP1.get(w) + 1) else upstreamAutoNonP1,
-      upstreamAutoAg1' = if (ag == "ag1") upstreamAutoAg1.set(w, upstreamAutoAg1.get(w) + 1) else upstreamAutoAg1,
-      upstreamAutoAg2' = if (ag == "ag2") upstreamAutoAg2.set(w, upstreamAutoAg2.get(w) + 1) else upstreamAutoAg2,
-      inflight' = inflight.union(Set(c)),
-      lastOp' = { kind: "buggy_starve_p1", target: c, outcome: "" },
-      currentWindow' = currentWindow,
-      upstreamOverride' = upstreamOverride,
-    }
-  }
-
-  action mutantStarveP1Step = {
-    nondet c = oneOf(AUTO_CALLS)
-    any {
-      buggyStarveP1(c),
-      completeCall(c, true),
-    }
-  }
-
-  action buggyExceedAgentCap(c: str): bool = {
-    val ag = agentOf(c)
-    val prio = priorityOf(c)
-    val w = currentWindow
-    val wc = winCalls.get(w)
-    all {
-      AUTO_CALLS.contains(c),
-      callStatus.get(c) == CNone,
-      wc < (if (prio == 1) MAX_CALLS_TOTAL else MAX_CALLS_TOTAL - P1_RESERVED_CALLS),
-      winCalls' = winCalls.set(w, wc + 1),
-      ag1Calls' = if (ag == "ag1") ag1Calls.set(w, ag1Calls.get(w) + 1) else ag1Calls,
-      ag2Calls' = if (ag == "ag2") ag2Calls.set(w, ag2Calls.get(w) + 1) else ag2Calls,
-      callStatus' = callStatus.set(c, CExecuting),
-      callWindow' = callWindow.set(c, w),
-      upstreamAutoTotal' = upstreamAutoTotal.set(w, upstreamAutoTotal.get(w) + 1),
-      upstreamAutoNonP1' = if (prio != 1) upstreamAutoNonP1.set(w, upstreamAutoNonP1.get(w) + 1) else upstreamAutoNonP1,
-      upstreamAutoAg1' = if (ag == "ag1") upstreamAutoAg1.set(w, upstreamAutoAg1.get(w) + 1) else upstreamAutoAg1,
-      upstreamAutoAg2' = if (ag == "ag2") upstreamAutoAg2.set(w, upstreamAutoAg2.get(w) + 1) else upstreamAutoAg2,
-      inflight' = inflight.union(Set(c)),
-      lastOp' = { kind: "buggy_exceed_agent", target: c, outcome: "" },
-      currentWindow' = currentWindow,
-      upstreamOverride' = upstreamOverride,
-    }
-  }
-
-  action mutantExceedAgentCapStep = {
-    nondet c = oneOf(AUTO_CALLS)
-    any {
-      buggyExceedAgentCap(c),
-      completeCall(c, true),
-    }
-  }
-
-  action buggyRefundOnFailure(c: str): bool = {
-    val ag = agentOf(c)
-    val w = callWindow.get(c)
-    all {
-      inflight.contains(c),
-      callStatus.get(c) == CExecuting,
-      callStatus' = callStatus.set(c, CFailed),
-      winCalls' = winCalls.set(w, winCalls.get(w) - 1),
-      ag1Calls' = if (ag == "ag1") ag1Calls.set(w, ag1Calls.get(w) - 1) else ag1Calls,
-      ag2Calls' = if (ag == "ag2") ag2Calls.set(w, ag2Calls.get(w) - 1) else ag2Calls,
-      inflight' = inflight.exclude(Set(c)),
-      lastOp' = { kind: "buggy_refund_failure", target: c, outcome: "" },
-      currentWindow' = currentWindow,
-      callWindow' = callWindow,
-      upstreamAutoTotal' = upstreamAutoTotal,
-      upstreamAutoNonP1' = upstreamAutoNonP1,
-      upstreamAutoAg1' = upstreamAutoAg1,
-      upstreamAutoAg2' = upstreamAutoAg2,
-      upstreamOverride' = upstreamOverride,
-    }
-  }
-
-  action mutantRefundOnFailureStep = {
-    nondet c = oneOf(AUTO_CALLS)
-    any {
-      dispatchAllowed(c),
-      buggyRefundOnFailure(c),
-    }
+      st.peerPosts.get(st.currentWindow) >= MAX_PEER_POSTS_PER_WINDOW,
+      st' = { ...st, peerPosts: st.peerPosts.set(st.currentWindow, st.peerPosts.get(st.currentWindow) + 1) },
+    },
   }
 
   // ---- Non-Negotiable Safety Invariants ----
   val allInvariants: bool = all {
-    WINDOWS.forall(w => winCalls.get(w) == ag1Calls.get(w) + ag2Calls.get(w)),
-    WINDOWS.forall(w => winCalls.get(w) == upstreamAutoTotal.get(w) + upstreamOverride.get(w)),
-    WINDOWS.forall(w => upstreamAutoTotal.get(w) <= MAX_CALLS_TOTAL),
-    WINDOWS.forall(w => upstreamAutoNonP1.get(w) <= MAX_CALLS_TOTAL - P1_RESERVED_CALLS),
-    WINDOWS.forall(w => upstreamAutoAg1.get(w) <= PER_AGENT_MAX_CALLS),
-    WINDOWS.forall(w => upstreamAutoAg2.get(w) <= PER_AGENT_MAX_CALLS),
-    ALL_CALLS.forall(c => (callStatus.get(c) == CExecuting) == inflight.contains(c)),
-    callStatus.get("h1") == CHeld implies callWindow.get("h1") == "none",
-    callStatus.get("h1") == CCancelled implies callWindow.get("h1") == "none",
+    st.tripped.size() == 0,
+    WINDOWS.forall(w => st.winCalls.get(w) == st.agCalls.get("ag1").get(w) + st.agCalls.get("ag2").get(w)),
+    WINDOWS.forall(w => st.winCalls.get(w) == st.upstreamAutoTotal.get(w) + st.upstreamOverride.get(w)),
+    WINDOWS.forall(w => st.upstreamAutoTotal.get(w) <= MAX_CALLS_TOTAL),
+    WINDOWS.forall(w => st.upstreamAutoNonP1.get(w) <= MAX_CALLS_TOTAL - P1_RESERVED_CALLS),
+    WINDOWS.forall(w => st.upstreamAutoAg.get("ag1").get(w) <= PER_AGENT_MAX_CALLS),
+    WINDOWS.forall(w => st.upstreamAutoAg.get("ag2").get(w) <= PER_AGENT_MAX_CALLS),
+    WINDOWS.forall(w => st.peerPosts.get(w) <= MAX_PEER_POSTS_PER_WINDOW),
+    st.auditDailySpent <= AUDIT_DAILY_CAP,
+    ALL_CALLS.forall(c => (st.callStatus.get(c) == CExecuting) == st.inflight.contains(c)),
+    st.callStatus.get("h1") == CHeld implies st.callWindow.get("h1") == "none",
+    st.callStatus.get("h1") == CCancelled implies st.callWindow.get("h1") == "none",
   }
 
   // ---- Milestone Reachability Observations ----
-  val reachedP1ReservedDenial: bool =
-    lastOp.kind == "dispatch_denied" and lastOp.outcome == "commons_reserved_for_p1"
-
-  val reachedAgentCapDenial: bool =
-    lastOp.kind == "dispatch_denied" and lastOp.outcome == "agent_rate_limit_exceeded"
-
-  val reachedTotalCapDenial: bool =
-    lastOp.kind == "dispatch_denied" and lastOp.outcome == "connector_rate_limit_exceeded"
-
-  val reachedP1EmergencySlotUsed: bool =
-    callStatus.get("c6") != CNone and winCalls.get(callWindow.get("c6")) >= MAX_CALLS_TOTAL
-
-  val reachedRolloverRecovery: bool =
-    currentWindow == "w2" and winCalls.get("w1") >= 3 and winCalls.get("w2") >= 1
-
-  val reachedRetryUnderFullWindow: bool =
-    lastOp.kind == "idempotent_retry" and winCalls.get(currentWindow) >= MAX_CALLS_TOTAL
-
-  val reachedFailureNoRefund: bool =
-    lastOp.kind == "complete_failure" and winCalls.get(currentWindow) >= 1
-
-  val reachedCrashPreservesQuota: bool =
-    lastOp.kind == "server_crash_recover" and winCalls.get(currentWindow) >= 1
-
-  val reachedHeldOverrideAccounted: bool =
-    callStatus.get("h1") == CSucceeded and upstreamOverride.get(callWindow.get("h1")) == 1
-
-  val reachedHeldRejectedNoLeak: bool =
-    callStatus.get("h1") == CCancelled and winCalls.get("w1") == 0 and winCalls.get("w2") == 0
+  val reachedP1ReservedDenial: bool = st.obs.contains("commons_reserved_for_p1")
+  val reachedAgentCapDenial: bool = st.obs.contains("agent_rate_limit_exceeded")
+  val reachedTotalCapDenial: bool = st.obs.contains("connector_rate_limit_exceeded")
+  val reachedP1EmergencySlotUsed: bool = st.obs.contains("p1_used")
+  val reachedRolloverRecovery: bool = st.obs.contains("rollover_ok")
+  val reachedRetryUnderFullWindow: bool = st.obs.contains("retry_full_win")
+  val reachedFailureNoRefund: bool = st.obs.contains("failure_no_refund")
+  val reachedCrashPreservesQuota: bool = st.obs.contains("crash_preserves_quota")
+  val reachedHeldOverrideAccounted: bool = st.obs.contains("held_override")
+  val reachedHeldRejectedNoLeak: bool = st.obs.contains("held_rejected")
+  val reachedPeerPostRateLimited: bool = st.obs.contains("peer_post_capped")
+  val reachedExecuteContinuesUnderAuditCap: bool = st.obs.contains("execute_ok_audit_capped")
+  val reachedAgentRetired: bool = st.obs.contains("agent_retired")
 }

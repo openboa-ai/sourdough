@@ -1,56 +1,75 @@
-"""Three Swappable Infrastructure Ports (`WorkerPort`, `SandboxProvider`, `SecretStore`)."""
+"""Three Swappable Infrastructure Ports: `WorkerPort`, `SandboxProvider`, and `SecretStore`."""
 
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Protocol
 
 if TYPE_CHECKING:
+    import asyncio
     import pathlib
-    from collections.abc import Mapping, Sequence
+    from collections.abc import AsyncIterator, Mapping, Sequence
 
     from sourdough.domain.types import (
+        GuestPaths,
         SandboxCommandResult,
-        WorkerSessionRequest,
-        WorkerSessionResult,
+        SandboxLaunchSpec,
+        WorkerRunResult,
+        WorkerRunSpec,
     )
 
 
-class WorkerPort(Protocol):
-    """Swappable native harness runner executing one isolated agent `Session`."""
+class SandboxProcess(Protocol):
+    """Handle to one running isolated worker process/container/MicroVM."""
 
-    async def run_session(self, request: WorkerSessionRequest) -> WorkerSessionResult:
-        """Spawn, stream logs, enforce timeout, and return observed outcome of one session."""
+    @property
+    def sandbox_id(self) -> str:
+        """Return unique identifier for the running sandbox instance."""
 
-    async def kill_session(self, session_id: str) -> None:
-        """Immediately terminate (`SIGKILL` / container kill) an active session."""
+    @property
+    def stdin(self) -> asyncio.StreamWriter | None:
+        """Return writable stdin pipe (for prompt delivery or ACP JSON-RPC)."""
+
+    @property
+    def stdout(self) -> asyncio.StreamReader | None:
+        """Return readable stdout pipe."""
+
+    @property
+    def stderr(self) -> asyncio.StreamReader | None:
+        """Return readable stderr pipe."""
+
+    async def write_stdin_and_close(self, data: bytes) -> None:
+        """Deliver bytes to worker stdin and close stdin cleanly."""
+
+    def iter_stdout_lines(self) -> AsyncIterator[str]:
+        """Yield decoded UTF-8 stdout lines as they arrive."""
+
+    def iter_stderr_lines(self) -> AsyncIterator[str]:
+        """Yield decoded UTF-8 stderr lines as they arrive."""
+
+    async def wait(self) -> int:
+        """Wait for sandbox exit and return process exit code."""
+
+    async def kill(self) -> None:
+        """Terminate the sandbox immediately (`0ms` kill switch)."""
+
+    async def cleanup(self) -> None:
+        """Release any temporary mounts, runtime handles, or concurrency slots."""
 
 
 class SandboxProvider(Protocol):
-    """Swappable isolated compute runtime for worker containment and air-gapped checks."""
+    """Port 1: Inverted compute isolation owning worker spawn, guest paths, and checks."""
 
-    @property
-    def is_oci(self) -> bool:
-        """Return True when sessions execute inside an isolated OCI container."""
-
-    def prepare_worker_launch(
+    def resolve_guest_paths(
         self,
         *,
-        session_id: str,
-        work_dir: pathlib.Path,
-        command: Sequence[str],
-        worker_env: Mapping[str, str],
-        writable: bool,
-        internal_network: str = "none",
-        extra_ro_mounts: Sequence[tuple[pathlib.Path, str]] = (),
-        extra_rw_paths: Sequence[pathlib.Path] = (),
-    ) -> tuple[list[str], dict[str, str], str | None]:
-        """Prepare sandboxed subprocess `(argv, host_env, sandbox_id)` for one worker session."""
+        host_work_dir: pathlib.Path,
+        company_clone_dir: pathlib.Path | None = None,
+        staged_config_dir: pathlib.Path | None = None,
+    ) -> GuestPaths:
+        """Translate host clone/config directories into guest-visible paths."""
 
-    async def kill_worker(self, sandbox_id: str) -> None:
-        """Immediately terminate an active worker sandbox (container kill for OCI, no-op host)."""
-
-    async def verify_network(self, internal_network: str) -> None:
-        """Fail-closed verify that `internal_network` is strictly isolated before launch."""
+    async def spawn_worker(self, spec: SandboxLaunchSpec) -> SandboxProcess:
+        """Spawn one isolated worker inside this sandbox provider."""
 
     async def run_airgapped_command(
         self,
@@ -60,20 +79,45 @@ class SandboxProvider(Protocol):
         timeout_seconds: int,
         env: Mapping[str, str] | None = None,
     ) -> SandboxCommandResult:
-        """Execute one command with zero network egress and zero secret mounts."""
+        """Execute a standing check or trigger precheck with zero network egress."""
+
+    async def verify_network(self, internal_network: str) -> None:
+        """Fail-closed verify that `internal_network` blocks direct internet egress."""
 
     async def reap_orphans(self) -> int:
-        """Reap any orphaned containers or sandboxes left from an interrupted process."""
+        """Reap orphaned managed sandboxes from prior crashed runs and return count reaped."""
+
+
+class WorkerPort(Protocol):
+    """Port 2: Execute one bounded agent `Run` via open `HarnessRegistry` or scripted driver."""
+
+    def default_provider_for_harness(self, harness: str) -> str | None:
+        """Return default LLM provider slug for `harness`, or `None` if external/scripted."""
+
+    async def run(self, spec: WorkerRunSpec) -> WorkerRunResult:
+        """Run one isolated agent invocation and return lossless token/cost telemetry."""
+
+    async def kill_run(self, run_id: str) -> None:
+        """Immediately terminate one active run by `run_id`."""
+
+    async def kill_all(self) -> None:
+        """Immediately terminate all active runs (`0ms` Company Pause)."""
 
 
 class SecretStore(Protocol):
-    """Swappable server-side encrypted credential store (never mounted in workers)."""
+    """Port 3: Server-side encrypted secret custody with rotation and revocation."""
 
-    def put(self, store_ref: str, plaintext: str) -> None:
-        """Encrypt and persist `plaintext` under `store_ref` atomically."""
+    def put(self, secret_id: str, version: int, plaintext: str) -> None:
+        """Encrypt and persist plaintext for `(secret_id, version)`."""
 
-    def get(self, store_ref: str) -> str:
-        """Decrypt and return `plaintext` strictly in server memory for outbound injection."""
+    def get(self, secret_id: str, version: int | None = None) -> str:
+        """Decrypt and return plaintext for `secret_id` (latest version if `version` is None)."""
 
-    def delete(self, store_ref: str) -> bool:
-        """Idempotently delete ciphertext at `store_ref`."""
+    def delete(self, secret_id: str) -> None:
+        """Permanently purge all encrypted versions of `secret_id`."""
+
+    def list_versions(self, secret_id: str) -> tuple[int, ...]:
+        """Return sorted persisted version numbers for `secret_id`."""
+
+    def active_plaintexts(self) -> tuple[str, ...]:
+        """Return all persisted plaintexts for server-side scrubbing initialization."""

@@ -2,10 +2,10 @@
 
 Sourdough separates its vocabulary into **two clean layers**:
 
-1. **AI-Native Company OS** — organizational primitives founders and autonomous companies operate in (`Company`, `Charter`, `Agent`, `Task`, `Trigger`, `Merge Gate`, `Proposal`, `Finding`, `Policy` & `Budget`).
-2. **Containment & Infrastructure** — standard engineering primitives (`Workspace`, `Session`, `Worker`, `Sandbox`, `Memory`, `Skill`, `Gateway`, `Connector`, `Secret`, `Audit`).
+1. **AI-Native Company OS** — organizational primitives founders and autonomous companies operate in (`Company`, `Charter`, `Agent`, `Work`, `Run`, `Trigger`, `Workspace`, `Changeset`, `Verification Gate`, `Finding`, `Proposal`, `Policy` & `Budget`).
+2. **External World, Memory & Portable Runtime** — standard boundary and containment primitives (`Connector`, `Secret`, `Action`, `Signal`, `Gateway`, `Company Memory`, `Agent Memory`, `Skill`, `Sandbox`, `Harness`, `Sub-Agent`, `Audit`).
 
-Every term below is the single canonical name across docs, code, schemas, APIs, CLI, and MCP tools.
+Every term below is the single canonical name across docs, schemas, code, REST `/api/v1`, CLI, `/mcp` tools, and `specs/formal/*.qnt`.
 
 ---
 
@@ -13,34 +13,39 @@ Every term below is the single canonical name across docs, code, schemas, APIs, 
 
 | Term | Meaning | Authoritative Owner |
 |---|---|---|
-| **`Company`** | One physically isolated autonomous organization running as a self-contained **Sovereign Node** (`state.db`, `workspace.git/`, `vault.enc`, `logs/`, `node.lock`). | [`platform/storage.md`](../platform/storage.md) |
-| **`Charter`** | The Company's living operating charter (`COMPANY.md`): purpose, thesis, strategy, risk posture, and non-goals—owned exclusively by the founder (agents propose edits only through a `Proposal`). | [`company-os/operating-model.md`](../company-os/operating-model.md) |
-| **`Agent`** | A persistent living AI member of a `Company` with an immutable identifier, `slug`, ownership summary, harness/model binding, `writable_path_globs`, and daily budget ceiling. | [`company-os/operating-model.md`](../company-os/operating-model.md) |
-| **`Task`** | A single-owner hierarchical deliverable (`standard \| review \| blind_research`, priority `1 \| 2 \| 3`) cleared through the deterministic `Merge Gate` or clean-room finding receipt. | [`company-os/operating-model.md`](../company-os/operating-model.md) |
-| **`Trigger`** | A `$0`-idle wake rule (`cron \| timer`) owned by an `Agent` that spawns a `Task` on fire (with optional `$0` pre-check command to skip idle runs). | [`company-os/operating-model.md`](../company-os/operating-model.md) |
-| **`Merge Gate`** | Deterministic `$0`-LLM server gate clearing submissions onto `main`: verifies freshness, protected paths, and pinned `main` `.sourdough/checks.json` inside an isolated air-gapped check environment, returning exact checked SHA and failures on rejection or recording `rollback_sha` (`[Undo]`) on merge. | [`company-os/operating-model.md`](../company-os/operating-model.md) |
-| **`Proposal`** | A server-persisted decision item surfaced strictly at the **4 Irreducible Human Stops** (`financial_threshold`, `authority_expansion`, `irreversible_external`, `unresolvable_deadlock`) for founder resolution (`approve \| steer \| reject \| reconcile`). | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
-| **`Finding`** | A persisted, evidence-backed insight, clean-room review attestation, or deduplicated deterministic OS anomaly surfaced upward to the founder's `Briefing`. | [`company-os/operating-model.md`](../company-os/operating-model.md) |
-| **`Policy` & `Budget`** | Deterministic server-side rules and hard ceilings—exact integer spend limits (`*_micros`), financial thresholds, protected paths, concurrency bounds, and `0ms` `Company Pause`. | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
+| **`Company`** | One physically isolated autonomous organization running as a self-contained **Sovereign Node** (`state.db`, `company.git/`, `vault.enc`, `logs/`, `node.lock`). | [`platform/storage.md`](../platform/storage.md) |
+| **`Charter`** | The Company's living operating charter (`COMPANY.md` inside `company.git`): purpose, strategy, taste priorities, risk posture, and non-goals—owned exclusively by the founder (`authority_expansion` `Proposal` required for edits). | [`company-os/operating-model.md`](../company-os/operating-model.md) |
+| **`Agent`** | A living persistent member of a `Company` with an immutable identifier, `slug`, standing `mandate`, open `harness` + `harness_options` binding, `writable_paths`, `allowed_connectors`, `daily_budget_micros`, `max_concurrent_runs`, and isolated `Agent Memory`. | [`company-os/operating-model.md`](../company-os/operating-model.md) |
+| **`Work`** | The single unified durable workstream and partitioned priority queue entry on the Company's shared Work Board (`open \| queued \| running \| waiting \| blocked \| done \| no_op \| failed \| cancelled`; `mode: execute \| audit \| isolated_research`). Covers founder directives, unclaimed board items, peer requests, trigger checks, and routed external stimuli; the `Agent` decides completion, silent `no_op`, `$0` `waiting`, or continued execution. | [`company-os/operating-model.md`](../company-os/operating-model.md) |
+| **`Run`** | One ephemeral isolated compute execution of a `Work` entry by an `Agent` inside a disposable `Sandbox` + `Harness`, owning ephemeral `/mcp` and `/llm-proxy` tokens, JSONL logs, and lossless raw token + exact-integer cost accounting. Torn down immediately on exit (`$0` idle). | [`runtime/workers-and-mcp.md`](../runtime/workers-and-mcp.md) |
+| **`Trigger`** | A `$0`-idle wake and routing rule (`cron \| timer \| signal`). Time rules run optional air-gapped `$0` prechecks and enqueue `claim_key`-deduplicated `Work`; `signal` rules route unmatched inbound `Signals` into `Work`. | [`company-os/operating-model.md`](../company-os/operating-model.md) |
+| **`Workspace`** | A Git repository surface the Company works on: one built-in `company` workspace (`company.git`: `Charter`, `.sourdough/`, `Memory`, `Skills`) plus `0..N` external `attached_git` workspaces. | [`platform/storage.md`](../platform/storage.md) |
+| **`Changeset`** | One immutable, host-staged, verified, independently 1-click `[Undo]`-able commit/merge onto a `Workspace` (`0..N` per `Work`; `0` for pure external, research, or `no_op` work). | [`platform/storage.md`](../platform/storage.md) |
+| **`Verification Gate`** | Unified three-tier server gate clearing `sourdough_submit` (`complete \| checkpoint \| no_op`): Tier 0 `$0` deterministic/ledger checks -> Tier 1 high-risk clean-room `audit` (with SHA-pinned auto-convergence on `approved`) -> Tier 2 4 Human Stops `Proposals`. | [`company-os/operating-model.md`](../company-os/operating-model.md) |
+| **`Finding`** | A persisted, verbatim-evidence-backed observation, OS anomaly, or clean-room `audit` verdict (`audited_changeset_id`, `outcome: approved \| changes_requested`, `observations[]`) on the Shared Evidence Board. | [`company-os/operating-model.md`](../company-os/operating-model.md) |
+| **`Proposal`** | A server-persisted sovereign decision surfaced strictly at the **4 Irreducible Human Stops** (`financial_threshold`, `authority_expansion`, `irreversible_external`, `unresolvable_deadlock`) pinned by `payload_sha256` (`approve \| steer \| reject \| reconcile`); non-empty `resolution_note` auto-mirrors into `Company Memory`. | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
+| **`Policy` & `Budget`** | Deterministic server-side rules and hard ceilings—exact integer spend limits (`*_micros`), financial thresholds, protected paths, partitioned queue capacity (`p1_reserved_slots`, `priority_aging_seconds`), commons quotas, active memory byte caps, and `0ms` `Company Pause`. | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
 
-*(Supporting Company OS term: **`Presence`** = three honest live states `waiting_on_you > working > quiet`; **`Briefing`** = `$0`-LLM compressed summary of pending proposals, recent merges, open findings, and spend.)*
+*(Supporting Company OS terms: **`Presence`** = three honest live states `waiting_on_you > working > quiet`; **`Briefing`** = `$0`-LLM compressed summary omitting `no_op` silence while exposing pending proposals, landed `Changesets` with `[Undo]` IDs, open `Findings`, and exact spend.)*
 
 ---
 
-## 2. Containment & Infrastructure Vocabulary
+## 2. External World, Memory & Portable Runtime Vocabulary
 
 | Term | Standard Engineering Role | Authoritative Owner |
 |---|---|---|
-| **`Workspace`** | The Company's single authoritative bare Git repository (`workspace.git/`); workers execute inside standalone local clones with zero `.git` pointers back to `workspace.git`. | [`platform/storage.md`](../platform/storage.md) |
-| **`Session`** | One bounded execution attempt of a `Task` by a `WorkerPort` harness, owning one ephemeral `/mcp` Bearer token, streaming JSONL log file on disk, and exact token/cost accounting. | [`runtime/workers-and-mcp.md`](../runtime/workers-and-mcp.md) |
-| **`Worker`** | A concrete `WorkerPort` implementation (`SubprocessHarnessWorker` for `codex`, `claude`, `gemini`, or `$0` `ScriptedWorker`) invoking a native agent harness inside containment. | [`runtime/workers-and-mcp.md`](../runtime/workers-and-mcp.md) |
-| **`Sandbox`** | Disposable isolated compute provided by `SandboxProvider` (`OciSandboxProvider` or fail-closed local `HostOsSandboxProvider`); standing checks always run air-gapped (`--network=none`). | [`runtime/workers-and-mcp.md`](../runtime/workers-and-mcp.md) |
-| **`Memory`** | Durable Markdown knowledge stored directly under `memory/` in the Git `Workspace`—read and searched natively by workers with zero derived database tables. | [`runtime/workers-and-mcp.md`](../runtime/workers-and-mcp.md) |
-| **`Skill`** | A reusable procedure following the `agentskills.io` open standard (`SKILL.md`) under `skills/` in the Git `Workspace` (built-in meta-skills `skills/learning/SKILL.md` and `skills/verification/SKILL.md` are protected paths). | [`runtime/workers-and-mcp.md`](../runtime/workers-and-mcp.md) |
-| **`Gateway`** | Single server-side zero-secret chokepoint (`OutboundGateway` + `LlmBudgetProxy`) mediating every external connector call and BYOK model request with SSRF DNS-pinning, secret injection, and idempotent `External Actions`. | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
-| **`Connector`** | A registered external HTTP or MCP capability attached to a `Company` with explicit host/method/path allowlists and optional server-side `Secret` injection. | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
-| **`Secret`** | An encrypted credential stored server-side via `SecretStore` and injected strictly inside `OutboundGateway` or `LlmBudgetProxy`—never mounted in worker compute. | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
-| **`Audit`** | Immutable, scrubbed append-only SQLite record (`audit_log`) of policy decisions, external calls, proposals, merges, pauses, and secret rotations. | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
+| **`Connector`** | A registered external HTTP or MCP capability with allowlists, server-owned risk rules, optional Query-First reconcile rules, commons rate-limit policy, and optional server-side `Secret`. | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
+| **`Secret`** | An encrypted credential stored server-side via `SecretStore` (`scope: connector \| llm_provider`) and injected strictly inside `Gateway`—never mounted in worker compute. | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
+| **`Action`** | An outbound mediated external call (`external_actions`) executed through `OutboundGateway` (`read \| external_write \| financial`) with idempotency, SSRF DNS-pinning, and Query-First reconciliation. | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
+| **`Signal`** | An inbound untrusted external event (`external_signals`) ingested via `POST /api/v1/signals` with `UNIQUE(connector_id, external_event_id)` deduplication and 4-step `Signal-Before-Wait` routing. | [`company-os/operating-model.md`](../company-os/operating-model.md) |
+| **`Gateway`** | Single server-side zero-secret chokepoint (`OutboundGateway` + `LlmBudgetProxy`) mediating every external `Action` and BYOK model call. | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
+| **`Company Memory`** | Institutional truth under `company:memory/company/`, guarded by Promotion Gate, hard active byte ceiling, founder `resolution_note` auto-mirroring, `[EXPIRED]` supersession, and Sleep-Time GC. | [`company-os/operating-model.md`](../company-os/operating-model.md) |
+| **`Agent Memory`** | Private durable working memory under `company:memory/agents/<slug>/`, writable strictly by `<slug>`, archived on agent retirement, surfaced via a `<= 2 KiB` lazy directory index. | [`company-os/operating-model.md`](../company-os/operating-model.md) |
+| **`Skill`** | A reusable procedure following the `agentskills.io` open standard (`company:skills/<slug>/SKILL.md`; built-in meta-skills protected; ablation-tested across model upgrades). | [`runtime/workers-and-mcp.md`](../runtime/workers-and-mcp.md) |
+| **`Sandbox`** | Disposable isolated compute provided by `SandboxProvider -> SandboxProcess` (OCI container, fail-closed host OS sandbox, or MicroVM; air-gapped for standing checks and prechecks). | [`runtime/workers-and-mcp.md`](../runtime/workers-and-mcp.md) |
+| **`Harness`** | A pluggable native agent runtime registered in `HarnessRegistry` via a thin `HarnessDriver` (`codex`, `claude`, `gemini`, generic `acp`, or `$0` `scripted`) supporting declarative `harness_options`. | [`runtime/workers-and-mcp.md`](../runtime/workers-and-mcp.md) |
+| **`Sub-Agent`** | **Not an OS entity.** Ephemeral internal parallelism spawned natively by a `Harness` strictly inside a `Run`'s `Sandbox`, inheriting containment, `/mcp` token, budget proxy, and `0ms` Pause automatically. | [`runtime/workers-and-mcp.md`](../runtime/workers-and-mcp.md) |
+| **`Audit`** | Immutable, scrubbed append-only SQLite record (`audit_log`) protected by `BEFORE UPDATE` and `BEFORE DELETE` abort triggers. | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
 
 - **Three Swappable Infrastructure Ports:** `WorkerPort` · `SandboxProvider` · `SecretStore` (see [`system.md`](system.md#4-open-core-boundary--three-swappable-infrastructure-ports)).
 
@@ -48,43 +53,51 @@ Every term below is the single canonical name across docs, code, schemas, APIs, 
 
 ## 3. Identifier, Unit & Event Naming Canon
 
-### 3.1 Canonical Identifiers & Foreign Keys (11 Prefixed Entities)
+### 3.1 Canonical Identifiers & Foreign Keys (14 Prefixed Entities)
 
 | Concept | Field / Foreign Key | Prefixed ID (`prefix_<uuidv7>`) |
 |---|---|---|
 | `Company` | `company_id` | `cmp_<uuidv7>` |
 | `Agent` | `agent_id` | `agt_<uuidv7>` |
-| `Task` | `task_id` (`parent_task_id`) | `tsk_<uuidv7>` |
+| `Workspace` | `workspace_id` | `wsp_<uuidv7>` |
 | `Trigger` | `trigger_id` | `trg_<uuidv7>` |
-| `Session` | `session_id` | `ses_<uuidv7>` |
-| `Proposal` | `proposal_id` | `prp_<uuidv7>` |
-| `External Action` | `external_action_id` | `act_<uuidv7>` |
+| `Work` | `work_id` (`parent_work_id`, `root_work_id`) | `wrk_<uuidv7>` |
+| `Run` | `run_id` | `run_<uuidv7>` |
+| `Changeset` | `changeset_id` | `chg_<uuidv7>` |
 | `Finding` | `finding_id` | `fnd_<uuidv7>` |
+| `Proposal` | `proposal_id` | `prp_<uuidv7>` |
 | `Connector` | `connector_id` | `con_<uuidv7>` |
 | `Secret` | `secret_id` | `sec_<uuidv7>` |
+| `Action` | `external_action_id` | `act_<uuidv7>` |
+| `Signal` | `external_signal_id` | `sig_<uuidv7>` |
 | `Audit` Entry | `audit_id` | `aud_<uuidv7>` |
 
-### 3.2 Units, Risk Classes & Events
+### 3.2 Units, Provenance, Risk Classes & Events
 - **Money & Ratios (`*_micros`, `*_bps`):** Exact 64-bit integer USD micro-units (`1 USD = 1_000_000 micros`) and basis points (`100% = 10_000 bps`). Never use floating-point numbers for money, budgets, or ratios.
 - **Explicit Units:** Suffix durations (`*_seconds`, `*_ms`), sizes (`*_bytes`), UTC RFC 3339 timestamps (`*_at`, fixed 27-char `YYYY-MM-DDTHH:MM:SS.ffffffZ`), and hex hashes (`*_sha256`).
 - **Actor Kind (`actor_type`):** Strictly `founder | agent | system`.
-- **Action Risk (`action_risk`):** Strictly `read | external_write | financial`. Unclassified mutating calls fail closed to `external_write` on allowlisted connectors (requiring a `Proposal`) and deny on non-allowlisted hosts.
-- **Event Names:** `<resource>.<past_tense_verb>` (e.g., `task.created`, `task.merged`, `session.started`, `proposal.requested`, `proposal.resolved`, `finding.recorded`, `company.paused`).
+- **Work Origin & Trust (`origin` × `trust_level`):** `origin` is `founder | agent | peer | trigger | signal`; `trust_level` is `founder | system | internal_peer | untrusted_external`. SQLite `CHECK` guarantees `origin = 'signal'` iff `trust_level = 'untrusted_external'`.
+- **Action Risk (`action_risk`):** Strictly `read | external_write | financial`. Unclassified mutating calls fail closed to `external_write` + `Proposal` on allowlisted connectors and deny on non-allowlisted hosts.
+- **Event Names:** `<resource>.<past_tense_verb>` (e.g., `work.created`, `work.claimed`, `work.waiting`, `run.started`, `changeset.merged`, `changeset.reverted`, `signal.received`, `proposal.resolved`, `finding.recorded`, `company.paused`).
 
 ---
 
 ## 4. Synonym Lock (Use This, Not That)
 
-| Use (Canonical) | Do Not Use (Drift Traps) |
+| Use (Canonical) | Do Not Use (Retired Legacy & Drift Traps) |
 |---|---|
 | `company` / `company_id` | `org`, `org_id`, `organization`, `tenant`, `tenant_id` |
 | `charter` (`COMPANY.md`) | `constitution`, `manifest`, `system_prompt` |
-| `agent` / `agent_id` | `employee`, `employee_id`, `bot`, `persona` |
-| `task` / `task_id` | `work_item`, `work_item_id`, `ticket`, `job` |
-| `session` / `session_id` | `run_id`, `conversation`, `thread` |
+| `agent` / `agent_id` | `employee`, `employee_id`, `bot`, `persona`, `sub_agent_hand` |
+| `work` / `work_id` | `task`, `task_id`, `work_item`, `work_item_id`, `ticket`, `job`, `inbox_item` |
+| `run` / `run_id` | `session`, `session_id`, `turn`, `conversation`, `thread` |
+| `trigger` / `trigger_id` | `schedule`, `cron_job`, `routine`, `automation`, `heartbeat` |
+| `workspace` / `workspace_id` | `workspace.git`, `desk`, `project_dir`, `custody_repo` |
+| `changeset` / `changeset_id` | `merge`, `pr`, `commit`, `patch` |
+| `Verification Gate` | `Merge Gate` |
+| `waiting` / `blocked` | `waiting_children`, `waiting_external`, `blocked_proposal` |
 | `proposal` / `proposal_id` | `approval`, `approval_id`, `decision_id`, `escalation_ticket` |
-| `trigger` / `trigger_id` | `cron_job`, `routine`, `automation` |
-| `workspace` | `desk`, `project_dir`, `custody_repo` |
+| `signal` / `external_signal_id` | `webhook`, `inbound_event`, `notification`, `inbox_message` |
 | `gateway` | `egress_router`, `proxy_service` |
 | `connector` | `plugin`, `integration` |
 | `secret` | `credential`, `vault_item` |

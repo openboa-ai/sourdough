@@ -1,820 +1,669 @@
-"""Standard `git` CLI workspace manager with zero-trust host-staged mirroring and CAS merges."""
+"""Zero-trust host `git` CLI adapter (`shell=False`, explicit timeouts, CAS `update-ref`)."""
 
 from __future__ import annotations
 
+import asyncio
 import os
+import pathlib
 import re
 import shutil
-import stat
-import subprocess
-import uuid
-from dataclasses import dataclass
-from types import MappingProxyType
+import tempfile
 from typing import TYPE_CHECKING, Final
 
 from sourdough.domain.errors import ConflictError, InvariantError, NotFoundError, ValidationError
-from sourdough.domain.policy import normalize_repo_path, parse_checks_config
+from sourdough.platform.host_files import (
+    delete_relpath_nofollow,
+    mirror_untrusted_tree,
+    write_relpath_nofollow,
+)
 
 if TYPE_CHECKING:
-    import pathlib
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
-    from sourdough.domain.types import TaskMode
-
-_GIT_TIMEOUT_SECONDS: Final[int] = 60
-_MAX_STAGE_FILES: Final[int] = 5_000
-_MAX_STAGE_DIRS: Final[int] = 1_000
-_MAX_STAGE_DEPTH: Final[int] = 64
-_MAX_STAGE_FILE_BYTES: Final[int] = 10 * 1024 * 1024
-_MAX_STAGE_TOTAL_BYTES: Final[int] = 50 * 1024 * 1024
-_REF_TOKEN_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
-_HFS_IGNORABLE_RE: Final[re.Pattern[str]] = re.compile(
-    r"[\u200c-\u200f\u202a-\u202e\u206a-\u206f\ufeff]"
-)
-_GIT_ENV_BASE: Final[Mapping[str, str]] = MappingProxyType(
-    {
-        "GIT_TERMINAL_PROMPT": "0",
-        "GIT_CONFIG_NOSYSTEM": "1",
-        "GIT_CONFIG_GLOBAL": "/dev/null",
-        "GIT_ALLOW_PROTOCOL": "file",
-        "GIT_AUTHOR_NAME": "Sourdough",
-        "GIT_AUTHOR_EMAIL": "sourdough@local",
-        "GIT_COMMITTER_NAME": "Sourdough",
-        "GIT_COMMITTER_EMAIL": "sourdough@local",
-    }
-)
+DEFAULT_GIT_TIMEOUT_SECONDS: Final[float] = 60.0
+_GIT_SHA_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{40}\Z")
+_GIT_REF_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9._/-]{1,200}\Z")
+_SAFE_GIT_ENV_KEYS: Final[tuple[str, ...]] = ("PATH", "HOME", "LANG", "LC_ALL")
 
 
-@dataclass(frozen=True, slots=True)
-class StagedSnapshot:
-    """Immutable host-verified commit snapshot pushed to `refs/tasks/<task_id>`."""
-
-    commit_sha: str
-    changed_paths: tuple[str, ...]
-    has_changes: bool
-
-
-def _git_env() -> dict[str, str]:
-    env = dict(_GIT_ENV_BASE)
-    env["PATH"] = os.environ.get("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
+def _clean_git_env() -> dict[str, str]:
+    env = {k: os.environ[k] for k in _SAFE_GIT_ENV_KEYS if k in os.environ}
+    env.setdefault("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin")
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = "/dev/null"
     return env
 
 
-def _run_git_bytes(
+def _validate_sha(sha: str) -> str:
+    if _GIT_SHA_RE.fullmatch(sha) is None:
+        raise ValidationError("invalid_git_sha", f"Invalid Git SHA: {sha!r}")
+    return sha
+
+
+def _validate_ref(ref: str) -> str:
+    if _GIT_REF_RE.fullmatch(ref) is None or ".." in ref or ref.startswith(("/", "-")):
+        raise ValidationError("invalid_git_ref", f"Invalid Git ref: {ref!r}")
+    return ref
+
+
+async def run_git(
     args: Sequence[str],
     *,
-    cwd: pathlib.Path,
-    timeout_seconds: int = _GIT_TIMEOUT_SECONDS,
-) -> subprocess.CompletedProcess[bytes]:
+    cwd: pathlib.Path | None = None,
+    timeout: float = DEFAULT_GIT_TIMEOUT_SECONDS,
+    check: bool = True,
+) -> tuple[int, str, str]:
+    """Run host `git` with `shell=False`, isolated config, and explicit timeout."""
+    proc = await asyncio.create_subprocess_exec(
+        "git",
+        *args,
+        cwd=str(cwd) if cwd is not None else None,
+        env=_clean_git_env(),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
     try:
-        return subprocess.run(
-            ["git", *args],
-            cwd=str(cwd),
-            env=_git_env(),
-            capture_output=True,
-            text=False,
-            timeout=timeout_seconds,
+        out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
+    except TimeoutError as exc:
+        proc.kill()
+        await proc.wait()
+        raise InvariantError("git_timeout", f"git {' '.join(args[:2])} timed out.") from exc
+    code = proc.returncode if proc.returncode is not None else -1
+    out = out_b.decode("utf-8", errors="replace")
+    err = err_b.decode("utf-8", errors="replace")
+    if check and code != 0:
+        raise InvariantError(
+            "git_command_failed",
+            f"git {' '.join(args[:3])} failed (rc={code}): {err.strip() or out.strip()}",
+        )
+    return code, out, err
+
+
+async def init_bare_company_repo(
+    bare_dir: pathlib.Path,
+    *,
+    initial_files: Mapping[str, str],
+    default_branch: str = "main",
+) -> str:
+    """Create a bare Git repo seeded with `initial_files` on `default_branch` and return HEAD."""
+    branch = _validate_ref(default_branch)
+    bare_dir.parent.mkdir(parents=True, exist_ok=True)
+    if bare_dir.exists():
+        raise ConflictError("repo_exists", f"Repository already exists: {bare_dir}")
+    await run_git(("init", "--bare", f"--initial-branch={branch}", str(bare_dir)))
+    with tempfile.TemporaryDirectory(prefix="sd-git-seed-") as tmp:
+        seed_dir = pathlib.Path(tmp) / "seed"
+        await run_git(("clone", str(bare_dir), str(seed_dir)))
+        await run_git(("checkout", "-B", branch), cwd=seed_dir)
+        for rel_path, content in sorted(initial_files.items()):
+            target = seed_dir / rel_path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        await run_git(("add", "-A"), cwd=seed_dir)
+        await run_git(
+            (
+                "-c",
+                "user.name=Sourdough OS",
+                "-c",
+                "user.email=sourdough@local",
+                "commit",
+                "-m",
+                "Initialize company workspace",
+            ),
+            cwd=seed_dir,
+        )
+        await run_git(("push", "origin", f"HEAD:refs/heads/{branch}"), cwd=seed_dir)
+    return await resolve_ref_sha(bare_dir, f"refs/heads/{branch}")
+
+
+async def resolve_ref_sha(repo_path: pathlib.Path, ref: str = "HEAD") -> str:
+    """Resolve `ref` inside `repo_path` to its 40-hex commit SHA."""
+    safe_ref = _validate_ref(ref)
+    code, out, _ = await run_git(
+        (
+            *_repo_flag(repo_path),
+            "rev-parse",
+            "--verify",
+            f"{safe_ref}^{{commit}}",
+        ),
+        check=False,
+    )
+    if code != 0:
+        raise NotFoundError("git_ref_not_found", f"Git ref {ref!r} not found in {repo_path}.")
+    return _validate_sha(out.strip())
+
+
+def _repo_flag(repo_path: pathlib.Path) -> tuple[str, str]:
+    if (repo_path / "HEAD").is_file() and not (repo_path / ".git").exists():
+        return ("--git-dir", str(repo_path))
+    return ("-C", str(repo_path))
+
+
+async def read_file_at_ref(
+    repo_path: pathlib.Path, rel_path: str, *, ref: str = "refs/heads/main"
+) -> str:
+    """Read UTF-8 file text at `ref:rel_path` without checking out a working tree."""
+    safe_ref = _validate_ref(ref)
+    code, out, _ = await run_git(
+        (*_repo_flag(repo_path), "show", f"{safe_ref}:{rel_path}"),
+        check=False,
+    )
+    if code != 0:
+        raise NotFoundError("workspace_file_not_found", f"File {rel_path!r} not found at {ref!r}.")
+    return out
+
+
+async def list_files_at_ref(
+    repo_path: pathlib.Path, *, ref: str = "refs/heads/main", prefix: str = ""
+) -> tuple[str, ...]:
+    """List tracked file paths under `prefix` at `ref`."""
+    safe_ref = _validate_ref(ref)
+    args = [*_repo_flag(repo_path), "ls-tree", "-r", "--name-only", safe_ref]
+    if prefix:
+        args.extend(["--", prefix])
+    code, out, _ = await run_git(args, check=False)
+    if code != 0:
+        return ()
+    return tuple(sorted(line.strip() for line in out.splitlines() if line.strip()))
+
+
+async def clone_standalone(
+    repo_path: pathlib.Path,
+    dest_dir: pathlib.Path,
+    *,
+    commit_sha: str,
+    wip_ref: str | None = None,
+) -> bool:
+    """Create standalone worker clone at `commit_sha`, replaying `wip_ref` delta onto it.
+
+    Returns `True` if `wip_ref` conflicted against `commit_sha` (leaving the clone cleanly at
+    `commit_sha` so the caller can surface the conflict explicitly), else `False`.
+    """
+    sha = _validate_sha(commit_sha)
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    await run_git(("clone", "--no-hardlinks", str(repo_path), str(dest_dir)))
+    await run_git(("checkout", "--detach", sha), cwd=dest_dir)
+    wip_conflicted = False
+    if wip_ref is not None:
+        safe_wip = _validate_ref(wip_ref)
+        code, _, _ = await run_git(("fetch", "origin", safe_wip), cwd=dest_dir, check=False)
+        if code == 0:
+            cp_code, _, _ = await run_git(
+                (
+                    "-c",
+                    "user.name=Sourdough OS",
+                    "-c",
+                    "user.email=sourdough@local",
+                    "cherry-pick",
+                    "--no-commit",
+                    "FETCH_HEAD",
+                ),
+                cwd=dest_dir,
+                check=False,
+            )
+            if cp_code == 0:
+                await run_git(("reset",), cwd=dest_dir, check=False)
+            else:
+                await run_git(("cherry-pick", "--abort"), cwd=dest_dir, check=False)
+                await run_git(("reset", "--hard", sha), cwd=dest_dir)
+                await run_git(("clean", "-fd"), cwd=dest_dir)
+                wip_conflicted = True
+    await run_git(("remote", "remove", "origin"), cwd=dest_dir)
+    return wip_conflicted
+
+
+async def prepare_merged_check_tree(
+    repo_path: pathlib.Path,
+    dest_dir: pathlib.Path,
+    *,
+    branch_head_sha: str,
+    checked_sha: str,
+) -> None:
+    """Materialize the exact merged tree of `checked_sha` onto `branch_head_sha` for checks."""
+    head = _validate_sha(branch_head_sha)
+    cand = _validate_sha(checked_sha)
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    await run_git(("clone", "--no-hardlinks", str(repo_path), str(dest_dir)))
+    await run_git(("checkout", "--detach", head), cwd=dest_dir)
+    if cand != head:
+        await run_git(("fetch", "--no-tags", "origin", cand), cwd=dest_dir, check=False)
+        code, out, err = await run_git(
+            (
+                "-c",
+                "user.name=Sourdough OS",
+                "-c",
+                "user.email=sourdough@local",
+                "merge",
+                "--no-ff",
+                "-m",
+                "Standing check merge",
+                cand,
+            ),
+            cwd=dest_dir,
             check=False,
         )
-    except subprocess.TimeoutExpired as exc:
-        raise InvariantError("git_timeout", f"git {' '.join(args[:2])} timed out.") from exc
+        if code != 0:
+            raise ConflictError(
+                "merge_conflict",
+                f"Changeset {cand[:8]} conflicted against {head[:8]}: {(err or out).strip()[:200]}",
+            )
+    await run_git(("remote", "remove", "origin"), cwd=dest_dir)
 
 
-def _run_git(
-    args: Sequence[str],
-    *,
-    cwd: pathlib.Path,
-    timeout_seconds: int = _GIT_TIMEOUT_SECONDS,
-) -> subprocess.CompletedProcess[str]:
-    proc = _run_git_bytes(args, cwd=cwd, timeout_seconds=timeout_seconds)
-    return subprocess.CompletedProcess(
-        proc.args,
-        proc.returncode,
-        proc.stdout.decode("utf-8", errors="replace"),
-        proc.stderr.decode("utf-8", errors="replace"),
+async def _run_git_stdout_bytes(args: Sequence[str]) -> bytes | None:
+    proc = await asyncio.create_subprocess_exec(
+        "git",
+        *args,
+        env=_clean_git_env(),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
     )
-
-
-def _run_git_ok(args: Sequence[str], *, cwd: pathlib.Path) -> str:
-    proc = _run_git(args, cwd=cwd)
-    if proc.returncode != 0:
-        detail = (proc.stderr or proc.stdout).strip()[:400]
-        raise InvariantError("git_failed", f"git {' '.join(args[:2])} failed: {detail}")
-    return proc.stdout.strip()
-
-
-def _validate_sha(value: str, label: str) -> str:
-    clean = value.strip().lower()
-    if len(clean) != 40 or any(ch not in "0123456789abcdef" for ch in clean):
-        raise ValidationError("invalid_git_sha", f"Invalid {label}: {value!r}")
-    return clean
-
-
-def _validate_ref_token(value: str, label: str) -> str:
-    if (
-        not value
-        or _REF_TOKEN_RE.fullmatch(value) is None
-        or ".." in value
-        or value.endswith((".", ".lock"))
-    ):
-        raise ValidationError("invalid_git_ref", f"Invalid {label}: {value!r}")
-    return value
-
-
-def _validate_commit_message(message: str, label: str = "message") -> str:
-    if "\x00" in message or not message.strip():
-        raise ValidationError("invalid_commit_message", f"Invalid {label}.")
-    return message.strip()
-
-
-def _sanitize_summary(summary: str) -> str:
-    lines: list[str] = []
-    for raw in summary.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        cleaned = "".join(ch for ch in raw if ch >= " " or ch == "\t").strip()
-        low = cleaned.lower()
-        if low.startswith("sourdough-") and ":" in low:
-            continue
-        if cleaned:
-            lines.append(cleaned)
-    return "\n".join(lines) or "Merge task"
-
-
-def _normalize_dotgit_name(name: str) -> str:
-    stripped = _HFS_IGNORABLE_RE.sub("", name).rstrip(" .")
-    return stripped.lower()
-
-
-def _is_forbidden_git_segment(name: str) -> bool:
-    return _normalize_dotgit_name(name) in {".git", ".gitmodules"}
-
-
-def _assert_safe_repo_path(raw_path: str) -> str:
-    norm = normalize_repo_path(raw_path)
-    if any(_is_forbidden_git_segment(part) for part in norm.split("/")):
-        raise ValidationError("unsafe_clone_entry", f"Forbidden git metadata path: {norm}")
-    return norm
-
-
-def _clear_staging_worktree(staging_dir: pathlib.Path) -> None:
-    """Clear all non-`.git` top-level entries in `staging_dir` before streaming files in."""
-    for entry in list(staging_dir.iterdir()):
-        if entry.name == ".git":
-            continue
-        if entry.is_symlink() or not entry.is_dir():
-            entry.unlink()
-        else:
-            shutil.rmtree(entry)
-
-
-def _stream_regular_file_nofollow(
-    parent_fd: int,
-    name: str,
-    rel_path: str,
-    dest_path: pathlib.Path,
-    *,
-    root_dev: int,
-    counters: list[int],
-) -> None:
-    """Copy one verified regular file in 64 KiB chunks directly into `dest_path` (O(1) RAM)."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(name, flags, dir_fd=parent_fd)
-    except OSError as exc:
-        raise ValidationError("unsafe_clone_entry", f"Unsafe file entry: {rel_path}") from exc
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_dev != root_dev:
-            raise ValidationError("unsafe_clone_entry", f"Non-regular/hardlinked file: {rel_path}")
-        if st.st_size > _MAX_STAGE_FILE_BYTES:
-            raise ValidationError("stage_file_too_large", f"File exceeds byte cap: {rel_path}")
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
-        wflags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-        mode = 0o755 if (st.st_mode & 0o111) else 0o644
-        out_fd = os.open(str(dest_path), wflags, mode)
-        try:
-            file_total = 0
-            while chunk := os.read(fd, 65536):
-                file_total += len(chunk)
-                if file_total > _MAX_STAGE_FILE_BYTES:
-                    raise ValidationError("stage_file_too_large", f"File grew past cap: {rel_path}")
-                counters[0] += len(chunk)
-                if counters[0] > _MAX_STAGE_TOTAL_BYTES:
-                    raise ValidationError("stage_byte_limit", "Submission exceeds max total size.")
-                view = memoryview(chunk)
-                while view:
-                    written = os.write(out_fd, view)
-                    if written <= 0:
-                        raise OSError("Short write (0 bytes) while staging worker file.")
-                    view = view[written:]
-            os.fchmod(out_fd, mode)
-        finally:
-            os.close(out_fd)
-    except OSError as exc:
-        raise ValidationError("unsafe_clone_entry", f"Failed reading entry: {rel_path}") from exc
-    finally:
-        os.close(fd)
-
-
-def _walk_worker_subdir(
-    dir_fd: int,
-    name: str,
-    rel: str,
-    *,
-    staging_dir: pathlib.Path,
-    root_dev: int,
-    depth: int,
-    seen: set[str],
-    counters: list[int],
-) -> None:
-    counters[1] += 1
-    if counters[1] > _MAX_STAGE_DIRS:
-        raise ValidationError("stage_dir_limit", "Submission exceeds max directory count.")
-    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    try:
-        child_fd = os.open(name, dir_flags, dir_fd=dir_fd)
-    except OSError as exc:
-        raise ValidationError("unsafe_clone_entry", f"Unsafe directory: {rel}") from exc
-    try:
-        if os.fstat(child_fd).st_dev != root_dev:
-            raise ValidationError("unsafe_clone_entry", f"Mount crossing rejected: {rel}")
-        _walk_worker_dir(
-            child_fd,
-            rel,
-            staging_dir=staging_dir,
-            root_dev=root_dev,
-            depth=depth + 1,
-            seen=seen,
-            counters=counters,
-        )
-    finally:
-        os.close(child_fd)
-
-
-def _collect_worker_file(
-    dir_fd: int,
-    name: str,
-    rel: str,
-    *,
-    staging_dir: pathlib.Path,
-    root_dev: int,
-    seen: set[str],
-    counters: list[int],
-) -> None:
-    if len(seen) >= _MAX_STAGE_FILES:
-        raise ValidationError("stage_file_limit", "Submission exceeds maximum file count.")
-    norm = _assert_safe_repo_path(rel)
-    if norm != rel or norm in seen:
-        raise ValidationError(
-            "unsafe_clone_entry", f"Noncanonical or colliding filename rejected: {rel!r}"
-        )
-    seen.add(norm)
-    _stream_regular_file_nofollow(
-        dir_fd, name, rel, staging_dir / norm, root_dev=root_dev, counters=counters
-    )
-
-
-def _validate_entry_name(name: str, prefix: str) -> str:
-    if "\\" in name or name != name.strip() or "\x00" in name:
-        raise ValidationError("unsafe_clone_entry", f"Noncanonical filename rejected: {name!r}")
-    rel = f"{prefix}/{name}" if prefix else name
-    if _is_forbidden_git_segment(name):
-        raise ValidationError("unsafe_clone_entry", f"Forbidden git metadata path: {rel}")
-    return rel
-
-
-def _walk_worker_dir(
-    dir_fd: int,
-    prefix: str,
-    *,
-    staging_dir: pathlib.Path,
-    root_dev: int,
-    depth: int,
-    seen: set[str],
-    counters: list[int],
-) -> None:
-    """Recursively validate and stream regular files (`counters=[total_bytes, dir_count]`)."""
-    if depth > _MAX_STAGE_DEPTH:
-        raise ValidationError("stage_depth_limit", "Submission exceeds maximum directory depth.")
-    for name in sorted(os.listdir(dir_fd)):
-        if not prefix and name == ".git":
-            continue
-        rel = _validate_entry_name(name, prefix)
-        try:
-            st = os.lstat(name, dir_fd=dir_fd)
-        except OSError as exc:
-            raise ValidationError("unsafe_clone_entry", f"Unreadable entry: {rel}") from exc
-        if stat.S_ISLNK(st.st_mode):
-            raise ValidationError("symlink_rejected", f"Symlink rejected in submission: {rel}")
-        if stat.S_ISDIR(st.st_mode):
-            if st.st_dev != root_dev:
-                raise ValidationError("unsafe_clone_entry", f"Mount crossing rejected: {rel}")
-            _walk_worker_subdir(
-                dir_fd,
-                name,
-                rel,
-                staging_dir=staging_dir,
-                root_dev=root_dev,
-                depth=depth,
-                seen=seen,
-                counters=counters,
-            )
-            continue
-        if not stat.S_ISREG(st.st_mode):
-            raise ValidationError("unsafe_clone_entry", f"Special file rejected: {rel}")
-        _collect_worker_file(
-            dir_fd,
-            name,
-            rel,
-            staging_dir=staging_dir,
-            root_dev=root_dev,
-            seen=seen,
-            counters=counters,
-        )
-
-
-class GitWorkspace:
-    """Host-owned bare Git workspace with zero-trust standalone clone staging and CAS merges."""
-
-    def __init__(self, company_dir: pathlib.Path) -> None:
-        """Bind workspace paths under `<company_dir>`."""
-        self._company_dir = company_dir.resolve()
-        self._bare_dir = self._company_dir / "workspace.git"
-        self._staging_root = self._company_dir / "staging"
-        self._clones_root = self._company_dir / "clones"
-
-    @property
-    def bare_dir(self) -> pathlib.Path:
-        """Return canonical bare repository path (`workspace.git`)."""
-        return self._bare_dir
-
-    @property
-    def clones_root(self) -> pathlib.Path:
-        """Return untrusted per-session clones directory."""
-        return self._clones_root
-
-    @property
-    def staging_root(self) -> pathlib.Path:
-        """Return host-only ephemeral staging/merge/check directory."""
-        return self._staging_root
-
-    def _new_staging_dir(self, prefix: str) -> pathlib.Path:
-        self._staging_root.mkdir(parents=True, exist_ok=True)
-        target = self._staging_root / f"{prefix}-{uuid.uuid4().hex[:12]}"
-        target.mkdir(parents=True, exist_ok=False)
-        return target
-
-    def _clone_bare_at(self, dest: pathlib.Path, sha: str) -> None:
-        _run_git_ok(["clone", "--quiet", str(self._bare_dir), str(dest)], cwd=self._staging_root)
-        _run_git_ok(["checkout", "--quiet", "--detach", sha], cwd=dest)
-
-    def _materialize_isolated_commit(self, dest: pathlib.Path, target_sha: str) -> None:
-        """Fetch strictly reachable objects for `target_sha` with zero hardlinks or `origin`."""
-        dest.mkdir(parents=True, exist_ok=True)
-        _run_git_ok(["init", "--quiet", "--initial-branch=work"], cwd=dest)
-        _run_git_ok(
-            [
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack",
-                str(self._bare_dir),
-                target_sha,
-            ],
-            cwd=dest,
-        )
-        _run_git_ok(["checkout", "--quiet", "-B", "work", "FETCH_HEAD"], cwd=dest)
-        shutil.rmtree(dest / ".git" / "hooks", ignore_errors=True)
-
-    def init_workspace(self, *, charter_md: str, checks_json: str | None = None) -> str:
-        """Atomically initialize bare `workspace.git` with initial `COMPANY.md` commit on `main`."""
-        if self._bare_dir.exists():
-            if (
-                _run_git(
-                    ["rev-parse", "--verify", "refs/heads/main"], cwd=self._bare_dir
-                ).returncode
-                == 0
-            ):
-                raise ConflictError("workspace_exists", "workspace.git is already initialized.")
-            obj_dir = self._bare_dir / "objects"
-            has_objects = obj_dir.is_dir() and any(
-                p.is_file() for p in obj_dir.rglob("*") if p.name not in {".gitkeep"}
-            )
-            if has_objects:
-                raise InvariantError(
-                    "corrupt_workspace",
-                    "workspace.git contains git objects without refs/heads/main; refusing wipe.",
-                )
-            shutil.rmtree(self._bare_dir, ignore_errors=True)
-        tmp_bare = self._company_dir / f".workspace.git.init.{uuid.uuid4().hex[:12]}"
-        staging = self._new_staging_dir("init")
-        try:
-            tmp_bare.mkdir(parents=True, exist_ok=True)
-            _run_git_ok(
-                ["init", "--bare", "--initial-branch=main", str(tmp_bare)], cwd=self._company_dir
-            )
-            _run_git_ok(["init", "--initial-branch=main"], cwd=staging)
-            (staging / "COMPANY.md").write_text(charter_md, encoding="utf-8")
-            if checks_json is not None:
-                (staging / ".sourdough").mkdir(parents=True, exist_ok=True)
-                (staging / ".sourdough" / "checks.json").write_text(checks_json, encoding="utf-8")
-            _run_git_ok(["add", "-A"], cwd=staging)
-            _run_git_ok(
-                ["commit", "--quiet", "-m", "chore: initialize company charter"], cwd=staging
-            )
-            _run_git_ok(["remote", "add", "origin", str(tmp_bare)], cwd=staging)
-            _run_git_ok(["push", "--quiet", "origin", "HEAD:refs/heads/main"], cwd=staging)
-            tmp_bare.rename(self._bare_dir)
-            return self.main_sha()
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
-            if tmp_bare.exists():
-                shutil.rmtree(tmp_bare, ignore_errors=True)
-
-    def main_sha(self) -> str:
-        """Return exact 40-char commit SHA of `refs/heads/main`."""
-        return _validate_sha(
-            _run_git_ok(["rev-parse", "refs/heads/main"], cwd=self._bare_dir), "main_sha"
-        )
-
-    def read_blob_at_ref(self, ref: str, rel_path: str) -> bytes:
-        """Read raw binary blob bytes at `ref:rel_path` (blocks option injection & directories)."""
-        if (
-            not ref
-            or ref.startswith("-")
-            or any(tok in ref for tok in (":", "..", "@{", "\x00"))
-            or any(ch.isspace() for ch in ref)
-        ):
-            raise ValidationError("invalid_git_ref", f"Invalid ref: {ref!r}")
-        norm = _assert_safe_repo_path(rel_path)
-        rev = _run_git(
-            ["rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}"], cwd=self._bare_dir
-        )
-        if rev.returncode != 0:
-            raise NotFoundError("ref_not_found", f"Commit ref not found: {ref!r}")
-        commit_sha = _validate_sha(rev.stdout, "commit_sha")
-        proc = _run_git_bytes(["cat-file", "blob", f"{commit_sha}:{norm}"], cwd=self._bare_dir)
-        if proc.returncode != 0:
-            raise NotFoundError("file_not_found", f"Blob {norm!r} not found at {ref!r}.")
-        return proc.stdout
-
-    def read_file_at_ref(self, ref: str, rel_path: str) -> str:
-        """Read UTF-8 blob contents at `ref:rel_path` (raises ValidationError on binary data)."""
-        raw = self.read_blob_at_ref(ref, rel_path)
-        try:
-            return raw.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            raise ValidationError(
-                "non_utf8_blob", f"File {rel_path!r} is not valid UTF-8."
-            ) from exc
-
-    def list_changed_paths(self, base_sha: str, head_sha: str) -> tuple[str, ...]:
-        """Return sorted changed paths on `head_sha` vs merge-base with `base_sha` (no renames)."""
-        b_sha, h_sha = _validate_sha(base_sha, "base_sha"), _validate_sha(head_sha, "head_sha")
-        proc = _run_git(
-            [
-                "diff",
-                "--no-renames",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--name-only",
-                "-z",
-                f"{b_sha}...{h_sha}",
-            ],
-            cwd=self._bare_dir,
-        )
-        if proc.returncode != 0:
-            raise InvariantError("git_failed", f"git diff failed: {proc.stderr.strip()[:300]}")
-        if not proc.stdout:
-            return ()
-        return tuple(sorted({normalize_repo_path(p) for p in proc.stdout.split("\x00") if p}))
-
-    def _publish_staged_main_cas(self, staging: pathlib.Path, old_main: str, *, label: str) -> str:
-        """Fetch `HEAD` from `staging` into `workspace.git` and atomically CAS `refs/heads/main`."""
-        new_sha = _validate_sha(_run_git_ok(["rev-parse", "HEAD"], cwd=staging), label)
-        _run_git_ok(["fetch", "--quiet", str(staging), new_sha], cwd=self._bare_dir)
-        upd = _run_git(["update-ref", "refs/heads/main", new_sha, old_main], cwd=self._bare_dir)
-        if upd.returncode != 0:
-            raise ConflictError("main_moved", "refs/heads/main advanced concurrently.")
-        return new_sha
-
-    def _find_commit_by_trailer(
-        self, trailer_key: str, expected_value: str, *, merges_only: bool, label: str
-    ) -> str | None:
-        args = ["log", "refs/heads/main", "--first-parent"]
-        if merges_only:
-            args.append("--merges")
-        args.append(f"--format=%H%x00%(trailers:key={trailer_key},valueonly,separator=%x1f)%x00")
-        proc = _run_git(args, cwd=self._bare_dir)
-        if proc.returncode != 0:
-            raise InvariantError("git_failed", f"git log failed: {proc.stderr.strip()[:300]}")
-        parts = proc.stdout.split("\x00")
-        for idx in range(0, len(parts) - 1, 2):
-            sha_raw = parts[idx].strip()
-            vals = [v.strip() for v in parts[idx + 1].split("\x1f") if v.strip()]
-            if sha_raw and expected_value in vals:
-                return _validate_sha(sha_raw, label)
+        out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=DEFAULT_GIT_TIMEOUT_SECONDS)
+    except TimeoutError:
+        proc.kill()
+        await proc.wait()
         return None
+    return out_b if proc.returncode == 0 else None
 
-    def write_protected_file(
-        self,
-        *,
-        rel_path: str,
-        content: str,
-        message: str,
-        expected_main_sha: str | None = None,
-    ) -> str:
-        """Commit a founder-authorized file edit onto `main` via atomic CAS `update-ref`."""
-        norm = _assert_safe_repo_path(rel_path)
-        clean_msg = _validate_commit_message(message)
-        old_main = self.main_sha()
+
+def _parse_raw_z_diff(raw: bytes) -> tuple[list[str], list[tuple[str, str]]]:
+    """Parse `git diff -z --raw --no-renames` into `(deletes, [(rel_path, new_mode), ...])`."""
+    tokens = raw.split(b"\x00")
+    deletes: list[str] = []
+    writes: list[tuple[str, str]] = []
+    idx = 0
+    while idx + 1 < len(tokens):
+        header_b = tokens[idx]
+        path_b = tokens[idx + 1]
+        idx += 2
+        if not header_b or not path_b:
+            continue
+        header = header_b.decode("utf-8", errors="replace").lstrip(":")
+        parts = header.split()
+        if len(parts) < 5:
+            continue
+        new_mode, status = parts[1], parts[4]
+        rel_path = path_b.decode("utf-8", errors="strict")
+        if status == "D":
+            deletes.append(rel_path)
+        else:
+            writes.append((rel_path, new_mode))
+    return deletes, writes
+
+
+def _is_git_metadata_path(rel_path: str) -> bool:
+    return any(p.lower() in {".git", ".gitmodules"} for p in pathlib.PurePosixPath(rel_path).parts)
+
+
+async def sync_clone_non_overlapping_files(
+    repo_path: pathlib.Path,
+    clone_dir: pathlib.Path,
+    *,
+    old_base_sha: str,
+    new_base_sha: str,
+    skip_paths: frozenset[str] = frozenset(),
+) -> None:
+    """Sync intervening file changes from `new_base_sha` via `dir_fd` + `O_NOFOLLOW`."""
+    old_sha = _validate_sha(old_base_sha)
+    new_sha = _validate_sha(new_base_sha)
+    if old_sha == new_sha:
+        return
+    raw_diff = await _run_git_stdout_bytes(
+        [*_repo_flag(repo_path), "diff", "-z", "--raw", "--no-renames", old_sha, new_sha]
+    )
+    if raw_diff is None:
+        raise InvariantError(
+            "git_sync_diff_failed",
+            f"Failed to compute git diff {old_sha[:8]}..{new_sha[:8]} during clone sync.",
+        )
+    if not raw_diff:
+        return
+    deletes, writes = _parse_raw_z_diff(raw_diff)
+    for rel_path in deletes:
+        if rel_path in skip_paths or _is_git_metadata_path(rel_path):
+            continue
+        delete_relpath_nofollow(clone_dir, rel_path)
+    for rel_path, new_mode in writes:
         if (
-            expected_main_sha is not None
-            and _validate_sha(expected_main_sha, "expected_main_sha") != old_main
+            rel_path in skip_paths
+            or _is_git_metadata_path(rel_path)
+            or new_mode not in {"100644", "100755"}
         ):
-            raise ConflictError("main_moved", "refs/heads/main moved since read.")
-        staging = self._new_staging_dir("founder")
-        try:
-            self._clone_bare_at(staging, old_main)
-            dest = staging / norm
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            dest.write_text(content, encoding="utf-8")
-            _run_git_ok(["add", "--", norm], cwd=staging)
-            if not _run_git_ok(["status", "--porcelain"], cwd=staging):
-                return old_main
-            _run_git_ok(["commit", "--quiet", "-m", clean_msg], cwd=staging)
-            return self._publish_staged_main_cas(staging, old_main, label="new_sha")
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
-
-    def prepare_worker_clone(
-        self, session_id: str, *, mode: TaskMode, ref_sha: str | None = None
-    ) -> pathlib.Path:
-        """Materialize an isolated worker clone containing only reachable objects of `ref_sha`."""
-        if mode not in {"standard", "review", "blind_research"}:
-            raise ValidationError("invalid_task_mode", f"Unsupported clone mode: {mode!r}")
-        safe_sid = _validate_ref_token(session_id, "session_id")
-        self._clones_root.mkdir(parents=True, exist_ok=True)
-        clone_dir = self._clones_root / safe_sid
-        if clone_dir.exists():
-            shutil.rmtree(clone_dir)
-        if mode == "blind_research":
-            clone_dir.mkdir(parents=True, exist_ok=False)
-            return clone_dir
-        target_sha = _validate_sha(ref_sha or self.main_sha(), "ref_sha")
-        self._materialize_isolated_commit(clone_dir, target_sha)
-        return clone_dir
-
-    def stage_worker_snapshot(
-        self,
-        clone_dir: pathlib.Path,
-        *,
-        task_id: str,
-        base_sha: str,
-        message: str,
-    ) -> StagedSnapshot:
-        """Zero-trust stream `clone_dir` (excluding `.git/`) into host staging and push task ref."""
-        safe_tid = _validate_ref_token(task_id, "task_id")
-        b_sha = _validate_sha(base_sha, "base_sha")
-        clean_msg = _validate_commit_message(message)
-        dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-        staging = self._new_staging_dir("stage")
-        try:
-            try:
-                root_fd = os.open(str(clone_dir), dir_flags)
-            except OSError as exc:
-                raise ValidationError(
-                    "unsafe_clone_entry", "Invalid worker clone directory."
-                ) from exc
-            try:
-                self._clone_bare_at(staging, b_sha)
-                _clear_staging_worktree(staging)
-                root_dev = os.fstat(root_fd).st_dev
-                _walk_worker_dir(
-                    root_fd,
-                    "",
-                    staging_dir=staging,
-                    root_dev=root_dev,
-                    depth=0,
-                    seen=set(),
-                    counters=[0, 0],
-                )
-            finally:
-                os.close(root_fd)
-            _run_git_ok(["add", "-A", "--", "."], cwd=staging)
-            if not _run_git_ok(["status", "--porcelain"], cwd=staging):
-                changed_vs_main = self.list_changed_paths(self.main_sha(), b_sha)
-                return StagedSnapshot(
-                    commit_sha=b_sha, changed_paths=changed_vs_main, has_changes=False
-                )
-            _run_git_ok(["commit", "--quiet", "-m", clean_msg], cwd=staging)
-            checked_sha = _validate_sha(
-                _run_git_ok(["rev-parse", "HEAD"], cwd=staging), "checked_sha"
-            )
-            for line in _run_git_ok(["ls-tree", "-r", checked_sha], cwd=staging).splitlines():
-                if line.split(" ", 1)[0] in {"120000", "160000"}:
-                    raise ValidationError("unsafe_tree_mode", "Forbidden symlink/gitlink mode.")
-            _run_git_ok(
-                ["push", "--quiet", "--force", "origin", f"{checked_sha}:refs/tasks/{safe_tid}"],
-                cwd=staging,
-            )
-            changed_vs_main = self.list_changed_paths(self.main_sha(), checked_sha)
-            return StagedSnapshot(
-                commit_sha=checked_sha, changed_paths=changed_vs_main, has_changes=True
-            )
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
-
-    def _merge_check_into(self, check_dir: pathlib.Path, c_sha: str, m_sha: str) -> None:
-        self._materialize_isolated_commit(check_dir, m_sha)
-        _run_git_ok(
-            [
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--upload-pack=git -c uploadpack.allowAnySHA1InWant=true upload-pack",
-                str(self._bare_dir),
-                c_sha,
-            ],
-            cwd=check_dir,
+            continue
+        blob = await _run_git_stdout_bytes(
+            [*_repo_flag(repo_path), "show", f"{new_sha}:{rel_path}"]
         )
-        proc = _run_git(["merge", "--no-commit", "--no-ff", "FETCH_HEAD"], cwd=check_dir)
-        if proc.returncode != 0:
-            raise ConflictError("merge_conflict", f"Merge conflict checking {c_sha} on {m_sha}.")
-        # Pin `.sourdough/**` strictly to trusted `main` so candidates cannot poison check scripts.
-        sourdough_dir = check_dir / ".sourdough"
-        if sourdough_dir.exists() or sourdough_dir.is_symlink():
-            if sourdough_dir.is_dir() and not sourdough_dir.is_symlink():
-                shutil.rmtree(sourdough_dir)
-            else:
-                sourdough_dir.unlink()
-        has_pinned = _run_git(["ls-tree", m_sha, ".sourdough"], cwd=check_dir)
-        if has_pinned.returncode == 0 and has_pinned.stdout.strip():
-            _run_git_ok(["checkout", m_sha, "--", ".sourdough"], cwd=check_dir)
-        shutil.rmtree(check_dir / ".git" / "hooks", ignore_errors=True)
-
-    def prepare_check_worktree(self, *, checked_sha: str, main_sha: str) -> pathlib.Path:
-        """Create an isolated check worktree (no hardlinks, no `origin`) for air-gapped checks."""
-        c_sha = _validate_sha(checked_sha, "checked_sha")
-        m_sha = _validate_sha(main_sha, "main_sha")
-        check_dir = self._new_staging_dir("check")
-        try:
-            self._merge_check_into(check_dir, c_sha, m_sha)
-        except BaseException:
-            shutil.rmtree(check_dir, ignore_errors=True)
-            raise
-        return check_dir
-
-    def _format_merge_trailers(
-        self,
-        *,
-        merge_id: str,
-        task_id: str,
-        agent_id: str | None,
-        session_id: str | None,
-        reviewed_by: Sequence[str],
-    ) -> list[str]:
-        trailers = [
-            f"Sourdough-Merge-Id: {_validate_ref_token(merge_id, 'merge_id')}",
-            f"Sourdough-Task-Id: {_validate_ref_token(task_id, 'task_id')}",
-        ]
-        if agent_id is not None:
-            trailers.append(f"Sourdough-Agent-Id: {_validate_ref_token(agent_id, 'agent_id')}")
-        if session_id is not None:
-            trailers.append(
-                f"Sourdough-Session-Id: {_validate_ref_token(session_id, 'session_id')}"
+        if blob is None:
+            raise InvariantError(
+                "git_sync_blob_failed",
+                f"Failed to read git blob {new_sha[:8]}:{rel_path} during clone sync.",
             )
-        for entry in sorted(set(reviewed_by)):
-            parts = entry.split(":")
-            if len(parts) != 2:
-                raise ValidationError(
-                    "invalid_trailer",
-                    f"reviewed_by entry must be '<agent_id>:<finding_id>': {entry!r}",
-                )
-            rev_aid = _validate_ref_token(parts[0], "reviewer_agent_id")
-            rev_fid = _validate_ref_token(parts[1], "reviewer_finding_id")
-            trailers.append(f"Sourdough-Reviewed-By: {rev_aid}:{rev_fid}")
-        return trailers
+        file_mode = 0o755 if new_mode == "100755" else 0o644
+        write_relpath_nofollow(clone_dir, rel_path, blob, mode=file_mode)
 
-    def merge_into_main(
-        self,
-        *,
-        checked_sha: str,
-        expected_main_sha: str,
-        merge_id: str,
-        task_id: str,
-        summary: str,
-        agent_id: str | None = None,
-        session_id: str | None = None,
-        reviewed_by: Sequence[str] = (),
-    ) -> str:
-        """Merge `checked_sha` onto `expected_main_sha` via `--no-ff` + atomic CAS `update-ref`."""
-        c_sha = _validate_sha(checked_sha, "checked_sha")
-        old_main = _validate_sha(expected_main_sha, "expected_main_sha")
-        trailers = self._format_merge_trailers(
-            merge_id=merge_id,
-            task_id=task_id,
-            agent_id=agent_id,
-            session_id=session_id,
-            reviewed_by=reviewed_by,
+
+async def stage_mirror_commit(
+    repo_path: pathlib.Path,
+    untrusted_clone: pathlib.Path,
+    staging_root: pathlib.Path,
+    *,
+    base_sha: str,
+    target_ref: str,
+    commit_message: str,
+    author_name: str = "Sourdough Agent",
+    author_email: str = "agent@sourdough.local",
+    validate_staged: Callable[[pathlib.Path, tuple[str, ...]], None] | None = None,
+) -> tuple[str, tuple[str, ...]]:
+    """Mirror `untrusted_clone` via `O_NOFOLLOW` into a host clone, validate, commit, and push.
+
+    `validate_staged`, when provided, executes strictly on the host-only `stage_dir` snapshot
+    before any commit or push touches `repo_path` (zero TOCTOU, zero pre-scan Git object leak).
+    Returns `(new_commit_sha, changed_paths)`. Returns `(base_sha, ())` if clean/no diff.
+    """
+    base = _validate_sha(base_sha)
+    ref = _validate_ref(target_ref)
+    staging_root.mkdir(parents=True, exist_ok=True)
+    stage_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-stage-", dir=str(staging_root)))
+    try:
+        await run_git(("clone", str(repo_path), str(stage_dir)))
+        await run_git(("checkout", "--detach", base), cwd=stage_dir)
+        mirror_untrusted_tree(untrusted_clone, stage_dir)
+        await run_git(("add", "-A"), cwd=stage_dir)
+        raw_names = await _run_git_stdout_bytes(
+            ("-C", str(stage_dir), "diff", "--cached", "--name-only", "--no-renames", "-z")
         )
-        if c_sha == old_main:
-            raise ValidationError("empty_submission", "Cannot merge an unchanged commit onto main.")
-        staging = self._new_staging_dir("merge")
-        try:
-            self._clone_bare_at(staging, old_main)
-            msg = f"{_sanitize_summary(summary)}\n\n" + "\n".join(trailers)
-            proc = _run_git(["merge", "--no-ff", "-m", msg, c_sha], cwd=staging)
-            if proc.returncode != 0:
-                raise ConflictError("merge_conflict", f"Merge conflict landing {c_sha}.")
-            new_sha = _validate_sha(_run_git_ok(["rev-parse", "HEAD"], cwd=staging), "merge_sha")
-            if new_sha == old_main:
-                raise ValidationError("empty_submission", "Submitted commit is already on main.")
-            checks_file = staging / ".sourdough" / "checks.json"
-            if checks_file.is_symlink():
-                raise ValidationError("invalid_checks_config", "checks.json cannot be symlink.")
-            if checks_file.exists():
-                try:
-                    parse_checks_config(checks_file.read_text(encoding="utf-8"))
-                except (OSError, UnicodeDecodeError, ValidationError) as exc:
-                    raise ValidationError("invalid_checks_config", str(exc)) from exc
-            return self._publish_staged_main_cas(staging, old_main, label="merge_sha")
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
-
-    def find_merge_commit_by_id(self, merge_id: str) -> str | None:
-        """Locate a first-parent merge commit on `main` carrying trailer `Sourdough-Merge-Id`."""
-        return self._find_commit_by_trailer(
-            "Sourdough-Merge-Id",
-            _validate_ref_token(merge_id, "merge_id"),
-            merges_only=True,
-            label="merge_sha",
-        )
-
-    def read_merge_provenance_trailers(
-        self, commit_sha: str
-    ) -> tuple[str | None, str | None, tuple[str, ...]]:
-        """Read `Sourdough-Agent-Id`, `Sourdough-Session-Id`, and `Sourdough-Reviewed-By`."""
-        sha = _validate_sha(commit_sha, "commit_sha")
-        proc = _run_git(["log", "-1", "--format=%B", sha], cwd=self._bare_dir)
-        if proc.returncode != 0:
-            return None, None, ()
-        paragraphs = [p for p in proc.stdout.strip().split("\n\n") if p.strip()]
-        if not paragraphs:
-            return None, None, ()
-        agent_id: str | None = None
-        session_id: str | None = None
-        reviewed_by: list[str] = []
-        for raw_line in paragraphs[-1].splitlines():
-            line = raw_line.strip()
-            if line.startswith("Sourdough-Agent-Id:"):
-                val = line.split(":", 1)[1].strip()
-                if val:
-                    agent_id = val
-            elif line.startswith("Sourdough-Session-Id:"):
-                val = line.split(":", 1)[1].strip()
-                if val:
-                    session_id = val
-            elif line.startswith("Sourdough-Reviewed-By:"):
-                val = line.split(":", 1)[1].strip()
-                if val:
-                    reviewed_by.append(val)
-        return agent_id, session_id, tuple(sorted(set(reviewed_by)))
-
-    def revert_merge_commit(self, *, merge_sha: str, expected_main_sha: str, reason: str) -> str:
-        """Revert a `--no-ff` merge commit (`-m 1 --no-commit`) via host staging and CAS ref."""
-        m_sha = _validate_sha(merge_sha, "merge_sha")
-        old_main = _validate_sha(expected_main_sha, "expected_main_sha")
-        parents_proc = _run_git(["rev-list", "--parents", "-n", "1", m_sha], cwd=self._bare_dir)
-        if parents_proc.returncode != 0 or not parents_proc.stdout.strip():
-            raise NotFoundError("commit_not_found", f"Merge commit not found: {m_sha}")
-        if len(parents_proc.stdout.strip().split()) < 3:
-            raise ValidationError("not_a_merge_commit", f"Commit {m_sha} is not a merge commit.")
-        anc = _run_git(["merge-base", "--is-ancestor", m_sha, old_main], cwd=self._bare_dir)
-        if anc.returncode != 0:
-            raise ConflictError("commit_not_on_main", f"Commit {m_sha} is not an ancestor of main.")
-        staging = self._new_staging_dir("revert")
-        try:
-            self._clone_bare_at(staging, old_main)
-            proc = _run_git(["revert", "-m", "1", "--no-commit", m_sha], cwd=staging)
-            if proc.returncode != 0:
-                raise ConflictError("revert_conflict", f"Revert conflict on {m_sha}.")
-            if _run_git(["diff", "--cached", "--quiet"], cwd=staging).returncode == 0:
-                raise ConflictError("revert_noop", f"Reverting {m_sha} produced no changes.")
-            clean_reason = _sanitize_summary(reason) if reason.strip() else "Founder undo"
-            msg = (
-                f"revert: undo {m_sha[:12]}\n\nReason: {clean_reason}\n\n"
-                f"Sourdough-Revert-Of: {m_sha}"
+        if raw_names is None:
+            raise InvariantError(
+                "git_stage_diff_failed", "Failed to enumerate staged submission paths."
             )
-            _run_git_ok(["commit", "--quiet", "-m", msg], cwd=staging)
-            return self._publish_staged_main_cas(staging, old_main, label="revert_sha")
-        finally:
-            shutil.rmtree(staging, ignore_errors=True)
-
-    def find_revert_commit_for_merge(self, merge_sha: str) -> str | None:
-        """Locate a first-parent revert commit on `main` carrying `Sourdough-Revert-Of`."""
-        return self._find_commit_by_trailer(
-            "Sourdough-Revert-Of",
-            _validate_sha(merge_sha, "merge_sha"),
-            merges_only=False,
-            label="revert_sha",
+        changed = tuple(
+            sorted(p.decode("utf-8", errors="strict") for p in raw_names.split(b"\x00") if p)
         )
+        if not changed:
+            return base, ()
+        if validate_staged is not None:
+            validate_staged(stage_dir, changed)
+        await run_git(
+            (
+                "-c",
+                f"user.name={author_name}",
+                "-c",
+                f"user.email={author_email}",
+                "commit",
+                "-m",
+                commit_message,
+            ),
+            cwd=stage_dir,
+        )
+        _, head_out, _ = await run_git(("rev-parse", "HEAD"), cwd=stage_dir)
+        new_sha = _validate_sha(head_out.strip())
+        await run_git(("push", "--force", "origin", f"HEAD:{ref}"), cwd=stage_dir)
+        return new_sha, changed
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+async def update_ref_cas(
+    repo_path: pathlib.Path,
+    *,
+    ref: str,
+    new_sha: str,
+    expected_old_sha: str,
+) -> None:
+    """Atomically advance `ref` from `expected_old_sha` to `new_sha` via Git CAS."""
+    safe_ref = _validate_ref(ref)
+    n_sha = _validate_sha(new_sha)
+    o_sha = _validate_sha(expected_old_sha)
+    code, _, err = await run_git(
+        (*_repo_flag(repo_path), "update-ref", safe_ref, n_sha, o_sha),
+        check=False,
+    )
+    if code != 0:
+        raise ConflictError("git_cas_conflict", f"CAS update-ref failed for {safe_ref}: {err}")
+
+
+async def _publish_branch_cas(
+    repo_path: pathlib.Path,
+    source_dir: pathlib.Path,
+    *,
+    branch: str,
+    new_sha: str,
+    expected_old_sha: str,
+) -> None:
+    """Publish `new_sha` from `source_dir` onto `repo_path`'s `branch` with atomic CAS."""
+    _, bare_out, _ = await run_git((*_repo_flag(repo_path), "rev-parse", "--is-bare-repository"))
+    if bare_out.strip() == "true":
+        code, _, err = await run_git(
+            (
+                "push",
+                "origin",
+                f"HEAD:refs/heads/{branch}",
+                f"--force-with-lease=refs/heads/{branch}:{expected_old_sha}",
+            ),
+            cwd=source_dir,
+            check=False,
+        )
+        if code != 0:
+            raise ConflictError("git_cas_conflict", f"CAS push failed for {branch}: {err.strip()}")
+        return
+
+    head_code, head_out, _ = await run_git(
+        ("-C", str(repo_path), "symbolic-ref", "-q", "HEAD"), check=False
+    )
+    checked_out_target = head_code == 0 and head_out.strip() == f"refs/heads/{branch}"
+    if checked_out_target:
+        _, status_out, _ = await run_git(("-C", str(repo_path), "status", "--porcelain"))
+        if status_out.strip():
+            raise ConflictError(
+                "workspace_worktree_dirty",
+                f"Attached Git workspace {repo_path.name!r} has uncommitted changes on {branch!r}.",
+            )
+    await run_git(("-C", str(repo_path), "fetch", str(source_dir), "HEAD"))
+    await update_ref_cas(
+        repo_path,
+        ref=f"refs/heads/{branch}",
+        new_sha=new_sha,
+        expected_old_sha=expected_old_sha,
+    )
+    if checked_out_target:
+        await run_git(("-C", str(repo_path), "read-tree", "-u", "--reset", "HEAD"))
+
+
+async def merge_changeset_cas(
+    repo_path: pathlib.Path,
+    staging_root: pathlib.Path,
+    *,
+    branch: str,
+    checked_sha: str,
+    expected_branch_sha: str,
+    commit_subject: str,
+    trailers: Mapping[str, str],
+) -> str:
+    """Merge `checked_sha` onto `branch` with `--no-ff` + trailers and CAS `update-ref`."""
+    safe_branch = _validate_ref(branch)
+    c_sha = _validate_sha(checked_sha)
+    old_sha = _validate_sha(expected_branch_sha)
+    staging_root.mkdir(parents=True, exist_ok=True)
+    merge_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-merge-", dir=str(staging_root)))
+    try:
+        await run_git(("clone", str(repo_path), str(merge_dir)))
+        await run_git(("checkout", "--detach", old_sha), cwd=merge_dir)
+        await run_git(("fetch", "origin", c_sha), cwd=merge_dir)
+        trailer_lines = "\n".join(f"{k}: {v}" for k, v in sorted(trailers.items()))
+        full_msg = f"{commit_subject}\n\n{trailer_lines}\n"
+        code, _, err = await run_git(
+            (
+                "-c",
+                "user.name=Sourdough OS",
+                "-c",
+                "user.email=sourdough@local",
+                "merge",
+                "--no-ff",
+                "-m",
+                full_msg,
+                "FETCH_HEAD",
+            ),
+            cwd=merge_dir,
+            check=False,
+        )
+        if code != 0:
+            raise ConflictError("merge_conflict", f"Merge conflict on {safe_branch}: {err.strip()}")
+        _, out, _ = await run_git(("rev-parse", "HEAD"), cwd=merge_dir)
+        merge_sha = _validate_sha(out.strip())
+        await _publish_branch_cas(
+            repo_path,
+            merge_dir,
+            branch=safe_branch,
+            new_sha=merge_sha,
+            expected_old_sha=old_sha,
+        )
+        return merge_sha
+    finally:
+        shutil.rmtree(merge_dir, ignore_errors=True)
+
+
+async def revert_changeset_cas(
+    repo_path: pathlib.Path,
+    staging_root: pathlib.Path,
+    *,
+    branch: str,
+    merge_sha: str,
+    expected_branch_sha: str,
+    reason: str,
+) -> str:
+    """Revert `merge_sha` (`-m 1`) onto `branch` via CAS `force-with-lease` (`409` on conflict)."""
+    safe_branch = _validate_ref(branch)
+    m_sha = _validate_sha(merge_sha)
+    old_sha = _validate_sha(expected_branch_sha)
+    staging_root.mkdir(parents=True, exist_ok=True)
+    rev_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-revert-", dir=str(staging_root)))
+    try:
+        await run_git(("clone", str(repo_path), str(rev_dir)))
+        await run_git(("checkout", "--detach", old_sha), cwd=rev_dir)
+        code, _, err = await run_git(
+            (
+                "-c",
+                "user.name=Sourdough OS",
+                "-c",
+                "user.email=sourdough@local",
+                "revert",
+                "-m",
+                "1",
+                "--no-edit",
+                m_sha,
+            ),
+            cwd=rev_dir,
+            check=False,
+        )
+        if code != 0:
+            raise ConflictError("revert_conflict", f"Revert conflict for {m_sha}: {err.strip()}")
+        await run_git(
+            (
+                "-c",
+                "user.name=Sourdough OS",
+                "-c",
+                "user.email=sourdough@local",
+                "commit",
+                "--amend",
+                "-m",
+                f"Revert changeset {m_sha[:12]}\n\nReason: {reason}\n",
+            ),
+            cwd=rev_dir,
+        )
+        _, out, _ = await run_git(("rev-parse", "HEAD"), cwd=rev_dir)
+        reverted_sha = _validate_sha(out.strip())
+        await _publish_branch_cas(
+            repo_path,
+            rev_dir,
+            branch=safe_branch,
+            new_sha=reverted_sha,
+            expected_old_sha=old_sha,
+        )
+        return reverted_sha
+    finally:
+        shutil.rmtree(rev_dir, ignore_errors=True)
+
+
+async def find_commit_by_trailer(
+    repo_path: pathlib.Path,
+    *,
+    branch: str,
+    trailer_key: str,
+    trailer_value: str,
+) -> str | None:
+    """Locate a commit on `branch` containing `trailer_key: trailer_value` for crash convergence."""
+    safe_branch = _validate_ref(branch)
+    needle = f"{trailer_key}: {trailer_value}"
+    code, out, _ = await run_git(
+        (
+            *_repo_flag(repo_path),
+            "log",
+            f"refs/heads/{safe_branch}",
+            "--fixed-strings",
+            f"--grep={needle}",
+            "--format=%H",
+            "-n",
+            "1",
+        ),
+        check=False,
+    )
+    if code != 0 or not out.strip():
+        return None
+    return _validate_sha(out.strip())
+
+
+async def commit_direct_files_cas(
+    repo_path: pathlib.Path,
+    staging_root: pathlib.Path,
+    *,
+    branch: str,
+    expected_branch_sha: str,
+    files: Mapping[str, str],
+    commit_message: str,
+) -> str:
+    """Commit founder/system files directly onto `branch` using CAS `force-with-lease`."""
+    safe_branch = _validate_ref(branch)
+    old_sha = _validate_sha(expected_branch_sha)
+    staging_root.mkdir(parents=True, exist_ok=True)
+    work_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-direct-", dir=str(staging_root)))
+    try:
+        await run_git(("clone", str(repo_path), str(work_dir)))
+        await run_git(("checkout", "--detach", old_sha), cwd=work_dir)
+        for rel, content in sorted(files.items()):
+            target = work_dir / rel
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+        await run_git(("add", "-A"), cwd=work_dir)
+        _, diff_out, _ = await run_git(("diff", "--cached", "--name-only"), cwd=work_dir)
+        if not diff_out.strip():
+            return old_sha
+        await run_git(
+            (
+                "-c",
+                "user.name=Sourdough OS",
+                "-c",
+                "user.email=sourdough@local",
+                "commit",
+                "-m",
+                commit_message,
+            ),
+            cwd=work_dir,
+        )
+        _, out, _ = await run_git(("rev-parse", "HEAD"), cwd=work_dir)
+        new_sha = _validate_sha(out.strip())
+        await _publish_branch_cas(
+            repo_path,
+            work_dir,
+            branch=safe_branch,
+            new_sha=new_sha,
+            expected_old_sha=old_sha,
+        )
+        return new_sha
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)

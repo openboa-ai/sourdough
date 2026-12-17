@@ -1,105 +1,90 @@
-# Company Operating Model, Merge Gate, Autonomy & Human Experience
+# Company Operating Model, Verification Gate, Memory & Autonomy
 
-Sourdough treats the **organization—not a single chat or task—as the unit of autonomy**, built for **99% human absence**.
-
----
-
-## 1. Charter (`COMPANY.md`), `.sourdough/**` & Persistent Agents
-
-- **`COMPANY.md` (`Charter`):** Lives at the root of `main` in `workspace.git`. Declares purpose, strategy, taste priorities, risk posture, and non-goals. Injected into worker briefs as authoritative direction; protected from unilateral agent edits (`authority_expansion` Human Stop).
-- **`.sourdough/checks.json`:** Lives on `main` (protected path, editable by founder via `PUT /api/v1/workspace/protected-file`) declaring deterministic standing-check commands (`name`, `command: list[str]`, `timeout_seconds`) executed at `$0` LLM cost by `Merge Gate`. Malformed or invalid `.sourdough/checks.json` **fails closed** (never treated as zero passing checks).
-- **Persistent Living `Agents`:** Registered in SQLite `agents` with a stable `slug`, ownership summary, harness/model binding, `writable_path_globs`, and `daily_budget_micros`. Agents are never boxed into rigid job-role enums. Paused agents hold queued work until resumed; retiring an agent disables its triggers and cancels unstarted queued work cleanly.
+Sourdough treats the **organization—not a single chat or ticket—as the unit of autonomy**, built for **99% human absence** inside a living asynchronous world.
 
 ---
 
-## 2. Single-Owner `Tasks`, Context Freshness & Parallel Composition
+## 1. Charter (`COMPANY.md`), `.sourdough/**` & Living `Agents`
 
-Every deliverable runs as a single-owner `Task` (`depth` `0..3`, `priority` `1..3`) with one of three structural modes:
-
-1. **`standard`** — Full write access inside an untrusted standalone clone of the task branch; clears deliverables exclusively through `sourdough_submit` (`Merge Gate`).
-2. **`review`** — Clean-room verification on a read-only standalone clone at `tasks.target_sha` with zero write privileges, **zero `sourdough_external_call` access**, and **zero `sourdough_request_decision` access**; completes strictly by emitting an evidence-backed `Finding` (`reviewed_sha`, `outcome: approved | changes_requested`, and symmetric verbatim `evidence.observations`).
-3. **`blind_research`** — Executes inside an empty directory with zero company repository files; may query allowlisted external research connectors without risking private-workspace exfiltration; completes strictly by emitting an evidence-backed `Finding`.
-
-### Claim Deduplication & Exclusive Path Leases (`claim_key` + `owned_paths`)
-- **Active Claim Deduplication (`tasks.claim_key`):** Any task (root or spawned child) may declare a case-insensitive ASCII `claim_key` (1–128 chars). A SQLite partial `UNIQUE` index (`idx_tasks_active_claim_key`) guarantees at most one active (`queued | running | waiting_children | blocked_proposal`) task holds a given `claim_key` (`409 claim_key_active` otherwise) and auto-releases it on any terminal status (`done | failed | cancelled`).
-- **Exclusive Write Leases (`tasks.owned_paths_json`):** Any `standard` task may declare concrete repo-relative path prefixes (`owned_paths`, no wildcards, recursively covered by the target agent's `writable_path_globs`). Inside `BEGIN IMMEDIATE`, Sourdough enforces exact segment-boundary prefix disjointness across all active non-ancestor tasks (allowing a parent to delegate sub-paths to children while rejecting sibling or unrelated overlaps with `409 owned_paths_conflict`). `Merge Gate` rejects any submission modifying files outside its own `owned_paths` (`owned_paths`) or colliding with any other active non-ancestor task's lease (`owned_paths_conflict`)—both pre-check (including approved `gated_merge` fulfillment) and again inside `BEGIN IMMEDIATE` before merge or proposal/review gating.
-
-### Zero-Lost-Update Context Freshness (`updates_json` + `expected_update_seq`)
-When new facts, founder steering, proposal outcomes, or child-task completions arrive while a task is queued or active:
-- Sourdough appends `{seq, received_at, source, text}` to `tasks.updates_json` and increments `tasks.latest_update_seq`.
-- Worker prompts present original instructions and numbered chronological updates clearly separated so newer facts visibly supersede stale assumptions.
-- `sourdough_company_state` is strictly **read-only** (never silently advancing any server ack cursor). Instead, `sourdough_submit` requires an explicit `expected_update_seq: int` argument proving which update sequence the worker actually incorporated.
-- `Merge Gate` checks `expected_update_seq == task.latest_update_seq` **both** before running standing checks **and** again under `workspace_git_lock` + `BEGIN IMMEDIATE` right before updating `main`. Any mismatch rejects deterministically with `{status: "stale_context", latest_update_seq, missed_updates}` so zero mid-task corrections are ever silently dropped.
+- **`COMPANY.md` (`Charter`):** Lives at the root of `main` in the built-in `company` `Workspace` (`company.git`). Declares purpose, strategy, taste priorities, risk posture, and non-goals. Owned exclusively by the founder (`authority_expansion` `Proposal` required for any agent-proposed edit).
+- **`.sourdough/checks.json`:** Lives on `main` in any `Workspace` (`company` or `attached_git`, protected from unilateral agent mutation) declaring deterministic standing-check commands (`name`, `command: list[str]`, `timeout_seconds`) executed air-gapped at `$0` LLM cost by `Verification Gate`. Malformed `.sourdough/checks.json` **fails closed**.
+- **Living Persistent `Agents`:** Registered in SQLite `agents` with stable `slug`, standing **`mandate`** (what area of the company and external world the agent owns and monitors), open `harness` + `harness_options` binding, `writable_paths` (`<workspace_slug>:<glob>`), `allowed_connectors`, `daily_budget_micros`, `max_concurrent_runs`, and isolated **`Agent Memory`** (`company:memory/agents/<slug>/`). Paused agents hold queued work until resumed; retiring an agent disables its `Triggers`, cancels unstarted queued `Work`, and freezes its `Agent Memory` archive permanently.
 
 ---
 
-## 3. Deterministic `$0`-LLM `Merge Gate` & 1-Click `[Undo]` (`company/merge_gate.py`)
+## 2. Unified `Work`, Partitioned Priority Queue & Peer Commons
 
-When a `standard` worker calls `sourdough_submit(summary, expected_update_seq)`:
+### 2.1 Single Unified `Work` Surface (No Artificial Event-vs-Work Split)
+Founder goals, agent-created initiatives, unclaimed open board items, peer requests, `Trigger` checks, and routed external `Signals` all enter **one unified durable queue and shared Work Board (`work`)** with zero Git merge columns:
 
-```text
-Worker calls sourdough_submit
-         │
-    Guard: task.status == 'running', submit_attempts < cap, zero non-terminal children,
-           expected_update_seq == task.latest_update_seq
-         │
-    Host-Staged Snapshot (NEVER runs host git inside worker clone!):
-      walk clone excluding .git/ with O_NOFOLLOW -> reject symlinks/FIFOs/.gitmodules
-      copy regular files -> host staging clone @ base_sha -> commit -> push checked_sha
-         │
-    Tree & Policy Checks on immutable checked_sha:
-      - Secret leak detection -> REJECT (never silently rewrite diffs!)
-      - Case-normalized writable_path_globs & protected paths
-      - agentskills.io SKILL.md frontmatter validation
-         │
-    Checkout (main + checked_sha) in a FRESH air-gapped (--network=none) check clone PER CHECK
-    Run pinned main .sourdough/checks.json (fail-closed if malformed)
-         ├─ FAIL -> return {status: "rejected", checked_sha, failed_checks}
-         │          directly to LIVE worker (fixes & resubmits in same session!)
-         └─ PASS -> Protected path touched?
-                     ├─ YES -> open Proposal(authority_expansion, gated_merge, checked_sha, payload_sha256)
-                     │         task -> blocked_proposal, close session cleanly
-                     └─ NO  -> Peer-review path touched & no distinct active peer approval for checked_sha?
-                                ├─ Distinct active peer exists -> spawn clean-room review child task
-                                │                                 task -> waiting_children, close session
-                                └─ No distinct active peer     -> fallback Proposal(authority_expansion, gated_merge)
-                                                                  task -> blocked_proposal, close session
-                     └─ CLEAR -> Under workspace_git_lock (3 separately committed phases):
-                                 Phase A (BEGIN IMMEDIATE): re-verify active & expected_update_seq;
-                                          commit tasks.pending_merge_id = merge_id, head_sha = checked_sha
-                                 Phase B (Git): host worktree merge --no-ff + CAS update-ref main
-                                 Phase C (BEGIN IMMEDIATE): commit tasks.status = 'done',
-                                          rollback_sha = <new>, pending_merge_id = NULL, close session
-```
+- **Agent Decides Outcome:** Whether an arriving stimulus deserves silence (`no_op`), a quick reply, `$0`-idle asynchronous `waiting`, or a multi-day initiative with multiple `Changesets` is judged by the `Agent`, not pre-classified into rigid OS inbox tables.
+- **Zero-Trust Provenance (`CHECK`-Enforced):** `origin` (`founder | agent | peer | trigger | signal`) and `trust_level` (`founder | system | internal_peer | untrusted_external`) guarantee `origin = 'signal'` iff `trust_level = 'untrusted_external'`. Untrusted signal payloads are wrapped in data delimiters and never steer server policy.
+- **Nine Clean States:**
+  - Active / Suspended (`5`): **`open`** (`agent_id IS NULL`, unclaimed on shared Work Board), **`queued`** (`agent_id IS NOT NULL`), **`running`** (exactly 1 active `Run`), **`waiting`** (unified `$0`-idle sleep on external `Signal`, deadline `available_at`, and/or `depends_on`), **`blocked`** (halted on a pending `Proposal`).
+  - Terminal (`4`): **`done`**, **`no_op`** *(honest silence—audited, hidden from Briefing and active Work Board)*, **`failed`**, **`cancelled`** *(cascades cleanly to non-terminal dependent child work)*.
+- **Three Structural Modes (`mode`):**
+  1. **`execute`** — Full autonomous execution within hard permissions (`Workspace` `Changesets`, outbound `Actions`, `Findings`, `sourdough_work`, `sourdough_wait`, or silent `no_op`).
+  2. **`audit`** — Clean-room independent reality verification on a read-only snapshot at `changeset.checked_sha` with zero write privileges; may query policy-allowlisted external **`read`-only** connectors to cross-check external reality (writes and financial calls remain forbidden); completes strictly via a verbatim-evidence `Finding` (`approved | changes_requested`).
+  3. **`isolated_research`** — Fresh empty directory with zero company or attached repository files mounted; allowed external `read` research connectors only to prevent private-workspace exfiltration; completes via an evidence-backed `Finding`.
 
-- **Autonomous Clean-Room Peer Review (Bounded & Symmetric):** When `policy.require_non_author_review_paths` matches a non-protected changed path, `Merge Gate` checks for a persisted `Finding` from a distinct active `Agent` (`finding.agent_id != task.agent_id`) matching `reviewed_sha == checked_sha` and `outcome == 'approved'` (every review verdict—both `approved` and `changes_requested`—requires symmetric non-empty verbatim `evidence.observations: [{source, excerpt}]`, and recording a superseding review or landing the parent auto-dismisses prior open `changes_requested` findings). Reviewers are selected deterministically preferring (1) a distinct `model` from the author, (2) least-privilege dedicated auditors (`allowed_connectors = []`), and (3) earliest registration. Review loops are bounded by `policy.max_review_rounds_per_task` (default `2`, escalating cleanly to 1 `gated_merge` `Proposal` when reached) and `policy.review_budget_cap_bps` (default `2500` = 25% of `daily_budget_micros` tracked in `review_daily`: hitting the cap pauses new `review` sessions with 1 deduplicated `warning` `Finding` without silently bypassing peer review or interrupting `standard` tasks). Active in-progress peer-review `changes_requested` findings do not falsely elevate `Briefing` presence to `waiting_on_you` while the parent task remains active.
-- **Idempotent 1-Click `[Undo]` (`POST /api/v1/tasks/{id}/undo`):** Runs `git revert -m 1 --no-edit <merge_sha>` in a host-owned temp worktree + CAS `update-ref` under `workspace_git_lock`, persisting `tasks.reverted_sha` and `undone_at` (returning idempotently if already undone, or `409 revert_conflict` on conflict).
+### 2.2 Lane-Free Partitioned Priority Queue (`domain/scheduling.py`)
+Sourdough uses four standard distributed queuing primitives directly on `work` rather than hardcoded workload lanes:
+
+1. **`partition_key` (Keyed Concurrency = 1):** Partial unique index `idx_work_running_partition` guarantees at most one `running` `Work` per `partition_key` (e.g., same workstream, same external thread `sig:<connector>:<correlation_key>`, or same trigger `trigger:<id>`). Different `partition_key`s execute concurrently **even on the same `Agent`** up to `agent.max_concurrent_runs`.
+2. **`priority` (`1 > 2 > 3`) + P1 Slot Reservation + Aging:** With global `max_concurrent_runs = N` and `p1_reserved_slots = R`, priority `1` work uses all `N` slots while priority `2`/`3` enter only when `running < N - R` (eliminating Head-of-Line Blocking). Waiting past `priority_aging_seconds` promotes effective priority `3 -> 2` without consuming P1 emergency slots.
+3. **`available_at`:** Single indexed timestamp unifying immediate dispatch, retry backoff, and mandatory `waiting` deadlines (`wake_at`).
+4. **`lease_until`:** Visibility timeout renewed while the `Run` is alive and reclaimed deterministically by `start == recover`.
+
+### 2.3 Ownership, Freshness & Anti-Bureaucracy Peer Commons
+- **Claim Dedup, Exclusive `owned_paths` & Acyclic `depends_on`:** Active `claim_key` deduplicates concurrent work via partial `UNIQUE` index. `owned_paths` (`<workspace_slug>:<prefix>`) enforces segment-boundary write-lease disjointness across active non-ancestor work. `depends_on_json` is validated acyclic at post time; if a dependency terminates as `failed` or `cancelled`, any `waiting` caller wakes **immediately** with diagnostic context instead of stalling until `wake_at`.
+- **Shared Work Board, Evidence Board & Transactive Roster:** Any active `Agent` may post `open` work (`agent_id = NULL`) or targeted peer requests (bounded by `peer_post_window` hourly quota and `max_tree_cost_micros` cost envelope), inspect peers' mandates via `sourdough_company_state`'s **Transactive Roster**, atomically claim `open` work (`WHERE status = 'open' AND agent_id IS NULL`), and share verbatim evidence on `findings`. **Zero peer-permission requests exist:** authority is 100% decided by OS policy, eliminating multi-agent permission bureaucracy.
+- **Zero-Lost-Update Freshness (`updates_json` + `expected_update_seq`):** Mid-work updates increment `latest_update_seq`. `sourdough_company_state` is strictly read-only; `sourdough_submit` requires explicit `expected_update_seq == work.latest_update_seq` (verified pre-check and again inside `BEGIN IMMEDIATE`), returning `{status: "stale_context", latest_update_seq, missed_updates}` on mismatch.
 
 ---
 
-## 4. `$0`-Idle Autonomy & `start == recover` (`company/scheduler.py`)
+## 3. `$0`-Idle Async Living Rhythm (`Triggers`, 4-Step `Signal` Routing & `waiting`)
 
-- **Priority Dispatch (`1 > 2 > 3`):** Control actions (`Company Pause`, `Proposal` resolution) preempt background work. Queued tasks for `active` agents dispatch up to `policy.max_concurrent_sessions` in priority order (`1` urgent -> `2` operational -> `3` recurring/learning).
-- **`$0`-Idle `Triggers`:** `cron` and one-shot `timer` triggers evaluate in-process at `$0` LLM cost. Firing skips automatically if an open task from `trigger_id` already exists (preventing pile-ups). Optional `precheck_cmd_json` (`list[str]`, `shell=False`) runs air-gapped; non-zero exit skips task creation at `$0` LLM cost. Consecutive failures trip a circuit breaker and emit a deduplicated `Finding`.
-- **Honest Exit Semantics (All 3 Modes):**
-  - `standard` exit `0` without `sourdough_submit`: if `open_children_count > 0`, transitions to `waiting_children` (waking automatically when the last child reaches `done | failed | cancelled`); if a `Proposal` was opened, stays `blocked_proposal`; otherwise increments `failure_retries` (retrying up to `policy.max_failure_retries`, default `1`, with explicit diagnostic feedback) or marks `failed` honestly—never faking `done`.
-  - `review` / `blind_research` exit `0`: transitions to `done` **only** if the session persisted at least one `Finding` (with `reviewed_sha == task.target_sha` for `review`); otherwise retries once or marks `failed`.
-- **Crash Convergence (`start == recover`):** On every startup:
-  1. Reap orphaned containers and `clones/` / `staging/` directories.
-  2. Scan `workspace.git` `main` for any persisted `tasks.pending_merge_id` on non-`done` tasks or `proposals.fulfillment_status = 'pending'` `gated_merge` rows -> converge idempotently (`head_sha = rollback_sha = <merge_sha>`, `tasks.status = 'done'`, `fulfillment_status = 'completed'`, clearing `pending_merge_id`).
-  3. Resume or settle remaining `proposals.fulfillment_status = 'pending'` rows safely.
-  4. Mark interrupted `sessions.status = 'running'` rows `interrupted` (`unknown_killed` if usage unrecorded) and requeue their `running` tasks to `queued` (or `waiting_children` if open children exist).
-  5. Transition any `external_actions.status = 'executing'` rows to `unknown` and atomically upsert a pending `unresolvable_deadlock` `Proposal` (`action_kind = 'external_action'`) for each unreconciled `unknown` action.
-  6. Resume normal priority scheduling when `company.status == 'active'`.
+- **`Triggers` (`cron | timer | signal`):** `cron` (`cronsim`) and `timer` rules evaluate in-process at `$0` LLM cost and skip duplicates via active `claim_key`. Air-gapped `precheck_cmd_json` (`shell=False`) separates exit `1` (quiet skip at `$0`) from exit `>= 2` or timeout (increments `consecutive_failures` -> circuit breaker + deduplicated `Finding`).
+- **4-Step Atomic `Signal` Routing (`POST /api/v1/signals`, inside one `BEGIN IMMEDIATE`):**
+  1. Insert into `external_signals` (`UNIQUE(connector_id, external_event_id)` drops duplicate deliveries at `$0`).
+  2. If a `Work` row is `waiting` on `(wait_connector_id, wait_correlation_key)`, append the untrusted signal update (`latest_update_seq += 1`), transition `waiting -> queued`, set `available_at = now`, and wake the scheduler via in-process `asyncio.Event` (`< 0.01ms`).
+  3. Else if a non-terminal `Work` owns `(wait_connector_id, wait_correlation_key)` or `partition_key = "sig:" + connector_slug + ":" + correlation_key`, attach the signal update (`latest_update_seq += 1`). If that running agent subsequently calls `sourdough_wait(..., since_at=...)`, the OS inspects `external_signals` and immediately returns `signal_already_arrived` (**zero lost `Signal-Before-Wait` wakeups and zero split threads**).
+  4. Else match enabled `Trigger(kind='signal')` rules to enqueue `Work(origin='signal', trust_level='untrusted_external')`; unmatched signals persist durably in `external_signals` at `$0`.
+- **Unified `$0` `waiting` (`sourdough_wait`):** Requires a bounded deadline `wake_at`, checkpoints dirty workspace WIP to `refs/wip/<work_id>`, terminates the `Sandbox` (`$0` idle), and resumes on fresh `main` + WIP patch upon matching `Signal`, dependency termination, or deadline expiry.
 
 ---
 
-## 5. Calm 99%-Absence Human Experience (`Briefing` & `Presence`)
+## 4. Three-Tier Reality Verification Ladder (`Verification Gate`)
 
-Sourdough stays silent during healthy autonomous operation and surfaces one calm, `$0`-LLM **`Briefing`** (`GET /api/v1/briefing`) when the founder checks in:
+When an `execute` agent calls `sourdough_submit(action: "complete" | "checkpoint" | "no_op", workspace_slug, summary, expected_update_seq)`:
 
-- **Three Honest `Presence` States (Strict Priority Order):**
-  1. **`waiting_on_you`** — One or more `pending` `Proposals` (including any unreconciled `unknown` external action) require founder judgment.
-  2. **`working`** — No pending proposals; at least one task is `running`, `queued`, or `waiting_children`, or a proposal fulfillment is `pending`.
-  3. **`quiet`** — Healthy idle company; zero pending proposals and zero active/queued work.
-- **Time-Compressed `Briefing` Contents:** Current `Presence`, company status (`active | paused`), pending `Proposals` (with `payload_sha256` and pinned diff/amount context for 5-second `Approve · Steer · Reject · Reconcile`), recent merged deliverables with 1-click `[Undo]` IDs, open reality-backed `Findings`, and exact integer operating/financial spend against budget windows.
+1. **Tier 0 (`$0` Deterministic & Ledger Gate):**
+   - Verifies `work.status = 'running'`, `submit_attempts < cap`, `expected_update_seq == work.latest_update_seq`, and (for `complete`) zero unresolved blocking dependencies.
+   - **`action = 'no_op'`:** Verifies zero dirty uncommitted changes across all mounted workspaces (preventing accidental diff loss) and transitions `work -> no_op`.
+   - **Workspace diff present (`complete` or `checkpoint`):** Host-stages each dirty workspace via `O_NOFOLLOW` walk -> rejects secret leaks, cross-agent `Agent Memory` writes (`company:memory/agents/<other>/`), `Company Memory` byte-cap breaches, `writable_paths` / `owned_paths` violations, invalid `SKILL.md` frontmatter, and failing air-gapped `.sourdough/checks.json` (returning exact failures directly to the live `Run`).
+   - **Zero workspace diff on `action = 'complete'`:** Requires at least one verifiable ledger effect produced by this `Work` (`succeeded` `Action`, persisted `Finding`, posted `Work`, or prior merged `Changeset`)—rejecting empty self-attestation with `422 no_observable_effect`.
+2. **Tier 1 (High-Risk Clean-Room Independent `audit`):**
+   - Triggered when a `Changeset` touches `policy.audit_required_paths` (non-protected). Selects a distinct active peer (`auditor != author`, preferring distinct model/harness and least privilege), spawns an `audit` `Work` pinned to `changeset.checked_sha`, and puts author `Work` in `$0` `waiting`.
+   - **Auto-Convergence on `approved`:** When the peer records a verbatim-evidence `Finding` with `outcome = 'approved'` matching `checked_sha`, `Verification Gate` **directly executes the 3-step CAS `main` merge** on the pinned `Changeset` without wasting an extra author `Run`.
+   - **`changes_requested` & Caps:** Wakes author `Work` with verbatim observations up to `policy.max_audit_rounds_per_work`, then escalates cleanly to Tier 2 `Proposal`. Exhausting `audit_daily` (`audit_budget_cap_bps`) pauses **only** new `audit` runs with a deduplicated `Finding` while leaving `execute` work unblocked.
+3. **Tier 2 (4 Irreducible Human Stops `Proposal`):**
+   - Protected paths (`COMPANY.md`, `.sourdough/**`, meta-skills, `require_owner_approval_paths`), `financial_threshold`, `irreversible_external`, or `unresolvable_deadlock` halt via `proposals` (`work -> blocked`).
+   - Every landed `Changeset` supports independent, idempotent 1-click `[Undo]` (`POST /api/v1/changesets/{changeset_id}/undo`).
+
+---
+
+## 5. Three-Plane Compounding `Memory` & Anti-Bloat (`company/memory.py`)
+
+To defeat context rot and 20:1 rule bloat, memory is separated mechanically into three planes:
+
+1. **`Company Memory` (`company:memory/company/`):** Shared institutional truth, verified lessons, and taste anchors. Guarded by the **Promotion Gate** (hard active byte cap `policy.max_company_memory_bytes`, required metadata, optional peer `audit`), **`[EXPIRED]` temporal supersession**, and a periodic **Sleep-Time GC** `Trigger` that reclaims expired/superseded active space under strict Git CAS (aborting cleanly if a concurrent promotion landed) while never erasing Git/SQLite history.
+2. **Founder Taste Anchor Auto-Mirror:** Whenever the founder resolves any `Proposal` with a non-empty `resolution_note`, Sourdough automatically commits an immutable timestamped Taste Anchor into `company:memory/company/founder-decisions.md` under `workspace_git_lock`. Sleep-Time GC may never silently delete active Founder Taste Anchors.
+3. **`Agent Memory` (`company:memory/agents/<slug>/`) & Lossless Ledger:** Exclusively writable by `<slug>`, frozen/archived permanently on agent retirement, and injected at `Run` start alongside `Company Memory` and `Skills` strictly as a **`<= 2 KiB` lazy directory index** (agents read specific files on demand). Full lossless episodic history remains permanently queryable in `state.db` and Git history.
+
+---
+
+## 6. Crash Convergence (`start == recover`) & Calm `Briefing`
+
+- **Unified `start == recover`:** On every startup, `sourdough-server` (1) reaps orphaned sandboxes and `clones/`/`staging/` directories, (2) scans workspace `main` branches for persisted `changesets.pending_merge_id` trailers and converges landed merges idempotently while rolling back unlanded Step-A intents, (3) settles pending approved proposals safely, (4) marks interrupted `running` `Runs` `interrupted`/`unknown_killed` and reclaims expired `work.lease_until` leases to `queued`, (5) transitions interrupted `executing` `Actions` (`read -> failed`, writes `-> unknown` + Query-First reconciliation probe), and (6) resumes scheduling if `company.status = 'active'`.
+- **Honest Exit Semantics:** If an `execute` `Run` exits `0` without calling `sourdough_submit` or `sourdough_wait` and is not `blocked`, Sourdough increments `failure_retries` (retrying up to `3` attempts before failing) or marks `failed` honestly—never faking `done`.
+- **Calm 99%-Absence `Briefing` (`GET /api/v1/briefing`):** Strict `Presence` priority (`waiting_on_you > working > quiet`), surfacing pending `Proposals` (`payload_sha256`), recent landed `Changesets` with 1-click `[Undo]` IDs, open verbatim-evidence `Findings`, and exact integer spend—while cleanly omitting `no_op` silence from operator noise.
