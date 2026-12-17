@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import json
+import os
+import pathlib
+import stat
 from typing import TYPE_CHECKING, Final
 
 from sourdough.domain.errors import ForbiddenError, ValidationError
@@ -16,6 +19,88 @@ _ALLOWED_OPTION_KEYS: Final[frozenset[str]] = frozenset(
     {"reasoning_effort", "code_mode", "verbosity"}
 )
 _FORBIDDEN_OPTION_PREFIXES: Final[tuple[str, ...]] = ("mcp", "sandbox", "approval", "hook", "shell")
+_MAX_AUTH_JSON_BYTES: Final[int] = 2 * 1024 * 1024
+_DIR_OPEN_FLAGS: Final[int] = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_AUTH_OPEN_FLAGS: Final[int] = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_AUTH_SECRET_KEY_PARTS: Final[tuple[str, ...]] = ("token", "key", "secret", "password")
+
+
+def _extract_auth_secrets(raw_json: str) -> tuple[str, ...]:
+    """Extract sensitive token strings from host `auth.json` so `SecretScrubber` tracks them."""
+    try:
+        parsed = json.loads(raw_json)
+    except json.JSONDecodeError:
+        return ()
+    found: set[str] = set()
+    stack: list[tuple[str, object]] = [("", parsed)]
+    while stack:
+        key_hint, node = stack.pop()
+        if isinstance(node, dict):
+            for k, v in node.items():
+                stack.append((str(k).lower(), v))
+        elif isinstance(node, list):
+            stack.extend((key_hint, item) for item in node)
+        elif (
+            isinstance(node, str)
+            and len(node) >= 8
+            and (
+                any(part in key_hint for part in _AUTH_SECRET_KEY_PARTS)
+                or node.startswith(("sk-", "eyJ"))
+            )
+        ):
+            found.add(node)
+    return tuple(sorted(found, key=len, reverse=True))
+
+
+def _read_nonprod_host_codex_auth(*, is_production: bool, allow_host_auth: bool) -> str | None:
+    """Read local Codex CLI `auth.json` only in non-prod when no vault provider secret exists."""
+    if (
+        is_production
+        or not allow_host_auth
+        or os.environ.get("ENV", "").strip().lower() == "production"
+    ):
+        return None
+    raw_home = os.environ.get("CODEX_HOME", "").strip()
+    src_dir = pathlib.Path(raw_home) if raw_home else (pathlib.Path.home() / ".codex")
+    try:
+        dir_fd = os.open(str(src_dir), _DIR_OPEN_FLAGS)
+    except OSError:
+        return None
+    try:
+        fd = os.open("auth.json", _AUTH_OPEN_FLAGS, dir_fd=dir_fd)
+    except OSError:
+        os.close(dir_fd)
+        return None
+    os.close(dir_fd)
+    try:
+        st_res = os.fstat(fd)
+        if not stat.S_ISREG(st_res.st_mode) or st_res.st_size > _MAX_AUTH_JSON_BYTES:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_AUTH_JSON_BYTES:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks).decode("utf-8")
+    except OSError, UnicodeDecodeError:
+        return None
+    finally:
+        os.close(fd)
 
 
 def _validate_toml_scalar(value: str, *, label: str) -> str:
@@ -85,16 +170,31 @@ class CodexHarnessDriver:
             ("SOURDOUGH_MCP_TOKEN", spec.mcp_token),
             ("CODEX_HOME", guest_paths.config_dir or f"{guest_paths.tmp_dir}/codex-home"),
         ]
+        staged: list[tuple[str, str]] = [("config.toml", "\n".join(config_lines) + "\n")]
+        ephemeral_secrets: tuple[str, ...] = ()
         if spec.llm_proxy_token:
             proxy_base = f"{spec.worker_plane_url.rstrip('/')}/llm-proxy/openai/v1"
             env_pairs.append(("OPENAI_API_KEY", spec.llm_proxy_token))
             env_pairs.append(("OPENAI_BASE_URL", proxy_base))
+        else:
+            host_auth = _read_nonprod_host_codex_auth(
+                is_production=spec.is_production,
+                allow_host_auth=spec.allow_host_auth,
+            )
+            if host_auth is not None:
+                staged.append(("auth.json", host_auth))
+                ephemeral_secrets = _extract_auth_secrets(host_auth)
 
+        # Sourdough enforces outer OCI/OS/container containment; nested inner sandbox fails EPERM.
         argv = (
             "codex",
             "exec",
-            "--json",
+            "--ephemeral",
+            "--dangerously-bypass-approvals-and-sandbox",
             "--skip-git-repo-check",
+            "--color",
+            "never",
+            "--json",
             "--model",
             spec.model,
             "-",
@@ -102,8 +202,9 @@ class CodexHarnessDriver:
         return HarnessInvocation(
             command=argv,
             env=tuple(env_pairs),
-            staged_files=(("config.toml", "\n".join(config_lines) + "\n"),),
+            staged_files=tuple(staged),
             stdin_payload=spec.prompt.encode("utf-8"),
+            ephemeral_secrets=ephemeral_secrets,
         )
 
     def parse_output_line(self, line: str, acc: UsageAccumulator) -> None:

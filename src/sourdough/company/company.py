@@ -430,12 +430,10 @@ async def resume_company(rt: CompanyRuntime) -> CompanyRecord:
 async def start_recover(rt: CompanyRuntime) -> dict[str, int]:
     """Unified crash convergence (`start == recover`) executed unconditionally on every startup."""
     reaped_sandboxes = await rt.sandbox.reap_orphans()
-    if rt.clones_dir.is_dir():
-        for child in list(rt.clones_dir.iterdir()):
-            shutil.rmtree(child, ignore_errors=True)
-    if rt.staging_dir.is_dir():
-        for child in list(rt.staging_dir.iterdir()):
-            shutil.rmtree(child, ignore_errors=True)
+    for ephemeral_dir in (rt.clones_dir, rt.staging_dir, rt.checks_dir):
+        if ephemeral_dir.is_dir():
+            for child in list(ephemeral_dir.iterdir()):
+                shutil.rmtree(child, ignore_errors=True)
 
     # Re-hydrate active secrets into scrubber
     for secret_row in rt.db.fetchall("SELECT * FROM secrets WHERE status = 'active'"):

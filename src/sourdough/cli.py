@@ -159,6 +159,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cn_ad.add_argument("--kind", choices=("http", "mcp"), default="http")
     p_cn_ad.add_argument("--base-url", required=True)
     p_cn_ad.add_argument("--allow-host", action="append", default=[])
+    p_cn_ad.add_argument("--allow-method", action="append", default=[])
+    p_cn_ad.add_argument("--allow-path", action="append", default=[])
     p_cn_ad.add_argument("--allow-tool", action="append", default=[])
     p_cn_ad.add_argument("--operation-rules", default=None)
     p_cn_ad.add_argument("--reconcile-rules", default=None)
@@ -309,7 +311,12 @@ def _dispatch_external(ns: argparse.Namespace, base_url: str, token: str) -> obj
             },
         )
     if cmd == "secret":
-        plaintext = ns.value if ns.value is not None else getpass.getpass("Secret value: ")
+        if ns.value is not None:
+            plaintext = str(ns.value)
+        elif not sys.stdin.isatty():
+            plaintext = sys.stdin.read().rstrip("\r\n")
+        else:
+            plaintext = getpass.getpass("Secret value: ")
         return _api_request(
             base_url=base_url,
             token=token,
@@ -337,6 +344,8 @@ def _dispatch_external(ns: argparse.Namespace, base_url: str, token: str) -> obj
             "kind": ns.kind,
             "base_url": ns.base_url,
             "allowed_hosts": ns.allow_host,
+            "allowed_methods": ns.allow_method,
+            "allowed_paths": ns.allow_path,
             "allowed_tools": ns.allow_tool,
             "operation_rules": op_rules,
             "reconcile_rules": rec_rules,

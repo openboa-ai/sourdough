@@ -16,6 +16,8 @@ from sourdough.platform.sandbox.env_policy import (
     build_docker_client_env,
     clean_argv,
     exec_bounded_command,
+    parse_numeric_uid_gid,
+    prepare_tree_nofollow,
     run_control_cmd,
     validate_extra_env,
     validate_oci_flag,
@@ -168,6 +170,20 @@ class OciSandboxProvider:
 
     async def spawn_worker(self, spec: SandboxLaunchSpec) -> SandboxProcess:
         """Spawn a hardened OCI container running the worker harness."""
+        if os.geteuid() == 0 and (uid_gid := parse_numeric_uid_gid(self._user)) is not None:
+            uid, gid = uid_gid
+            prepare_tree_nofollow(spec.work_dir.resolve(), uid=uid, gid=gid, writable=spec.writable)
+            if spec.company_clone_dir is not None:
+                prepare_tree_nofollow(
+                    spec.company_clone_dir.resolve(),
+                    uid=uid,
+                    gid=gid,
+                    writable=spec.company_clone_writable,
+                )
+            for host_path, _ in spec.extra_ro_mounts:
+                hp = host_path.resolve()
+                if hp.is_dir():
+                    prepare_tree_nofollow(hp, uid=uid, gid=gid, writable=False)
         cname = f"sd-wrk-{spec.run_id[-12:]}"
         env_map = dict(spec.env)
         argv = self.build_run_argv(
@@ -206,6 +222,9 @@ class OciSandboxProvider:
         env: Mapping[str, str] | None = None,
     ) -> SandboxCommandResult:
         """Execute a standing check inside an unconditionally `--network=none` container."""
+        if os.geteuid() == 0 and (uid_gid := parse_numeric_uid_gid(self._user)) is not None:
+            uid, gid = uid_gid
+            prepare_tree_nofollow(work_dir.resolve(), uid=uid, gid=gid, writable=True)
         cname = f"sd-chk-{uuid.uuid4().hex[:12]}"
         argv = self.build_run_argv(
             container_name=cname,

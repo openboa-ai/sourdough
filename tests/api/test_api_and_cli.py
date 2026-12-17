@@ -425,6 +425,50 @@ async def test_live_server_and_cli_roundtrip(
         assert brief["company_name"] == "CLI Bakery"
         assert brief["status"] == "active"
 
+        # Piped non-TTY stdin works cleanly for `sourdough secret set`
+        import io
+        import sys as _sys
+
+        orig_stdin = _sys.stdin
+        _sys.stdin = io.StringIO("sk-piped-test-key\n")
+        try:
+            rc_sec = await asyncio.to_thread(
+                cli_main,
+                [*base_args, "secret", "set", "--slug", "openai", "--scope", "llm_provider"],
+            )
+        finally:
+            _sys.stdin = orig_stdin
+        assert rc_sec == 0
+        sec_out = json.loads(capsys.readouterr().out)
+        assert sec_out["slug"] == "openai"
+        assert sec_out["scope"] == "llm_provider"
+
+        # HTTP connector CLI exposes and forwards --allow-method and --allow-path
+        rc_conn = await asyncio.to_thread(
+            cli_main,
+            [
+                *base_args,
+                "connector",
+                "add",
+                "--slug",
+                "ext-http",
+                "--kind",
+                "http",
+                "--base-url",
+                "https://api.example.com",
+                "--allow-host",
+                "api.example.com",
+                "--allow-method",
+                "GET",
+                "--allow-path",
+                "/v1/**",
+            ],
+        )
+        assert rc_conn == 0
+        conn_out = json.loads(capsys.readouterr().out)
+        assert conn_out["allowed_methods"] == ["GET"]
+        assert conn_out["allowed_paths"] == ["/v1/**"]
+
         rc_pa = await asyncio.to_thread(cli_main, [*base_args, "pause", "--reason", "Lunch"])
         assert rc_pa == 0
         assert json.loads(capsys.readouterr().out)["status"] == "paused"

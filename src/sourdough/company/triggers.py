@@ -251,8 +251,8 @@ async def _fire_single_trigger(
     now_iso = format_utc(now_dt)
     if trg.precheck_cmd:
         ws = get_workspace_by_slug(rt, "company")
-        rt.staging_dir.mkdir(parents=True, exist_ok=True)
-        pre_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-pre-", dir=str(rt.staging_dir)))
+        rt.checks_dir.mkdir(parents=True, exist_ok=True)
+        pre_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-pre-", dir=str(rt.checks_dir)))
         try:
             repo_path = pathlib.Path(ws.root_path)
             head_sha = await resolve_ref_sha(repo_path, f"refs/heads/{ws.default_branch}")

@@ -32,6 +32,7 @@ from sourdough.domain.scheduling import compute_audit_daily_cap_micros, select_n
 from sourdough.domain.types import (
     AgentRecord,
     CompanyRecord,
+    CostBasis,
     TokenUsage,
     WorkerRunResult,
     WorkerRunSpec,
@@ -209,6 +210,75 @@ def _has_budget_headroom(
     return _compute_remaining_budget_micros(rt, tx, company=company, agent=agent, work=work) > 0
 
 
+def _select_dispatchable_from_db(
+    rt: CompanyRuntime,
+    tx: WriteTransaction,
+    *,
+    company: CompanyRecord,
+    agents: dict[str, AgentRecord],
+    running: list[WorkRecord],
+    done_ids: frozenset[str],
+    now_dt: dt.datetime,
+    now_iso: str,
+) -> WorkRecord | None:
+    caps = {aid: ag.max_concurrent_runs for aid, ag in agents.items()}
+    aging_seconds = company.policy.priority_aging_seconds
+    aging_cutoff = (
+        format_utc(now_dt - dt.timedelta(seconds=aging_seconds)) if aging_seconds > 0 else None
+    )
+    batch_size = 200
+    offset = 0
+    while True:
+        rows = tx.fetchall(
+            """
+            SELECT w.* FROM work w
+            JOIN agents a ON a.agent_id = w.agent_id AND a.status = 'active'
+            WHERE w.status = 'queued'
+              AND w.available_at <= ?
+              AND NOT EXISTS (
+                SELECT 1 FROM work r
+                WHERE r.status = 'running' AND r.partition_key = w.partition_key
+              )
+              AND NOT EXISTS (
+                SELECT 1 FROM runs rn
+                WHERE rn.work_id = w.work_id AND rn.status = 'running'
+              )
+            ORDER BY
+              CASE
+                WHEN w.priority = 3 AND ? IS NOT NULL AND w.available_at <= ? THEN 2
+                ELSE w.priority
+              END ASC,
+              w.available_at ASC, w.created_at ASC, w.work_id ASC
+            LIMIT ? OFFSET ?
+            """,
+            (now_iso, aging_cutoff, aging_cutoff, batch_size, offset),
+        )
+        if not rows:
+            return None
+        queued = [row_to_work(dict(r)) for r in rows]
+        eligible = [
+            w
+            for w in queued
+            if w.agent_id in agents
+            and _has_budget_headroom(rt, tx, company=company, agent=agents[w.agent_id], work=w)
+        ]
+        picked = select_next_dispatchable(
+            eligible,
+            running_works=running,
+            agent_caps=caps,
+            max_concurrent_total=company.policy.max_concurrent_runs,
+            p1_reserved_slots=company.policy.p1_reserved_slots,
+            aging_seconds=company.policy.priority_aging_seconds,
+            completed_ids=done_ids,
+            now=now_dt,
+        )
+        if picked is not None:
+            return picked
+        if len(rows) < batch_size:
+            return None
+        offset += batch_size
+
+
 def _claim_next_work_for_run(
     rt: CompanyRuntime,
 ) -> tuple[WorkRecord, AgentRecord, str, str] | None:
@@ -217,12 +287,6 @@ def _claim_next_work_for_run(
     with rt.db.write_tx() as tx:
         company = get_company_required(rt, tx=tx)
         if company.status != "active":
-            return None
-        queued = [
-            row_to_work(dict(r))
-            for r in tx.fetchall("SELECT * FROM work WHERE status = 'queued' LIMIT 200")
-        ]
-        if not queued:
             return None
         running = [
             row_to_work(dict(r))
@@ -236,22 +300,17 @@ def _claim_next_work_for_run(
             str(r["agent_id"]): row_to_agent(dict(r))
             for r in tx.fetchall("SELECT * FROM agents WHERE status = 'active'")
         }
-        eligible = [
-            w
-            for w in queued
-            if w.agent_id in agents
-            and _has_budget_headroom(rt, tx, company=company, agent=agents[w.agent_id], work=w)
-        ]
-        caps = {aid: ag.max_concurrent_runs for aid, ag in agents.items()}
-        picked = select_next_dispatchable(
-            eligible,
-            running_works=running,
-            agent_caps=caps,
-            max_concurrent_total=company.policy.max_concurrent_runs,
-            p1_reserved_slots=company.policy.p1_reserved_slots,
-            aging_seconds=company.policy.priority_aging_seconds,
-            completed_ids=done_ids,
-            now=now_dt,
+        if not agents:
+            return None
+        picked = _select_dispatchable_from_db(
+            rt,
+            tx,
+            company=company,
+            agents=agents,
+            running=running,
+            done_ids=done_ids,
+            now_dt=now_dt,
+            now_iso=now_iso,
         )
         if picked is None or picked.agent_id is None:
             return None
@@ -305,6 +364,69 @@ def _claim_next_work_for_run(
         return row_to_work(dict(w_updated)), agent, run_id, trace_id
 
 
+def _build_exception_run_result(
+    rt: CompanyRuntime, *, run_id: str, exc: BaseException
+) -> WorkerRunResult:
+    is_cancelled = isinstance(exc, asyncio.CancelledError)
+    p_usage, p_micros, p_unpriced = rt.llm_proxy.get_run_telemetry(run_id)
+    has_proxy = p_usage.input_tokens > 0 or p_usage.output_tokens > 0 or p_unpriced
+    err_cost: int | None = None
+    err_basis: CostBasis = "unknown_killed" if is_cancelled else "unpriced_tokens"
+    if has_proxy and not p_unpriced and p_micros is not None:
+        err_cost = p_micros
+        err_basis = "partial_proxy" if is_cancelled else "exact_proxy"
+    return WorkerRunResult(
+        exit_code=-9 if is_cancelled else -1,
+        usage=p_usage if has_proxy else TokenUsage(),
+        cost_micros=err_cost,
+        cost_basis=err_basis,
+        killed=is_cancelled,
+        error_message=rt.scrubber.scrub_text(str(exc))[:500] or type(exc).__name__,
+    )
+
+
+def _record_wip_conflict_tx(
+    rt: CompanyRuntime, *, work_id: str, base_sha: str
+) -> WorkRecord | None:
+    with rt.db.write_tx() as tx:
+        tx.execute(
+            "UPDATE work SET wip_ref = NULL, updated_at = ? WHERE work_id = ?",
+            (rt.now_iso(), work_id),
+        )
+        append_work_update_tx(
+            rt,
+            tx,
+            work_id=work_id,
+            actor_type="system",
+            actor_id="scheduler",
+            kind="wip_replay_conflict",
+            note=(
+                f"Saved WIP edits conflicted with newer main; resumed cleanly on "
+                f"fresh base {base_sha[:8]}."
+            ),
+        )
+        w_fresh = tx.fetchone("SELECT * FROM work WHERE work_id = ?", (work_id,))
+        return row_to_work(dict(w_fresh)) if w_fresh is not None else None
+
+
+async def _build_run_prompt(rt: CompanyRuntime, *, work: WorkRecord, agent: AgentRecord) -> str:
+    if agent.harness == "scripted":
+        return work.instructions
+    mem_index = (
+        ""
+        if work.mode in {"audit", "isolated_research"}
+        else await build_lazy_memory_index(rt, agent_slug=agent.slug)
+    )
+    updates_block = "\n".join(f"- [seq={u.seq}] ({u.kind}) {u.note}" for u in work.updates[-10:])
+    return (
+        f"# Mandate ({agent.slug})\n{agent.mandate}\n\n"
+        + (f"{mem_index}\n" if mem_index else "")
+        + f"# Work `{work.work_id}` (latest_update_seq={work.latest_update_seq})\n"
+        f"## {work.title}\n{work.instructions}\n\n"
+        + (f"## Updates\n{updates_block}\n" if updates_block else "")
+    )
+
+
 def _resolve_llm_secret(rt: CompanyRuntime, provider: str | None) -> str | None:
     if not provider:
         return None
@@ -316,6 +438,16 @@ def _resolve_llm_secret(rt: CompanyRuntime, provider: str | None) -> str | None:
         return None
     sec = row_to_secret(dict(row))
     return rt.secret_store.get(sec.secret_id, version=sec.version)
+
+
+def _has_any_llm_secret_row(rt: CompanyRuntime, provider: str | None) -> bool:
+    if not provider:
+        return False
+    row = rt.db.fetchone(
+        "SELECT 1 FROM secrets WHERE scope = 'llm_provider' AND slug = ? LIMIT 1",
+        (provider,),
+    )
+    return row is not None
 
 
 async def execute_claimed_run(
@@ -360,7 +492,13 @@ async def execute_claimed_run(
         if work.mode == "isolated_research":
             work_clone.mkdir(parents=True, exist_ok=True)
         else:
-            await clone_standalone(repo_path, work_clone, commit_sha=base_sha, wip_ref=work.wip_ref)
+            wip_conflicted = await clone_standalone(
+                repo_path, work_clone, commit_sha=base_sha, wip_ref=work.wip_ref
+            )
+            if wip_conflicted:
+                refreshed = _record_wip_conflict_tx(rt, work_id=work.work_id, base_sha=base_sha)
+                if refreshed is not None:
+                    work = refreshed
             if ws.kind == "attached_git" and work.mode == "execute":
                 company_clone = run_clone_root / "company"
                 company_base_sha = await resolve_ref_sha(
@@ -391,6 +529,7 @@ async def execute_claimed_run(
 
         provider = rt.worker.default_provider_for_harness(agent.harness)
         llm_secret = _resolve_llm_secret(rt, provider)
+        has_vault_provider = _has_any_llm_secret_row(rt, provider)
         if provider and llm_secret:
             llm_token = new_ephemeral_token()
             rt.llm_proxy.register_run(
@@ -406,23 +545,7 @@ async def execute_claimed_run(
                 )
             )
 
-        mem_index = (
-            ""
-            if work.mode in {"audit", "isolated_research"}
-            else await build_lazy_memory_index(rt, agent_slug=agent.slug)
-        )
-        prompt = work.instructions
-        if agent.harness != "scripted":
-            updates_block = "\n".join(
-                f"- [seq={u.seq}] ({u.kind}) {u.note}" for u in work.updates[-10:]
-            )
-            prompt = (
-                f"# Mandate ({agent.slug})\n{agent.mandate}\n\n"
-                + (f"{mem_index}\n" if mem_index else "")
-                + f"# Work `{work.work_id}` (latest_update_seq={work.latest_update_seq})\n"
-                f"## {work.title}\n{work.instructions}\n\n"
-                + (f"## Updates\n{updates_block}\n" if updates_block else "")
-            )
+        prompt = await _build_run_prompt(rt, work=work, agent=agent)
 
         spec = WorkerRunSpec(
             run_id=run_id,
@@ -445,21 +568,15 @@ async def execute_claimed_run(
             trace_id=trace_id,
             writable=(work.mode != "audit"),
             internal_network=rt.internal_network,
+            is_production=rt.is_production,
+            allow_host_auth=(not rt.is_production and not has_vault_provider),
         )
         res = await rt.worker.run(spec)
         _finalize_run(rt, work=work, agent=agent, run_id=run_id, trace_id=trace_id, res=res)
         finalized = True
     except BaseException as exc:
         if not finalized:
-            is_cancelled = isinstance(exc, asyncio.CancelledError)
-            err_res = WorkerRunResult(
-                exit_code=-9 if is_cancelled else -1,
-                usage=TokenUsage(),
-                cost_micros=None,
-                cost_basis="unknown_killed" if is_cancelled else "unpriced_tokens",
-                killed=is_cancelled,
-                error_message=rt.scrubber.scrub_text(str(exc))[:500] or type(exc).__name__,
-            )
+            err_res = _build_exception_run_result(rt, run_id=run_id, exc=exc)
             _finalize_run(rt, work=work, agent=agent, run_id=run_id, trace_id=trace_id, res=err_res)
         if isinstance(exc, asyncio.CancelledError):
             raise
@@ -511,14 +628,28 @@ def _finalize_run(
         )
         run_owned = run_cur.rowcount > 0
         cost_recorded = run_owned
-        if not run_owned and res.cost_micros is not None:
+        persisted_status = run_status
+        if not run_owned:
+            existing_run = tx.fetchone("SELECT status FROM runs WHERE run_id = ?", (run_id,))
+            if existing_run is not None:
+                persisted_status = str(existing_run["status"])
+            tx.execute(
+                """
+                UPDATE runs
+                SET sandbox_id = COALESCE(sandbox_id, ?),
+                    exit_code = COALESCE(exit_code, ?),
+                    summary = COALESCE(summary, ?)
+                WHERE run_id = ?
+                """,
+                (res.sandbox_id, res.exit_code, res.summary, run_id),
+            )
             cost_cur = tx.execute(
                 """
                 UPDATE runs
                 SET input_tokens = ?, cached_input_tokens = ?, output_tokens = ?,
-                    cost_micros = ?, cost_basis = ?, exit_code = COALESCE(exit_code, ?),
-                    summary = COALESCE(summary, ?)
+                    cost_micros = ?, cost_basis = ?
                 WHERE run_id = ? AND cost_micros IS NULL
+                  AND input_tokens = 0 AND output_tokens = 0
                 """,
                 (
                     res.usage.input_tokens,
@@ -526,8 +657,6 @@ def _finalize_run(
                     res.usage.output_tokens,
                     res.cost_micros,
                     res.cost_basis,
-                    res.exit_code,
-                    res.summary,
                     run_id,
                 ),
             )
@@ -607,7 +736,7 @@ def _finalize_run(
             resource_type="run",
             resource_id=run_id,
             detail={
-                "status": run_status,
+                "status": persisted_status,
                 "exit_code": res.exit_code,
                 "cost_basis": res.cost_basis,
             },

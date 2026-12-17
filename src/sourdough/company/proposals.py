@@ -326,7 +326,9 @@ async def _settle_gated_changeset(
     checks_ok, _ = (
         (False, [])
         if stale
-        else await run_standing_checks_on_commit(rt, ws, commit_sha=chg.checked_sha)
+        else await run_standing_checks_on_commit(
+            rt, ws, commit_sha=chg.checked_sha, target_branch_sha=current_head
+        )
     )
     if stale or not checks_ok:
         reason = (

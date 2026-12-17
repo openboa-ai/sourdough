@@ -7,6 +7,7 @@ import contextlib
 import os
 import re
 import signal
+import stat
 import time
 from typing import TYPE_CHECKING, Final
 
@@ -336,3 +337,96 @@ class SubprocessSandboxProcess:
             self._cleaned = True
             if self._on_cleanup is not None:
                 self._on_cleanup()
+
+
+DIR_NOFOLLOW_FLAGS: Final[int] = (
+    os.O_RDONLY
+    | getattr(os, "O_DIRECTORY", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+FILE_NOFOLLOW_FLAGS: Final[int] = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+
+
+def parse_numeric_uid_gid(user_spec: str) -> tuple[int, int] | None:
+    """Parse numeric `uid:gid` string (non-root) or return None for named users."""
+    user_part, sep, group_part = user_spec.partition(":")
+    if not sep or not (user_part.isdigit() and group_part.isdigit()):
+        return None
+    uid, gid = int(user_part), int(group_part)
+    if uid <= 0 or gid <= 0:
+        return None
+    return uid, gid
+
+
+def _chmod_file_nofollow(
+    dir_fd: int, name: str, *, owner_uid: int, gid: int, writable: bool
+) -> None:
+    f_fd = os.open(name, FILE_NOFOLLOW_FLAGS, dir_fd=dir_fd)
+    try:
+        f_st = os.fstat(f_fd)
+        if not stat.S_ISREG(f_st.st_mode):
+            return
+        os.fchown(f_fd, owner_uid, gid)
+        exec_bit = bool(f_st.st_mode & stat.S_IXUSR)
+        f_mode = (0o700 if exec_bit else 0o600) if writable else (0o550 if exec_bit else 0o440)
+        os.fchmod(f_fd, f_mode)
+    finally:
+        os.close(f_fd)
+
+
+def prepare_tree_nofollow(
+    root: pathlib.Path,
+    *,
+    uid: int,
+    gid: int,
+    writable: bool,
+) -> None:
+    """Assign ownership/permissions bottom-up using `dir_fd` + `O_NOFOLLOW` (`O(depth)` FDs)."""
+    if os.geteuid() != 0 or not root.exists():
+        return
+    owner_uid = uid if writable else 0
+    dir_mode = 0o700 if writable else 0o550
+    root_fd = os.open(str(root), DIR_NOFOLLOW_FLAGS)
+    try:
+        with os.scandir(root_fd) as entries:
+            root_names = [entry.name for entry in entries]
+    except BaseException:
+        os.close(root_fd)
+        raise
+    stack: list[tuple[int, list[str], int]] = [(root_fd, root_names, 0)]
+    try:
+        while stack:
+            cur_fd, names, idx = stack[-1]
+            if idx >= len(names):
+                stack.pop()
+                try:
+                    os.fchown(cur_fd, owner_uid, gid)
+                    os.fchmod(cur_fd, dir_mode)
+                finally:
+                    os.close(cur_fd)
+                continue
+            stack[-1] = (cur_fd, names, idx + 1)
+            name = names[idx]
+            st_res = os.lstat(name, dir_fd=cur_fd)
+            if stat.S_ISLNK(st_res.st_mode):
+                continue
+            if stat.S_ISDIR(st_res.st_mode):
+                child_fd = os.open(name, DIR_NOFOLLOW_FLAGS, dir_fd=cur_fd)
+                try:
+                    with os.scandir(child_fd) as child_entries:
+                        child_names = [entry.name for entry in child_entries]
+                except BaseException:
+                    os.close(child_fd)
+                    raise
+                stack.append((child_fd, child_names, 0))
+            elif stat.S_ISREG(st_res.st_mode):
+                _chmod_file_nofollow(cur_fd, name, owner_uid=owner_uid, gid=gid, writable=writable)
+    finally:
+        for leftover_fd, _, _ in stack:
+            os.close(leftover_fd)

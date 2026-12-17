@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import secrets
 import threading
 from dataclasses import dataclass
@@ -131,6 +132,57 @@ class McpTokenRegistry:
             self._token_by_run.clear()
             return count
 
+    def get_by_run(self, run_id: str) -> ActiveRunContext | None:
+        """Return currently registered `ActiveRunContext` for `run_id`, if active."""
+        with self._lock:
+            tok = self._token_by_run.get(run_id)
+            return self._by_token.get(tok) if tok is not None else None
+
+    def update_base_sha(self, run_id: str, *, workspace_slug: str, new_base_sha: str) -> None:
+        """Advance registered base SHA after a Tier-0 checkpoint lands on `workspace_slug`."""
+        with self._lock:
+            tok = self._token_by_run.get(run_id)
+            if tok is None:
+                return
+            ctx = self._by_token.get(tok)
+            if ctx is None:
+                return
+            if workspace_slug == ctx.workspace_slug:
+                updated = ActiveRunContext(
+                    token=ctx.token,
+                    run_id=ctx.run_id,
+                    work_id=ctx.work_id,
+                    agent_id=ctx.agent_id,
+                    agent_slug=ctx.agent_slug,
+                    workspace_id=ctx.workspace_id,
+                    workspace_slug=ctx.workspace_slug,
+                    mode=ctx.mode,
+                    base_sha=new_base_sha,
+                    work_clone_dir=ctx.work_clone_dir,
+                    company_clone_dir=ctx.company_clone_dir,
+                    trace_id=ctx.trace_id,
+                    company_base_sha=ctx.company_base_sha,
+                )
+            elif workspace_slug == "company" and ctx.company_clone_dir is not None:
+                updated = ActiveRunContext(
+                    token=ctx.token,
+                    run_id=ctx.run_id,
+                    work_id=ctx.work_id,
+                    agent_id=ctx.agent_id,
+                    agent_slug=ctx.agent_slug,
+                    workspace_id=ctx.workspace_id,
+                    workspace_slug=ctx.workspace_slug,
+                    mode=ctx.mode,
+                    base_sha=ctx.base_sha,
+                    work_clone_dir=ctx.work_clone_dir,
+                    company_clone_dir=ctx.company_clone_dir,
+                    trace_id=ctx.trace_id,
+                    company_base_sha=new_base_sha,
+                )
+            else:
+                return
+            self._by_token[tok] = updated
+
     def active_run_ids(self) -> tuple[str, ...]:
         """Return currently registered active `run_id`s."""
         with self._lock:
@@ -155,6 +207,7 @@ class CompanyRuntime:
         events: EventBroker,
         worker_plane_url: str = "http://127.0.0.1:4311",
         internal_network: str = "none",
+        is_production: bool = False,
     ) -> None:
         """Bind all injected ports, locks, wakeup signal, and ephemeral token registry."""
         self.company_dir = company_dir.resolve()
@@ -169,15 +222,42 @@ class CompanyRuntime:
         self.events = events
         self.worker_plane_url = worker_plane_url
         self.internal_network = internal_network
+        self.is_production = is_production
         self.workspace_git_lock = asyncio.Lock()
         self.wakeup_event = asyncio.Event()
         self.mcp_tokens = McpTokenRegistry()
         self._mcp_tool_cache: dict[str, tuple[float, list[dict[str, object]]]] = {}
+        self._bg_kill_tasks: set[asyncio.Task[object]] = set()
+
+    def schedule_run_termination(self, run_id: str) -> None:
+        """Stop inference and terminate the sandbox for a run leaving active execution."""
+        self.mcp_tokens.revoke_run(run_id)
+        self.llm_proxy.revoke_run(run_id)
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _kill_soon() -> None:
+            await asyncio.sleep(0.02)
+            try:
+                await self.worker.kill_run(run_id)
+            except Exception:
+                logging.getLogger(__name__).exception("Failed to terminate settled run %s", run_id)
+
+        task: asyncio.Task[object] = loop.create_task(_kill_soon())
+        self._bg_kill_tasks.add(task)
+        task.add_done_callback(self._bg_kill_tasks.discard)
 
     @property
     def staging_dir(self) -> pathlib.Path:
         """Return host-only ephemeral staging directory."""
         return self.company_dir / "staging"
+
+    @property
+    def checks_dir(self) -> pathlib.Path:
+        """Return ephemeral air-gapped check/precheck directory (separate from `staging/`)."""
+        return self.company_dir / "checks"
 
     @property
     def clones_dir(self) -> pathlib.Path:

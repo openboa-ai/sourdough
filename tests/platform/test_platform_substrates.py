@@ -322,3 +322,96 @@ async def test_host_sandbox_containment_and_worker_registry(tmp_path: pathlib.Pa
     if OciSandboxProvider is not None:
         assert hasattr(OciSandboxProvider, "resolve_guest_paths")
         assert not hasattr(OciSandboxProvider, "is_oci")
+
+
+def test_codex_driver_flags_and_nonprod_oauth_staging(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Codex driver includes outer-sandbox bypass flags and stages OAuth only when non-prod."""
+    import dataclasses
+
+    from sourdough.domain.types import GuestPaths
+    from sourdough.platform.harnesses.codex import CodexHarnessDriver
+    from sourdough.platform.host_files import delete_relpath_nofollow, write_relpath_nofollow
+
+    codex_home = tmp_path / "codex_home"
+    codex_home.mkdir()
+    (codex_home / "auth.json").write_text(
+        '{"tokens":{"access_token":"oauth-secret-token-99999"}}\n', encoding="utf-8"
+    )
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.delenv("ENV", raising=False)
+
+    guest = GuestPaths(work_dir="/workspace", config_dir="/run/sourdough", tmp_dir="/tmp")
+    base_spec = WorkerRunSpec(
+        run_id="run_codex_1",
+        work_id="wrk_1",
+        agent_id="agt_1",
+        agent_slug="lead",
+        harness="codex",
+        harness_options=(("reasoning_effort", "high"),),
+        model="gpt-6-luna",
+        mode="execute",
+        prompt="hello",
+        work_dir=tmp_path,
+        company_clone_dir=None,
+        worker_plane_url="http://127.0.0.1:4311",
+        mcp_token="mcp_tok",
+        llm_proxy_token=None,
+        llm_provider="openai",
+        log_path=tmp_path / "run.jsonl",
+        timeout_seconds=60,
+        trace_id="0" * 32,
+    )
+    inv_oauth = CodexHarnessDriver().prepare_invocation(base_spec, guest)
+    assert "--ephemeral" in inv_oauth.command
+    assert "--dangerously-bypass-approvals-and-sandbox" in inv_oauth.command
+    assert "auth.json" in dict(inv_oauth.staged_files)
+    assert "oauth-secret-token-99999" in inv_oauth.ephemeral_secrets
+
+    # Proxy mode, explicit allow_host_auth=False, and is_production=True never stage host auth.json
+    inv_proxy = CodexHarnessDriver().prepare_invocation(
+        dataclasses.replace(base_spec, llm_proxy_token="proxy_tok"), guest
+    )
+    assert "auth.json" not in dict(inv_proxy.staged_files)
+    inv_revoked = CodexHarnessDriver().prepare_invocation(
+        dataclasses.replace(base_spec, allow_host_auth=False), guest
+    )
+    assert "auth.json" not in dict(inv_revoked.staged_files)
+    inv_cfg_prod = CodexHarnessDriver().prepare_invocation(
+        dataclasses.replace(base_spec, is_production=True), guest
+    )
+    assert "auth.json" not in dict(inv_cfg_prod.staged_files)
+
+    # ENV=production never falls back to host auth.json
+    monkeypatch.setenv("ENV", "production")
+    inv_prod = CodexHarnessDriver().prepare_invocation(base_spec, guest)
+    assert "auth.json" not in dict(inv_prod.staged_files)
+
+    # O_NOFOLLOW sync helpers reject symlink traversal and handle .gitignore/.github & file<->dir
+    sync_root = tmp_path / "sync_root"
+    outside = tmp_path / "outside"
+    sync_root.mkdir()
+    outside.mkdir()
+    (sync_root / "escape_dir").symlink_to(outside)
+    with pytest.raises(ForbiddenError) as exc_sym:
+        write_relpath_nofollow(sync_root, "escape_dir/pwn.txt", b"bad")
+    assert exc_sym.value.code == "symlink_rejected"
+    assert not (outside / "pwn.txt").exists()
+    (outside / "keep.txt").write_text("safe", encoding="utf-8")
+    with pytest.raises(ForbiddenError) as exc_del_sym:
+        delete_relpath_nofollow(sync_root, "escape_dir/keep.txt")
+    assert exc_del_sym.value.code == "symlink_rejected"
+    assert (outside / "keep.txt").exists()
+
+    write_relpath_nofollow(sync_root, ".gitignore", b"*.pyc\n")
+    write_relpath_nofollow(sync_root, ".github/workflows/ci.yml", b"name: ci\n")
+    write_relpath_nofollow(sync_root, "bin/run.sh", b"#!/bin/sh\n", mode=0o755)
+    assert (sync_root / ".gitignore").read_text(encoding="utf-8") == "*.pyc\n"
+    assert (sync_root / ".github/workflows/ci.yml").is_file()
+    assert (sync_root / "bin/run.sh").stat().st_mode & 0o111
+    # Replace directory `bin` with regular file `bin`, then delete it
+    write_relpath_nofollow(sync_root, "bin", b"now-a-file\n")
+    assert (sync_root / "bin").read_text(encoding="utf-8") == "now-a-file\n"
+    delete_relpath_nofollow(sync_root, "bin")
+    assert not (sync_root / "bin").exists()

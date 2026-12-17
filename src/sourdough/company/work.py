@@ -710,6 +710,13 @@ def wait_work(
                 work_id,
             ),
         )
+        tx.execute(
+            """
+            UPDATE runs SET status = 'completed', finished_at = ?
+            WHERE run_id = ? AND status = 'running'
+            """,
+            (now, run_id),
+        )
         write_audit(
             rt,
             tx,
@@ -720,7 +727,7 @@ def wait_work(
             resource_id=work_id,
             detail={"run_id": run_id, "wake_at": wake_at, "correlation_key": correlation_key},
         )
-    rt.mcp_tokens.revoke_run(run_id)
+    rt.schedule_run_termination(run_id)
     rt.events.publish("work.waiting", now, {"work_id": work_id, "wake_at": wake_at})
     return "waiting", {"work_id": work_id, "wake_at": wake_at}
 
@@ -867,6 +874,13 @@ def request_decision_proposal(
             """,
             (now, work_id),
         )
+        tx.execute(
+            """
+            UPDATE runs SET status = 'completed', finished_at = ?
+            WHERE run_id = ? AND status = 'running'
+            """,
+            (now, run_id),
+        )
         write_audit(
             rt,
             tx,
@@ -878,7 +892,7 @@ def request_decision_proposal(
             detail={"stop_kind": "unresolvable_deadlock", "action_kind": "decision"},
         )
         row = tx.fetchone("SELECT * FROM proposals WHERE proposal_id = ?", (pid,))
-    rt.mcp_tokens.revoke_run(run_id)
+    rt.schedule_run_termination(run_id)
     if row is None:
         raise NotFoundError("proposal_not_found", "Inserted proposal missing.")
     prop = row_to_proposal(dict(row))

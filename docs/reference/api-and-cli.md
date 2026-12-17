@@ -39,7 +39,7 @@ sourdough signal send --connector mail --event-id msg-1 --correlation-key thread
 sourdough briefing                                  # $0-LLM presence, proposals, changesets, findings, spend
 sourdough proposal resolve <proposal_id> --action approve|steer|reject|reconcile --sha <payload_sha256> [--note "..."]
 sourdough secret set --slug <slug> --scope connector|llm_provider
-sourdough connector add --slug <slug> [--kind http|mcp] --base-url <url> --allow-host <host> [--allow-tool NAME|*] [--operation-rules FILE] [--reconcile-rules FILE]
+sourdough connector add --slug <slug> [--kind http|mcp] --base-url <url> --allow-host <host> [--allow-method GET|POST] [--allow-path /v1/**] [--allow-tool NAME|*] [--operation-rules FILE] [--reconcile-rules FILE]
 sourdough pause --reason "..."                      # Serialized 0ms kill switch
 sourdough resume
 ```

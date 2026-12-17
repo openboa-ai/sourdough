@@ -11,7 +11,11 @@ import tempfile
 from typing import TYPE_CHECKING, Final
 
 from sourdough.domain.errors import ConflictError, InvariantError, NotFoundError, ValidationError
-from sourdough.platform.host_files import mirror_untrusted_tree
+from sourdough.platform.host_files import (
+    delete_relpath_nofollow,
+    mirror_untrusted_tree,
+    write_relpath_nofollow,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -170,23 +174,178 @@ async def clone_standalone(
     *,
     commit_sha: str,
     wip_ref: str | None = None,
-) -> None:
-    """Create standalone worker clone at `commit_sha` (applying `wip_ref` if set), no origin."""
+) -> bool:
+    """Create standalone worker clone at `commit_sha`, replaying `wip_ref` delta onto it.
+
+    Returns `True` if `wip_ref` conflicted against `commit_sha` (leaving the clone cleanly at
+    `commit_sha` so the caller can surface the conflict explicitly), else `False`.
+    """
     sha = _validate_sha(commit_sha)
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
     await run_git(("clone", "--no-hardlinks", str(repo_path), str(dest_dir)))
+    await run_git(("checkout", "--detach", sha), cwd=dest_dir)
+    wip_conflicted = False
     if wip_ref is not None:
         safe_wip = _validate_ref(wip_ref)
         code, _, _ = await run_git(("fetch", "origin", safe_wip), cwd=dest_dir, check=False)
         if code == 0:
-            await run_git(("checkout", "--detach", "FETCH_HEAD"), cwd=dest_dir)
-        else:
-            await run_git(("checkout", "--detach", sha), cwd=dest_dir)
-    else:
-        await run_git(("checkout", "--detach", sha), cwd=dest_dir)
+            cp_code, _, _ = await run_git(
+                (
+                    "-c",
+                    "user.name=Sourdough OS",
+                    "-c",
+                    "user.email=sourdough@local",
+                    "cherry-pick",
+                    "--no-commit",
+                    "FETCH_HEAD",
+                ),
+                cwd=dest_dir,
+                check=False,
+            )
+            if cp_code == 0:
+                await run_git(("reset",), cwd=dest_dir, check=False)
+            else:
+                await run_git(("cherry-pick", "--abort"), cwd=dest_dir, check=False)
+                await run_git(("reset", "--hard", sha), cwd=dest_dir)
+                await run_git(("clean", "-fd"), cwd=dest_dir)
+                wip_conflicted = True
     await run_git(("remote", "remove", "origin"), cwd=dest_dir)
+    return wip_conflicted
+
+
+async def prepare_merged_check_tree(
+    repo_path: pathlib.Path,
+    dest_dir: pathlib.Path,
+    *,
+    branch_head_sha: str,
+    checked_sha: str,
+) -> None:
+    """Materialize the exact merged tree of `checked_sha` onto `branch_head_sha` for checks."""
+    head = _validate_sha(branch_head_sha)
+    cand = _validate_sha(checked_sha)
+    if dest_dir.exists():
+        shutil.rmtree(dest_dir)
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    await run_git(("clone", "--no-hardlinks", str(repo_path), str(dest_dir)))
+    await run_git(("checkout", "--detach", head), cwd=dest_dir)
+    if cand != head:
+        await run_git(("fetch", "--no-tags", "origin", cand), cwd=dest_dir, check=False)
+        code, out, err = await run_git(
+            (
+                "-c",
+                "user.name=Sourdough OS",
+                "-c",
+                "user.email=sourdough@local",
+                "merge",
+                "--no-ff",
+                "-m",
+                "Standing check merge",
+                cand,
+            ),
+            cwd=dest_dir,
+            check=False,
+        )
+        if code != 0:
+            raise ConflictError(
+                "merge_conflict",
+                f"Changeset {cand[:8]} conflicted against {head[:8]}: {(err or out).strip()[:200]}",
+            )
+    await run_git(("remote", "remove", "origin"), cwd=dest_dir)
+
+
+async def _run_git_stdout_bytes(args: Sequence[str]) -> bytes | None:
+    proc = await asyncio.create_subprocess_exec(
+        "git",
+        *args,
+        env=_clean_git_env(),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=DEFAULT_GIT_TIMEOUT_SECONDS)
+    except TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return None
+    return out_b if proc.returncode == 0 else None
+
+
+def _parse_raw_z_diff(raw: bytes) -> tuple[list[str], list[tuple[str, str]]]:
+    """Parse `git diff -z --raw --no-renames` into `(deletes, [(rel_path, new_mode), ...])`."""
+    tokens = raw.split(b"\x00")
+    deletes: list[str] = []
+    writes: list[tuple[str, str]] = []
+    idx = 0
+    while idx + 1 < len(tokens):
+        header_b = tokens[idx]
+        path_b = tokens[idx + 1]
+        idx += 2
+        if not header_b or not path_b:
+            continue
+        header = header_b.decode("utf-8", errors="replace").lstrip(":")
+        parts = header.split()
+        if len(parts) < 5:
+            continue
+        new_mode, status = parts[1], parts[4]
+        rel_path = path_b.decode("utf-8", errors="strict")
+        if status == "D":
+            deletes.append(rel_path)
+        else:
+            writes.append((rel_path, new_mode))
+    return deletes, writes
+
+
+def _is_git_metadata_path(rel_path: str) -> bool:
+    return any(p.lower() in {".git", ".gitmodules"} for p in pathlib.PurePosixPath(rel_path).parts)
+
+
+async def sync_clone_non_overlapping_files(
+    repo_path: pathlib.Path,
+    clone_dir: pathlib.Path,
+    *,
+    old_base_sha: str,
+    new_base_sha: str,
+    skip_paths: frozenset[str] = frozenset(),
+) -> None:
+    """Sync intervening file changes from `new_base_sha` via `dir_fd` + `O_NOFOLLOW`."""
+    old_sha = _validate_sha(old_base_sha)
+    new_sha = _validate_sha(new_base_sha)
+    if old_sha == new_sha:
+        return
+    raw_diff = await _run_git_stdout_bytes(
+        [*_repo_flag(repo_path), "diff", "-z", "--raw", "--no-renames", old_sha, new_sha]
+    )
+    if raw_diff is None:
+        raise InvariantError(
+            "git_sync_diff_failed",
+            f"Failed to compute git diff {old_sha[:8]}..{new_sha[:8]} during clone sync.",
+        )
+    if not raw_diff:
+        return
+    deletes, writes = _parse_raw_z_diff(raw_diff)
+    for rel_path in deletes:
+        if rel_path in skip_paths or _is_git_metadata_path(rel_path):
+            continue
+        delete_relpath_nofollow(clone_dir, rel_path)
+    for rel_path, new_mode in writes:
+        if (
+            rel_path in skip_paths
+            or _is_git_metadata_path(rel_path)
+            or new_mode not in {"100644", "100755"}
+        ):
+            continue
+        blob = await _run_git_stdout_bytes(
+            [*_repo_flag(repo_path), "show", f"{new_sha}:{rel_path}"]
+        )
+        if blob is None:
+            raise InvariantError(
+                "git_sync_blob_failed",
+                f"Failed to read git blob {new_sha[:8]}:{rel_path} during clone sync.",
+            )
+        file_mode = 0o755 if new_mode == "100755" else 0o644
+        write_relpath_nofollow(clone_dir, rel_path, blob, mode=file_mode)
 
 
 async def stage_mirror_commit(

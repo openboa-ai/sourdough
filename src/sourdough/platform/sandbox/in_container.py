@@ -8,16 +8,20 @@ import grp
 import os
 import pwd
 import signal
+import stat
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from sourdough.domain.errors import ForbiddenError, ValidationError
 from sourdough.domain.types import GuestPaths, SandboxCommandResult, SandboxLaunchSpec
 from sourdough.platform.sandbox.env_policy import (
+    DIR_NOFOLLOW_FLAGS,
+    FILE_NOFOLLOW_FLAGS,
     SubprocessSandboxProcess,
     build_clean_host_env,
     clean_argv,
     exec_bounded_command,
+    prepare_tree_nofollow,
     validate_oci_user,
 )
 
@@ -26,6 +30,85 @@ if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
     from sourdough.domain.ports import SandboxProcess
+
+_SENSITIVE_COMPANY_FILES: Final[tuple[str, ...]] = (
+    "state.db",
+    "state.db-wal",
+    "state.db-shm",
+    "vault.enc",
+    "vault.key",
+    "host.token",
+    "node.lock",
+)
+_SENSITIVE_COMPANY_DIRS: Final[tuple[str, ...]] = ("company.git", "staging", "logs")
+_TRAVERSABLE_COMPANY_DIRS: Final[tuple[str, ...]] = ("clones", "checks")
+
+
+def _harden_dir_nofollow(parent_fd: int, name: str, *, mode: int, create: bool = False) -> None:
+    if create:
+        with contextlib.suppress(FileExistsError):
+            os.mkdir(name, mode, dir_fd=parent_fd)
+    try:
+        fd = os.open(name, DIR_NOFOLLOW_FLAGS, dir_fd=parent_fd)
+    except OSError:
+        return
+    try:
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+
+
+def _harden_company_dir_for_worker(company_dir: pathlib.Path) -> None:
+    """Keep `<company_dir>`, `clones/`, `checks/` traversable while locking state to `0:0`."""
+    if os.geteuid() != 0 or not company_dir.is_dir():
+        return
+    try:
+        root_fd = os.open(str(company_dir), DIR_NOFOLLOW_FLAGS)
+    except OSError:
+        return
+    try:
+        with contextlib.suppress(OSError):
+            os.fchown(root_fd, 0, 0)
+            os.fchmod(root_fd, 0o711)
+        for dname in _TRAVERSABLE_COMPANY_DIRS:
+            _harden_dir_nofollow(root_fd, dname, mode=0o711, create=True)
+        for dname in _SENSITIVE_COMPANY_DIRS:
+            _harden_dir_nofollow(root_fd, dname, mode=0o700, create=(dname == "staging"))
+        for fname in _SENSITIVE_COMPANY_FILES:
+            try:
+                f_fd = os.open(fname, FILE_NOFOLLOW_FLAGS, dir_fd=root_fd)
+            except OSError:
+                continue
+            try:
+                if stat.S_ISREG(os.fstat(f_fd).st_mode):
+                    os.fchown(f_fd, 0, 0)
+                    os.fchmod(f_fd, 0o600)
+            except OSError:
+                pass
+            finally:
+                os.close(f_fd)
+    finally:
+        os.close(root_fd)
+
+
+def _harden_clones_run_parent(company_dir: pathlib.Path, work_resolved: pathlib.Path) -> None:
+    """Set `0:0` `0711` ONLY on `<company_dir>/clones/<run_id>` (never `/tmp` or `staging`)."""
+    clones_root = (company_dir / "clones").resolve()
+    parent = work_resolved.parent
+    if parent.parent != clones_root:
+        return
+    try:
+        fd = os.open(str(parent), DIR_NOFOLLOW_FLAGS)
+    except OSError:
+        return
+    try:
+        os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o711)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def _resolve_worker_identity(worker_user: str) -> tuple[int, int, str]:
@@ -91,11 +174,31 @@ class ContainerSandboxProvider:
     async def spawn_worker(self, spec: SandboxLaunchSpec) -> SandboxProcess:
         """Spawn a parallel-safe unprivileged worker process without global concurrency=1 lock."""
         cmd = clean_argv(spec.command)
+        _harden_company_dir_for_worker(self._company_dir)
+        work_resolved = spec.work_dir.resolve()
+        if os.geteuid() == 0:
+            _harden_clones_run_parent(self._company_dir, work_resolved)
+            prepare_tree_nofollow(
+                work_resolved, uid=self._uid, gid=self._gid, writable=spec.writable
+            )
+            if spec.company_clone_dir is not None:
+                company_resolved = spec.company_clone_dir.resolve()
+                _harden_clones_run_parent(self._company_dir, company_resolved)
+                prepare_tree_nofollow(
+                    company_resolved,
+                    uid=self._uid,
+                    gid=self._gid,
+                    writable=spec.company_clone_writable,
+                )
+            for host_path, _ in spec.extra_ro_mounts:
+                hp = host_path.resolve()
+                if hp.is_dir():
+                    prepare_tree_nofollow(hp, uid=self._uid, gid=self._gid, writable=False)
         env = build_clean_host_env(dict(spec.env))
         env["USER"] = self._username
         proc = await asyncio.create_subprocess_exec(
             *cmd,
-            cwd=str(spec.work_dir.resolve()),
+            cwd=str(work_resolved),
             env=env,
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
@@ -127,9 +230,13 @@ class ContainerSandboxProvider:
         env: Mapping[str, str] | None = None,
     ) -> SandboxCommandResult:
         """Execute a bounded check command as the unprivileged worker UID/GID."""
+        _harden_company_dir_for_worker(self._company_dir)
+        resolved = work_dir.resolve()
+        if os.geteuid() == 0:
+            prepare_tree_nofollow(resolved, uid=self._uid, gid=self._gid, writable=True)
         return await exec_bounded_command(
             clean_argv(command),
-            cwd=work_dir.resolve(),
+            cwd=resolved,
             env=build_clean_host_env(env),
             timeout_seconds=timeout_seconds,
             user=self._uid,

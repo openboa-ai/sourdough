@@ -27,6 +27,7 @@ from sourdough.platform.harnesses.gemini import GeminiHarnessDriver
 from sourdough.platform.harnesses.registry import HarnessDriver, HarnessInvocation, HarnessRegistry
 from sourdough.platform.harnesses.scripted import ScriptedHarnessDriver, execute_scripted_run
 from sourdough.platform.harnesses.usage import UsageAccumulator, build_genai_span_attributes
+from sourdough.platform.host_files import atomic_write_text
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -109,9 +110,10 @@ class HarnessWorker:
     async def kill_run(self, run_id: str) -> None:
         """Terminate one active run immediately (`0ms`)."""
         with self._lock:
-            self._killed_runs.add(run_id)
             proc = self._active_procs.get(run_id)
             task = self._active_tasks.get(run_id)
+            if proc is not None or task is not None:
+                self._killed_runs.add(run_id)
         if proc is not None:
             await proc.kill()
         if task is not None:
@@ -196,10 +198,10 @@ class HarnessWorker:
         return usage, cost_micros, basis
 
     def _stage_invocation_files(self, stage_dir: pathlib.Path, inv: HarnessInvocation) -> None:
+        stage_dir.chmod(0o700)
         for rel_name, content in inv.staged_files:
             target = stage_dir / rel_name
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+            atomic_write_text(target, content, mode=0o600)
 
     async def _run_sandboxed(self, spec: WorkerRunSpec, driver: HarnessDriver) -> WorkerRunResult:
         stage_dir = pathlib.Path(tempfile.mkdtemp(prefix=f"sd-cfg-{spec.run_id[-8:]}-"))
@@ -207,6 +209,7 @@ class HarnessWorker:
         acc = UsageAccumulator()
         spec.log_path.parent.mkdir(parents=True, exist_ok=True)
         log_lines: list[str] = []
+        ephemeral_ids: list[str] = []
 
         def _append_log(line: str) -> None:
             log_lines.append(self._scrubber.scrub_text(line))
@@ -218,6 +221,10 @@ class HarnessWorker:
                 staged_config_dir=stage_dir,
             )
             inv = driver.prepare_invocation(spec, guest)
+            for idx, secret_val in enumerate(inv.ephemeral_secrets):
+                sec_key = f"ephemeral:{spec.run_id}:{idx}"
+                self._scrubber.register_secret(sec_key, secret_val)
+                ephemeral_ids.append(sec_key)
             self._stage_invocation_files(stage_dir, inv)
             extra_ro: tuple[tuple[pathlib.Path, str], ...] = (
                 ((stage_dir, guest.config_dir),) if guest.config_dir else ()
@@ -280,6 +287,8 @@ class HarnessWorker:
             if proc is not None:
                 with contextlib.suppress(OSError):
                     await proc.cleanup()
+            for sec_key in ephemeral_ids:
+                self._scrubber.revoke_secret(sec_key)
             shutil.rmtree(stage_dir, ignore_errors=True)
 
     async def _execute_with_timeout(

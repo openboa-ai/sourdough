@@ -169,6 +169,7 @@ class SourdoughServer:
             events=self.events,
             worker_plane_url=worker_url,
             internal_network=cfg.oci_network,
+            is_production=cfg.is_production,
         )
         self.control_app = create_control_app(self.runtime, host_token=self.host_token)
         self.worker_app = create_worker_app(self.runtime)

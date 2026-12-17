@@ -580,6 +580,8 @@ class WorkerRunSpec:
     trace_id: str
     writable: bool = True
     internal_network: str = "none"
+    is_production: bool = False
+    allow_host_auth: bool = True
     scripted_payload: tuple[tuple[str, object], ...] = field(default_factory=tuple)
 
 
