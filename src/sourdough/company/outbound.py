@@ -838,6 +838,14 @@ async def execute_external_call(
                 )
             if not (existing.action_risk == "read" and existing.status == "failed"):
                 return existing
+            _charge_commons_quota_tx(
+                rt,
+                tx,
+                connector=connector,
+                agent_id=agent_id,
+                priority=work.priority,
+                founder_override=founder_override,
+            )
             tx.execute(
                 """
                 UPDATE external_actions SET status = 'executing', updated_at = ?

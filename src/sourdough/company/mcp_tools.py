@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import uuid
 from dataclasses import asdict
 from typing import TYPE_CHECKING, cast
 
@@ -28,7 +29,7 @@ from sourdough.company.work import (
     request_decision_proposal,
     wait_work,
 )
-from sourdough.company.workspaces import get_workspace_by_id
+from sourdough.company.workspaces import get_workspace_by_id, get_workspace_by_slug
 from sourdough.domain.errors import ForbiddenError, SourdoughError, ValidationError
 from sourdough.platform.git_cli import stage_mirror_commit
 
@@ -234,7 +235,9 @@ async def _handle_ext_tool(
     if len(parts) != 3 or not parts[1] or not parts[2]:
         raise ValidationError("invalid_ext_tool", f"Invalid external MCP tool name: {tool_name!r}")
     _, conn_slug, remote_tool = parts
-    call_id = str(args.get("client_call_id") or f"mcp:{ctx.run_id}:{remote_tool}")
+    call_id = str(
+        args.get("client_call_id") or f"mcp:{ctx.run_id}:{remote_tool}:{uuid.uuid4().hex[:12]}"
+    )
     amt = _parse_optional_amount_micros(args.get("amount_micros"))
     ext_args = {k: v for k, v in args.items() if k not in {"client_call_id", "amount_micros"}}
     act = await execute_external_call(
@@ -275,12 +278,12 @@ async def _handle_submit_tool(
 async def _handle_wait_tool(
     rt: CompanyRuntime, ctx: ActiveRunContext, args: Mapping[str, object]
 ) -> dict[str, object]:
+    ctx = rt.mcp_tokens.get_by_run(ctx.run_id) or ctx
     raw_deps = args.get("wait_for_work_ids", [])
     deps = [str(x) for x in raw_deps] if isinstance(raw_deps, list) else []
     wip_ref: str | None = None
-    if ctx.mode == "execute" and ctx.work_clone_dir.is_dir():
-        ws = get_workspace_by_id(rt, ctx.workspace_id)
-        candidate_ref = f"refs/wip/{ctx.work_id}"
+    company_wip_ref: str | None = None
+    if ctx.mode == "execute":
 
         def _scan_wip_secrets(stage_dir: pathlib.Path, changed: tuple[str, ...]) -> None:
             for rel in changed:
@@ -292,17 +295,39 @@ async def _handle_wait_tool(
                         "secret_leak_detected", f"Active secret detected in WIP file {rel!r}."
                     )
 
-        _, changed = await stage_mirror_commit(
-            pathlib.Path(ws.root_path),
-            ctx.work_clone_dir,
-            rt.staging_dir,
-            base_sha=ctx.base_sha,
-            target_ref=candidate_ref,
-            commit_message=f"WIP checkpoint for {ctx.work_id}",
-            validate_staged=_scan_wip_secrets,
-        )
-        if changed:
-            wip_ref = candidate_ref
+        if ctx.work_clone_dir.is_dir():
+            ws = get_workspace_by_id(rt, ctx.workspace_id)
+            candidate_ref = f"refs/wip/{ctx.work_id}"
+            _, changed = await stage_mirror_commit(
+                pathlib.Path(ws.root_path),
+                ctx.work_clone_dir,
+                rt.staging_dir,
+                base_sha=ctx.base_sha,
+                target_ref=candidate_ref,
+                commit_message=f"WIP checkpoint for {ctx.work_id}",
+                validate_staged=_scan_wip_secrets,
+            )
+            if changed:
+                wip_ref = candidate_ref
+
+        if (
+            ctx.company_clone_dir is not None
+            and ctx.company_clone_dir.is_dir()
+            and ctx.company_base_sha is not None
+        ):
+            company_ws = get_workspace_by_slug(rt, "company")
+            company_candidate_ref = f"refs/wip/{ctx.work_id}-company"
+            _, co_changed = await stage_mirror_commit(
+                pathlib.Path(company_ws.root_path),
+                ctx.company_clone_dir,
+                rt.staging_dir,
+                base_sha=ctx.company_base_sha,
+                target_ref=company_candidate_ref,
+                commit_message=f"Company WIP checkpoint for {ctx.work_id}",
+                validate_staged=_scan_wip_secrets,
+            )
+            if co_changed:
+                company_wip_ref = company_candidate_ref
     status, detail = wait_work(
         rt,
         work_id=ctx.work_id,
@@ -313,6 +338,7 @@ async def _handle_wait_tool(
         since_at=str(args["since_at"]) if args.get("since_at") else None,
         wait_for_work_ids=deps,
         wip_ref=wip_ref,
+        company_wip_ref=company_wip_ref,
     )
     return {"status": status, **detail}
 

@@ -369,11 +369,19 @@ def test_codex_driver_flags_and_nonprod_oauth_staging(
     assert "auth.json" in dict(inv_oauth.staged_files)
     assert "oauth-secret-token-99999" in inv_oauth.ephemeral_secrets
 
-    # Proxy mode, explicit allow_host_auth=False, and is_production=True never stage host auth.json
+    # Proxy mode writes openai_base_url into config.toml, passes CODEX_API_KEY, and skips auth.json
     inv_proxy = CodexHarnessDriver().prepare_invocation(
         dataclasses.replace(base_spec, llm_proxy_token="proxy_tok"), guest
     )
-    assert "auth.json" not in dict(inv_proxy.staged_files)
+    proxy_files = dict(inv_proxy.staged_files)
+    proxy_env = dict(inv_proxy.env)
+    assert "auth.json" not in proxy_files
+    assert (
+        'openai_base_url = "http://127.0.0.1:4311/llm-proxy/openai/v1"'
+        in proxy_files["config.toml"]
+    )
+    assert proxy_env["CODEX_API_KEY"] == "proxy_tok"
+    assert proxy_env["OPENAI_API_KEY"] == "proxy_tok"
     inv_revoked = CodexHarnessDriver().prepare_invocation(
         dataclasses.replace(base_spec, allow_host_auth=False), guest
     )

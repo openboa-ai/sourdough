@@ -2000,3 +2000,353 @@ async def test_codex_pr467_review_regressions(tmp_path: pathlib.Path) -> None:
         assert '"status": "completed"' in str(aud_fin["detail_json"])
     finally:
         rt.db.close()
+
+
+@pytest.mark.asyncio
+async def test_codex_pr467_round2_review_regressions(tmp_path: pathlib.Path) -> None:
+    """Lock PR #467 Round-2 findings: cancelled land, company WIP, trigger skip, quota, leases."""
+    from sourdough.company.mcp_tools import _handle_wait_tool
+    from sourdough.company.runtime import ActiveRunContext
+    from sourdough.company.triggers import create_trigger, evaluate_due_triggers
+    from sourdough.company.verification_gate import land_changeset_three_step
+    from sourdough.company.work import cancel_work_cascade
+    from sourdough.company.workspaces import attach_git_workspace
+    from sourdough.domain.errors import RateLimitError
+    from sourdough.platform.git_cli import clone_standalone, init_bare_company_repo, resolve_ref_sha
+
+    rt, clock = make_mbt_runtime(tmp_path / "codex_r2_co", allow_loopback=True)
+    srv, base_url = _start_stub_http(
+        lambda _m, _p, _b: (500, "application/json", b'{"error":"upstream_down"}')
+    )
+    try:
+        await init_company(
+            rt,
+            name="Round2 Co",
+            policy=CompanyPolicy(audit_required_paths=("company:audited/**",)),
+        )
+        alice = create_agent(
+            rt,
+            slug="alice",
+            name="Alice",
+            mandate="Build",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:**", "app:**"),
+        )
+        # 1) Cancelled Work MUST reject landing & remain cancelled
+        w_can = create_work(
+            rt,
+            title="Cancel before land",
+            instructions="Submit audited change then cancel",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        ctx_can = await bind_running_run_ctx(
+            rt, work_id=w_can.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        (ctx_can.work_clone_dir / "audited").mkdir(parents=True, exist_ok=True)
+        (ctx_can.work_clone_dir / "audited/x.txt").write_text("x\n", encoding="utf-8")
+        sub_can = await submit_work(
+            rt, ctx=ctx_can, action="complete", summary="Audited", expected_update_seq=0
+        )
+        chg_can_id = str(sub_can["changeset_id"])
+        await cancel_work_cascade(rt, work_id=w_can.work_id)
+        with pytest.raises(ConflictError) as exc_term:
+            await land_changeset_three_step(
+                rt, changeset_id=chg_can_id, expected_update_seq=0, close_work_done=True
+            )
+        assert exc_term.value.code == "work_terminal"
+        chg_row = rt.db.fetchone(
+            "SELECT status FROM changesets WHERE changeset_id = ?", (chg_can_id,)
+        )
+        assert chg_row is not None
+        assert str(chg_row["status"]) == "rejected"
+        w_can_row = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_can.work_id,))
+        assert w_can_row is not None
+        assert str(w_can_row["status"]) == "cancelled"
+
+        # 2) Attached-workspace `_handle_wait_tool` persists BOTH `wip_ref` and `company_wip_ref`
+        app_bare = tmp_path / "app.git"
+        await init_bare_company_repo(app_bare, initial_files={"README.md": "app\n"})
+        await attach_git_workspace(rt, slug="app", root_path=str(app_bare), default_branch="main")
+        w_att = create_work(
+            rt,
+            title="Attached wait WIP",
+            instructions="Edit both clones then wait",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+            workspace_slug="app",
+        )
+        ctx_att = await bind_running_run_ctx(
+            rt,
+            work_id=w_att.work_id,
+            agent_id=alice.agent_id,
+            agent_slug="alice",
+            workspace_slug="app",
+        )
+        co_repo = rt.company_dir / "company.git"
+        co_head = await resolve_ref_sha(co_repo, "refs/heads/main")
+        co_clone = ctx_att.work_clone_dir.parent / "company"
+        await clone_standalone(co_repo, co_clone, commit_sha=co_head)
+        ctx_att_full = ActiveRunContext(
+            token=ctx_att.token,
+            run_id=ctx_att.run_id,
+            work_id=ctx_att.work_id,
+            agent_id=ctx_att.agent_id,
+            agent_slug=ctx_att.agent_slug,
+            workspace_id=ctx_att.workspace_id,
+            workspace_slug=ctx_att.workspace_slug,
+            mode=ctx_att.mode,
+            base_sha=ctx_att.base_sha,
+            work_clone_dir=ctx_att.work_clone_dir,
+            company_clone_dir=co_clone,
+            trace_id=ctx_att.trace_id,
+            company_base_sha=co_head,
+        )
+        rt.mcp_tokens.register(ctx_att_full)
+        (ctx_att.work_clone_dir / "app_wip.txt").write_text("app-wip\n", encoding="utf-8")
+        (co_clone / "memory/agents/alice/wip_note.md").parent.mkdir(parents=True, exist_ok=True)
+        (co_clone / "memory/agents/alice/wip_note.md").write_text("co-wip\n", encoding="utf-8")
+        wait_res = await _handle_wait_tool(
+            rt, ctx_att_full, {"wake_at": "2026-06-15T12:00:00.000000Z"}
+        )
+        assert wait_res["status"] == "waiting"
+        w_att_row = rt.db.fetchone(
+            "SELECT wip_ref, company_wip_ref FROM work WHERE work_id = ?", (w_att.work_id,)
+        )
+        assert w_att_row is not None
+        assert str(w_att_row["wip_ref"]) == f"refs/wip/{w_att.work_id}"
+        assert str(w_att_row["company_wip_ref"]) == f"refs/wip/{w_att.work_id}-company"
+        resumed_co = tmp_path / "resumed_co_wip"
+        assert not await clone_standalone(
+            co_repo, resumed_co, commit_sha=co_head, wip_ref=str(w_att_row["company_wip_ref"])
+        )
+        assert (resumed_co / "memory/agents/alice/wip_note.md").read_text(
+            encoding="utf-8"
+        ) == "co-wip\n"
+
+        # 3) Duplicate-claim trigger advances `next_fire_at` instead of staying overdue
+        trg = create_trigger(
+            rt,
+            agent_id=alice.agent_id,
+            kind="timer",
+            schedule_expr="60",
+            work_template={"title": "Periodic check", "claim_key": "dup-claim-key"},
+        )
+        clock.advance(61)
+        assert await evaluate_due_triggers(rt) == 1
+        t_row_1 = rt.db.fetchone(
+            "SELECT next_fire_at FROM triggers WHERE trigger_id = ?", (trg.trigger_id,)
+        )
+        assert t_row_1 is not None
+        first_next = str(t_row_1["next_fire_at"])
+        clock.advance(61)
+        # Active work still holds `dup-claim-key` -> skips creation AND advances `next_fire_at`!
+        assert await evaluate_due_triggers(rt) == 0
+        t_row_2 = rt.db.fetchone(
+            "SELECT next_fire_at FROM triggers WHERE trigger_id = ?", (trg.trigger_id,)
+        )
+        assert t_row_2 is not None
+        assert str(t_row_2["next_fire_at"]) > first_next
+
+        # 4) Failed read retry charges connector quota before redispatching
+        create_connector(
+            rt,
+            slug="flaky_read",
+            kind="http",
+            base_url=base_url,
+            allowed_methods=("GET",),
+            allowed_paths=("/status",),
+            rate_limit_policy={
+                "window_seconds": 60,
+                "max_calls": 1,
+                "per_agent_max_calls": 1,
+                "p1_reserved_calls": 0,
+            },
+        )
+        w_q = create_work(
+            rt,
+            title="Quota retry",
+            instructions="Retry failed read",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        ctx_q = await bind_running_run_ctx(
+            rt, work_id=w_q.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        act_fail = await execute_external_call(
+            rt,
+            work_id=w_q.work_id,
+            run_id=ctx_q.run_id,
+            agent_id=alice.agent_id,
+            connector_slug="flaky_read",
+            client_call_id="retry-read-1",
+            method="GET",
+            path="/status",
+        )
+        assert act_fail.status == "failed"
+        with pytest.raises(RateLimitError):
+            await execute_external_call(
+                rt,
+                work_id=w_q.work_id,
+                run_id=ctx_q.run_id,
+                agent_id=alice.agent_id,
+                connector_slug="flaky_read",
+                client_call_id="retry-read-1",
+                method="GET",
+                path="/status",
+            )
+
+        # 5) Parent work leasing `company:src/**` can delegate `company:src/api/**` to a child
+        w_par = create_work(
+            rt,
+            title="Parent lease",
+            instructions="Delegate subdir",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+            owned_paths=("company:src/**",),
+        )
+        w_child = create_work(
+            rt,
+            title="Child lease",
+            instructions="Own api subdir",
+            origin="agent",
+            trust_level="system",
+            agent_id=alice.agent_id,
+            parent_work_id=w_par.work_id,
+            owned_paths=("company:src/api/**",),
+        )
+        assert w_child.parent_work_id == w_par.work_id
+        # Unrelated work overlapping child/parent still conflicts!
+        with pytest.raises(ConflictError) as exc_own:
+            create_work(
+                rt,
+                title="Foreign overlap",
+                instructions="Must fail",
+                origin="founder",
+                trust_level="founder",
+                agent_id=alice.agent_id,
+                owned_paths=("company:src/api/routes.py",),
+            )
+        assert exc_own.value.code == "owned_paths_conflict"
+
+        # 6) Repeated `ext__*` calls without `client_call_id` get distinct per-call IDs
+        from unittest.mock import AsyncMock, patch
+
+        from sourdough.company.mcp_tools import _handle_ext_tool
+
+        seen_call_ids: list[str] = []
+
+        async def _capture_ext(*_a: object, **kw: object) -> object:
+            seen_call_ids.append(str(kw["client_call_id"]))
+            return act_fail
+
+        with patch(
+            "sourdough.company.mcp_tools.execute_external_call",
+            new=AsyncMock(side_effect=_capture_ext),
+        ):
+            await _handle_ext_tool(rt, ctx_q, "ext__flaky_read__get_item", {"id": 1})
+            await _handle_ext_tool(rt, ctx_q, "ext__flaky_read__get_item", {"id": 2})
+            await _handle_ext_tool(
+                rt,
+                ctx_q,
+                "ext__flaky_read__get_item",
+                {"id": 3, "client_call_id": "explicit-1"},
+            )
+        assert len(seen_call_ids) == 3
+        assert seen_call_ids[0] != seen_call_ids[1]
+        assert seen_call_ids[2] == "explicit-1"
+
+        # 7) Codex Security Review High: concurrent LlmBudgetProxy calls reserve worst-case
+        #    budget atomically before awaiting upstream AND clamp output token limits.
+        import asyncio
+        import time
+
+        from sourdough.domain.errors import BudgetExceededError
+        from sourdough.platform.egress.llm_proxy import LlmBudgetProxy, RegisteredProxyGrant
+        from sourdough.platform.egress.ssrf import SsrfPolicy
+
+        seen_bodies: list[dict[str, object]] = []
+        gate = threading.Event()
+        first_entered = threading.Event()
+
+        def _slow_llm(_m: str, _p: str, body: bytes) -> tuple[int, str, bytes]:
+            parsed = json.loads(body.decode("utf-8"))
+            seen_bodies.append(parsed)
+            first_entered.set()
+            gate.wait(timeout=3.0)
+            out_toks = int(parsed.get("max_output_tokens") or 8)
+            return (
+                200,
+                "application/json",
+                json.dumps(
+                    {
+                        "id": "resp_1",
+                        "usage": {"input_tokens": 10, "output_tokens": min(8, out_toks)},
+                    }
+                ).encode("utf-8"),
+            )
+
+        llm_srv, llm_base = _start_stub_http(_slow_llm)
+        try:
+            proxy = LlmBudgetProxy(
+                ssrf_policy=SsrfPolicy(is_production=False, allow_dev_loopback=True),
+                scrubber=rt.scrubber,
+                base_url_overrides={"openai": llm_base},
+            )
+            proxy.register_run(
+                RegisteredProxyGrant(
+                    token="conc-tok",
+                    run_id="run_conc_1",
+                    work_id=w_q.work_id,
+                    agent_id=alice.agent_id,
+                    provider="openai",
+                    model="gpt-4o",
+                    secret_plaintext="dummy-upstream-cred",
+                    budget_remaining_micros=100,
+                )
+            )
+            req_bytes = json.dumps({"model": "gpt-4o", "input": "hi"}).encode("utf-8")
+
+            async def _call_proxy() -> object:
+                return await proxy.forward(
+                    bearer_token="conc-tok",
+                    provider="openai",
+                    inference_path="v1/responses",
+                    body_bytes=req_bytes,
+                )
+
+            t1 = asyncio.create_task(_call_proxy())
+            # Wait until request 1 has reserved its worst-case budget and reached upstream
+            for _ in range(50):
+                if first_entered.is_set():
+                    break
+                await asyncio.sleep(0.01)
+            assert first_entered.is_set()
+            # Concurrent request 2 MUST be rejected immediately while request 1 is in flight!
+            with pytest.raises(BudgetExceededError):
+                await _call_proxy()
+            gate.set()
+            r1 = await t1
+            assert getattr(r1, "status_code", None) == 200
+            assert len(seen_bodies) == 1
+            # Output cap was clamped to <= 9 tokens to fit 100-micro ceiling!
+            clamped_out = int(cast("int", seen_bodies[0]["max_output_tokens"]))
+            assert 1 <= clamped_out <= 9
+            _, settled_micros, _ = proxy.get_run_telemetry("run_conc_1")
+            assert settled_micros is not None
+            assert settled_micros <= 100
+            assert proxy._reserved_by_run.get("run_conc_1") == 0
+        finally:
+            gate.set()
+            time.sleep(0.01)
+            llm_srv.shutdown()
+            llm_srv.server_close()
+    finally:
+        rt.db.close()
+        srv.shutdown()
+        srv.server_close()

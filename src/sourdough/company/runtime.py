@@ -475,6 +475,9 @@ def row_to_work(row: Mapping[str, object]) -> WorkRecord:
             else None
         ),
         wip_ref=str(row["wip_ref"]) if row["wip_ref"] is not None else None,
+        company_wip_ref=(
+            str(row["company_wip_ref"]) if row.get("company_wip_ref") is not None else None
+        ),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
         completed_at=str(row["completed_at"]) if row["completed_at"] is not None else None,

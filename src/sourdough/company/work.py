@@ -78,11 +78,24 @@ def _resolve_agent_id(
     return None
 
 
+def _ancestor_work_ids(tx: WriteTransaction, parent_work_id: str | None) -> frozenset[str]:
+    """Return `parent_work_id` and all ancestor work IDs up to root."""
+    ancestors: set[str] = set()
+    cur = parent_work_id
+    while cur and cur not in ancestors:
+        ancestors.add(cur)
+        row = tx.fetchone("SELECT parent_work_id FROM work WHERE work_id = ?", (cur,))
+        if row is None or row["parent_work_id"] is None:
+            break
+        cur = str(row["parent_work_id"])
+    return frozenset(ancestors)
+
+
 def _check_owned_paths_disjoint(
     tx: WriteTransaction,
     *,
     candidate_paths: Sequence[str],
-    exclude_work_id: str | None = None,
+    exclude_work_ids: frozenset[str] = frozenset(),
 ) -> None:
     if not candidate_paths:
         return
@@ -94,7 +107,7 @@ def _check_owned_paths_disjoint(
     )
     for row in rows:
         wid = str(row["work_id"])
-        if exclude_work_id is not None and wid == exclude_work_id:
+        if wid in exclude_work_ids:
             continue
         existing = tuple(str(x) for x in json.loads(str(row["owned_paths_json"] or "[]")))
         if existing and paths_overlap(candidate_paths, existing):
@@ -251,7 +264,11 @@ def create_work(
                 normalize_scoped_glob(p, default_workspace=ws.slug) for p in owned_paths
             )
         )
-        _check_owned_paths_disjoint(inner_tx, candidate_paths=norm_owned)
+        _check_owned_paths_disjoint(
+            inner_tx,
+            candidate_paths=norm_owned,
+            exclude_work_ids=_ancestor_work_ids(inner_tx, parent_work_id),
+        )
         _check_dependency_acyclic(inner_tx, work_id=wid, depends_on=depends_on)
         root_id, effective_tree_cap = _resolve_tree_root_and_cap(
             inner_tx,
@@ -641,6 +658,7 @@ def wait_work(
     since_at: str | None = None,
     wait_for_work_ids: Sequence[str] = (),
     wip_ref: str | None = None,
+    company_wip_ref: str | None = None,
 ) -> tuple[str, dict[str, object]]:
     """Transition `work -> waiting` (`$0` idle), or return immediately on `Signal-Before-Wait`."""
     parse_utc(wake_at)
@@ -696,7 +714,8 @@ def wait_work(
             UPDATE work
             SET status = 'waiting', available_at = ?, lease_until = NULL,
                 wait_connector_id = ?, wait_correlation_key = ?, wait_since_at = ?,
-                depends_on_json = ?, wip_ref = COALESCE(?, wip_ref), updated_at = ?
+                depends_on_json = ?, wip_ref = COALESCE(?, wip_ref),
+                company_wip_ref = COALESCE(?, company_wip_ref), updated_at = ?
             WHERE work_id = ?
             """,
             (
@@ -706,6 +725,7 @@ def wait_work(
                 since_at or now,
                 json.dumps(new_deps),
                 wip_ref,
+                company_wip_ref,
                 now,
                 work_id,
             ),

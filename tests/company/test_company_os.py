@@ -803,8 +803,8 @@ async def test_outbound_gateway_idempotency_quota_query_first_and_cross_month_re
                 asdict(
                     RateLimitPolicy(
                         window_seconds=3600,
-                        max_calls=3,
-                        per_agent_max_calls=2,
+                        max_calls=4,
+                        per_agent_max_calls=3,
                         p1_reserved_calls=1,
                     )
                 ),
@@ -864,7 +864,7 @@ async def test_outbound_gateway_idempotency_quota_query_first_and_cross_month_re
         assert ch.status == "succeeded"
         assert ch.budget_window_key == "2026-06"
 
-        # 3) Commons P1 reserve blocks P2 agent once 2 calls used (max=3, p1_reserve=1)
+        # 3) Commons P1 reserve blocks P2 agent once 3 calls used (max=4, p1_reserve=1)
         with pytest.raises(RateLimitError):
             await execute_external_call(
                 rt,

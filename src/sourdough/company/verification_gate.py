@@ -141,7 +141,6 @@ def _land_phase_a_prepare(
     merge_id: str,
     expected_update_seq: int | None,
 ) -> tuple[ChangesetRecord, WorkRecord | None, WorkspaceRecord | None]:
-    stale_seq_msg: str | None = None
     with rt.db.write_tx() as tx:
         assert_company_active(rt, tx=tx)
         c_row = tx.fetchone("SELECT * FROM changesets WHERE changeset_id = ?", (changeset_id,))
@@ -159,7 +158,18 @@ def _land_phase_a_prepare(
         if w_row is None:
             raise NotFoundError("work_not_found", f"Work {chg.work_id!r} missing.")
         work = row_to_work(dict(w_row))
-        if expected_update_seq is not None and expected_update_seq != work.latest_update_seq:
+        reject_err: tuple[str, str] | None = None
+        if work.status in {"done", "no_op", "failed", "cancelled"}:
+            reject_err = (
+                "work_terminal",
+                f"Cannot land changeset for terminal work {work.work_id} ({work.status}).",
+            )
+        elif expected_update_seq is not None and expected_update_seq != work.latest_update_seq:
+            reject_err = (
+                "stale_context",
+                f"expected_update_seq={expected_update_seq} != latest={work.latest_update_seq}.",
+            )
+        if reject_err is not None:
             tx.execute(
                 """
                 UPDATE changesets
@@ -167,9 +177,6 @@ def _land_phase_a_prepare(
                 WHERE changeset_id = ?
                 """,
                 (rt.now_iso(), changeset_id),
-            )
-            stale_seq_msg = (
-                f"expected_update_seq={expected_update_seq} != latest={work.latest_update_seq}."
             )
             ws: WorkspaceRecord | None = None
         else:
@@ -182,8 +189,8 @@ def _land_phase_a_prepare(
                 """,
                 (merge_id, rt.now_iso(), changeset_id),
             )
-    if stale_seq_msg is not None:
-        raise ConflictError("stale_context", stale_seq_msg)
+    if reject_err is not None:
+        raise ConflictError(reject_err[0], reject_err[1])
     return chg, work, ws
 
 
@@ -274,21 +281,27 @@ async def land_changeset_three_step(
                 (now_c, chg.work_id),
             )
             if close_work_done:
-                tx.execute(
+                cur_done = tx.execute(
                     """
                     UPDATE work
                     SET status = 'done', lease_until = NULL, wip_ref = NULL,
-                        completed_at = ?, updated_at = ?
-                    WHERE work_id = ?
+                        company_wip_ref = NULL, completed_at = ?, updated_at = ?
+                    WHERE work_id = ? AND status NOT IN ('done', 'no_op', 'failed', 'cancelled')
                     """,
                     (now_c, now_c, chg.work_id),
                 )
-                wake_dependent_works_tx(
-                    rt, tx, finished_work_ids=(chg.work_id,), terminal_status="done"
+                if cur_done.rowcount > 0:
+                    wake_dependent_works_tx(
+                        rt, tx, finished_work_ids=(chg.work_id,), terminal_status="done"
+                    )
+            elif chg.workspace_id == work.workspace_id:
+                tx.execute(
+                    "UPDATE work SET wip_ref = NULL, updated_at = ? WHERE work_id = ?",
+                    (now_c, chg.work_id),
                 )
             else:
                 tx.execute(
-                    "UPDATE work SET wip_ref = NULL, updated_at = ? WHERE work_id = ?",
+                    "UPDATE work SET company_wip_ref = NULL, updated_at = ? WHERE work_id = ?",
                     (now_c, chg.work_id),
                 )
             write_audit(
@@ -336,7 +349,7 @@ def _handle_noop_submit(
         cur = tx.execute(
             """
             UPDATE work
-            SET status = 'no_op', lease_until = NULL, wip_ref = NULL,
+            SET status = 'no_op', lease_until = NULL, wip_ref = NULL, company_wip_ref = NULL,
                 completed_at = ?, updated_at = ?
             WHERE work_id = ? AND status = 'running'
             """,
@@ -401,7 +414,7 @@ def _handle_zero_diff_submit(
         cur = tx.execute(
             """
             UPDATE work
-            SET status = 'done', lease_until = NULL, wip_ref = NULL,
+            SET status = 'done', lease_until = NULL, wip_ref = NULL, company_wip_ref = NULL,
                 completed_at = ?, updated_at = ?
             WHERE work_id = ? AND status = 'running'
             """,
@@ -1189,7 +1202,7 @@ async def converge_merging_changesets(rt: CompanyRuntime) -> int:
                         """
                         UPDATE work
                         SET status = 'done', lease_until = NULL, wip_ref = NULL,
-                            completed_at = ?, updated_at = ?
+                            company_wip_ref = NULL, completed_at = ?, updated_at = ?
                         WHERE work_id = ? AND status IN ('running', 'waiting', 'blocked')
                         """,
                         (now, now, chg.work_id),
@@ -1202,7 +1215,8 @@ async def converge_merging_changesets(rt: CompanyRuntime) -> int:
                     tx.execute(
                         """
                         UPDATE work
-                        SET status = 'queued', lease_until = NULL, wip_ref = NULL, updated_at = ?
+                        SET status = 'queued', lease_until = NULL, wip_ref = NULL,
+                            company_wip_ref = NULL, updated_at = ?
                         WHERE work_id = ? AND status IN ('waiting', 'blocked')
                         """,
                         (now, chg.work_id),

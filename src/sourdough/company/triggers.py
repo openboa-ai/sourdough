@@ -314,7 +314,16 @@ async def _fire_single_trigger(
                 tx=tx,
             )
     except ConflictError:
-        # Active claim_key already exists -> quietly skip pile-up
+        # Active claim_key already exists -> advance schedule to avoid overdue pile-up/starvation
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                """
+                UPDATE triggers
+                SET next_fire_at = ?, last_fired_at = ?, updated_at = ?
+                WHERE trigger_id = ?
+                """,
+                (next_fire, now_iso, now_iso, trg.trigger_id),
+            )
         return False
     return True
 

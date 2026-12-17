@@ -320,6 +320,7 @@ class WorkRecord:
     created_at: str
     updated_at: str
     completed_at: str | None
+    company_wip_ref: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

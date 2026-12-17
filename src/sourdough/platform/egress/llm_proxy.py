@@ -54,6 +54,8 @@ _ALLOWED_INFERENCE_PATHS: Final[MappingProxyType[str, frozenset[str]]] = Mapping
         "anthropic": frozenset({"v1/messages"}),
     }
 )
+_DEFAULT_MAX_OUTPUT_TOKENS: Final[int] = 4096
+_ONE_MILLION: Final[int] = 1_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,11 +102,23 @@ def _inject_provider_auth(provider: str, secret: str) -> dict[str, str]:
     raise ForbiddenError("unsupported_llm_provider", f"Unsupported LLM provider: {provider!r}")
 
 
+def _parse_json_request(body_bytes: bytes) -> dict[str, object]:
+    try:
+        parsed = json.loads(body_bytes.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValidationError(
+            "invalid_llm_request", "LLM request body must be a JSON object."
+        ) from exc
+    if not isinstance(parsed, dict):
+        raise ValidationError("invalid_llm_request", "LLM request body must be a JSON object.")
+    return parsed
+
+
 def _assert_pinned_model(
     *,
     provider: str,
     inference_path: str,
-    body_bytes: bytes,
+    payload: dict[str, object],
     pinned_model: str,
 ) -> None:
     clean = inference_path.lstrip("/")
@@ -117,20 +131,69 @@ def _assert_pinned_model(
                 f"Proxy pinned to model {pinned_model!r}, got {req_model!r}.",
             )
         return
-    try:
-        parsed = json.loads(body_bytes.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ValidationError(
-            "invalid_llm_request", "LLM request body must be a JSON object."
-        ) from exc
-    if not isinstance(parsed, dict):
-        raise ValidationError("invalid_llm_request", "LLM request body must be a JSON object.")
-    req_model = parsed.get("model")
+    req_model = payload.get("model")
     if not isinstance(req_model, str) or req_model != pinned_model:
         raise ForbiddenError(
             "proxy_model_mismatch",
             f"Proxy pinned to model {pinned_model!r}, got {req_model!r}.",
         )
+
+
+def _extract_requested_output_tokens(
+    provider: str, inference_path: str, payload: dict[str, object]
+) -> tuple[str, int, int]:
+    """Return `(limit_field, requested_output_tokens, choice_multiplier)` for provider request."""
+    clean = inference_path.lstrip("/")
+    if provider == "google":
+        gen_cfg = payload.get("generationConfig")
+        raw_cap = gen_cfg.get("maxOutputTokens") if isinstance(gen_cfg, dict) else None
+        raw_n = gen_cfg.get("candidateCount") if isinstance(gen_cfg, dict) else 1
+        limit_field = "generationConfig.maxOutputTokens"
+    elif provider == "anthropic":
+        raw_cap = payload.get("max_tokens")
+        raw_n = 1
+        limit_field = "max_tokens"
+    elif clean == "v1/responses":
+        raw_cap = payload.get("max_output_tokens")
+        raw_n = 1
+        limit_field = "max_output_tokens"
+    else:
+        limit_field = (
+            "max_completion_tokens" if "max_completion_tokens" in payload else "max_tokens"
+        )
+        raw_cap = payload.get(limit_field)
+        raw_n = payload.get("n", 1)
+
+    if raw_cap is None:
+        req_out = _DEFAULT_MAX_OUTPUT_TOKENS
+    elif isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap > 0:
+        req_out = raw_cap
+    else:
+        raise ValidationError(
+            "invalid_max_tokens",
+            f"Output token limit {limit_field!r} must be a positive integer.",
+        )
+    if isinstance(raw_n, int) and not isinstance(raw_n, bool) and raw_n >= 1:
+        mult = raw_n
+    else:
+        raise ValidationError("invalid_choice_count", "Choice multiplier must be a positive int.")
+    return limit_field, req_out, mult
+
+
+def _apply_output_cap(
+    payload: dict[str, object], *, provider: str, limit_field: str, max_out: int
+) -> bytes:
+    clamped = dict(payload)
+    if provider == "google":
+        gen_cfg = clamped.get("generationConfig")
+        updated_cfg = dict(gen_cfg) if isinstance(gen_cfg, dict) else {}
+        updated_cfg["maxOutputTokens"] = max_out
+        clamped["generationConfig"] = updated_cfg
+    else:
+        clamped[limit_field] = max_out
+        if limit_field == "max_completion_tokens":
+            clamped.pop("max_tokens", None)
+    return json.dumps(clamped, separators=(",", ":")).encode("utf-8")
 
 
 def _merge_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage:
@@ -232,6 +295,7 @@ class LlmBudgetProxy:
         self._grants_by_token: dict[str, RegisteredProxyGrant] = {}
         self._token_by_run: dict[str, str] = {}
         self._spent_by_run: dict[str, int] = {}
+        self._reserved_by_run: dict[str, int] = {}
         self._unpriced_by_run: dict[str, bool] = {}
         self._usage_by_run: dict[str, TokenUsage] = {}
         self._inflight_tasks: dict[str, set[asyncio.Task[object]]] = {}
@@ -242,6 +306,7 @@ class LlmBudgetProxy:
             self._grants_by_token[grant.token] = grant
             self._token_by_run[grant.run_id] = grant.token
             self._spent_by_run[grant.run_id] = 0
+            self._reserved_by_run[grant.run_id] = 0
             self._unpriced_by_run[grant.run_id] = False
             self._usage_by_run[grant.run_id] = TokenUsage()
 
@@ -288,12 +353,84 @@ class LlmBudgetProxy:
                     return grant
         raise UnauthorizedError("invalid_llm_proxy_token", "Invalid or revoked LLM proxy token.")
 
+    def _reserve_budget_and_clamp_body(
+        self,
+        grant: RegisteredProxyGrant,
+        *,
+        provider: str,
+        inference_path: str,
+        payload: dict[str, object],
+        raw_body: bytes,
+    ) -> tuple[int, bytes]:
+        limit_field, req_out, mult = _extract_requested_output_tokens(
+            provider, inference_path, payload
+        )
+        est_in = max(1, (len(raw_body) + 1) // 2)
+        in_cost, _ = calculate_cost_micros(
+            model=grant.model,
+            provider=provider,
+            usage=TokenUsage(input_tokens=est_in),
+            exact_source=True,
+        )
+        out_1m_cost, _ = calculate_cost_micros(
+            model=grant.model,
+            provider=provider,
+            usage=TokenUsage(output_tokens=_ONE_MILLION),
+            exact_source=True,
+        )
+        with self._lock:
+            spent = self._spent_by_run.get(grant.run_id, 0)
+            reserved = self._reserved_by_run.get(grant.run_id, 0)
+            available = grant.budget_remaining_micros - spent - reserved
+            if grant.budget_remaining_micros <= 0 or available <= 0:
+                raise BudgetExceededError("run_budget_exhausted", "Run LLM budget ceiling reached.")
+            if in_cost is None or out_1m_cost is None:
+                # Unknown pricing: serialize by reserving full remaining budget until settled.
+                self._reserved_by_run[grant.run_id] = reserved + available
+                return available, raw_body
+            input_floor = max(1, in_cost)
+            if input_floor > available:
+                raise BudgetExceededError(
+                    "run_budget_exhausted",
+                    "Estimated request input cost exceeds remaining run LLM budget.",
+                )
+            rem_for_out = available - input_floor
+            if out_1m_cost > 0:
+                max_affordable_total_out = (rem_for_out * _ONE_MILLION) // out_1m_cost
+                max_affordable_per_choice = max_affordable_total_out // mult
+                if max_affordable_per_choice < 1:
+                    raise BudgetExceededError(
+                        "run_budget_exhausted",
+                        "Remaining run LLM budget cannot cover minimum response output.",
+                    )
+                effective_out = min(req_out, max_affordable_per_choice)
+                out_worst = (
+                    effective_out * mult * out_1m_cost + (_ONE_MILLION - 1)
+                ) // _ONE_MILLION
+                reserve_micros = min(available, input_floor + out_worst)
+            else:
+                effective_out = req_out
+                reserve_micros = min(available, input_floor)
+            self._reserved_by_run[grant.run_id] = reserved + reserve_micros
+        forwarded = _apply_output_cap(
+            payload, provider=provider, limit_field=limit_field, max_out=effective_out
+        )
+        return reserve_micros, forwarded
+
+    def _release_reserved(self, run_id: str, reserve_micros: int) -> None:
+        if reserve_micros <= 0:
+            return
+        with self._lock:
+            cur = self._reserved_by_run.get(run_id, 0)
+            self._reserved_by_run[run_id] = max(0, cur - reserve_micros)
+
     def _record_usage(
         self,
         grant: RegisteredProxyGrant,
         body_bytes: bytes,
         *,
         status_code: int,
+        release_reserved_micros: int = 0,
     ) -> tuple[TokenUsage, int | None, CostBasis]:
         usage, has_usage = _extract_usage_from_response(body_bytes)
         if not has_usage and 200 <= status_code < 300:
@@ -304,6 +441,9 @@ class LlmBudgetProxy:
                 model=grant.model, provider=grant.provider, usage=usage, exact_source=True
             )
         with self._lock:
+            if release_reserved_micros > 0:
+                cur_res = self._reserved_by_run.get(grant.run_id, 0)
+                self._reserved_by_run[grant.run_id] = max(0, cur_res - release_reserved_micros)
             prev = self._usage_by_run.get(grant.run_id, TokenUsage())
             self._usage_by_run[grant.run_id] = TokenUsage(
                 input_tokens=prev.input_tokens + usage.input_tokens,
@@ -329,26 +469,20 @@ class LlmBudgetProxy:
         body_bytes: bytes,
         timeout_seconds: float = 120.0,
     ) -> ProxyResponse:
-        """Validate grant, pin endpoint & model, inject server secret, and meter exact cost."""
+        """Validate grant, pin endpoint & model, reserve worst-case budget, and meter exact cost."""
         grant = self._authenticate(bearer_token, provider)
         if not _is_inference_path_allowed(provider, inference_path):
             raise ForbiddenError(
                 "inference_path_forbidden",
                 f"Path {inference_path!r} is not an allowlisted inference endpoint.",
             )
+        payload = _parse_json_request(body_bytes)
         _assert_pinned_model(
             provider=provider,
             inference_path=inference_path,
-            body_bytes=body_bytes,
+            payload=payload,
             pinned_model=grant.model,
         )
-        with self._lock:
-            if (
-                grant.budget_remaining_micros <= 0
-                or self._spent_by_run.get(grant.run_id, 0) >= grant.budget_remaining_micros
-            ):
-                raise BudgetExceededError("run_budget_exhausted", "Run LLM budget ceiling reached.")
-
         base = self._overrides.get(provider) or PROVIDER_BASE_URLS.get(provider)
         if not base:
             raise ForbiddenError("unsupported_llm_provider", f"Unknown provider: {provider!r}")
@@ -363,6 +497,14 @@ class LlmBudgetProxy:
             **_inject_provider_auth(provider, grant.secret_plaintext),
         }
 
+        reserve_micros, clamped_body = self._reserve_budget_and_clamp_body(
+            grant,
+            provider=provider,
+            inference_path=inference_path,
+            payload=payload,
+            raw_body=body_bytes,
+        )
+        reservation_released = False
         current_task = asyncio.current_task()
         if current_task is not None:
             with self._lock:
@@ -373,22 +515,28 @@ class LlmBudgetProxy:
                 policy=self._ssrf_policy,
                 timeout_seconds=timeout_seconds,
             ) as client:
-                resp = await client.post(url, content=body_bytes, headers=headers)
+                resp = await client.post(url, content=clamped_body, headers=headers)
+            usage, cost_micros, basis = self._record_usage(
+                grant,
+                resp.content,
+                status_code=resp.status_code,
+                release_reserved_micros=reserve_micros,
+            )
+            reservation_released = True
         except httpx.HTTPError as exc:
             raise ExternalGatewayError(
                 "llm_upstream_error",
                 self._scrubber.scrub_text(f"LLM upstream failure: {exc}"),
             ) from exc
         finally:
+            if not reservation_released:
+                self._release_reserved(grant.run_id, reserve_micros)
             if current_task is not None:
                 with self._lock:
                     group = self._inflight_tasks.get(grant.run_id)
                     if group is not None:
                         group.discard(current_task)
 
-        usage, cost_micros, basis = self._record_usage(
-            grant, resp.content, status_code=resp.status_code
-        )
         return ProxyResponse(
             status_code=resp.status_code,
             content_type=resp.headers.get("content-type", "application/json"),

@@ -156,6 +156,13 @@ class CodexHarnessDriver:
                 raise ValidationError("invalid_harness_option", "reasoning_effort must be a str.")
             effort_toml = _validate_toml_scalar(effort, label="reasoning_effort")
             config_lines.append(f"model_reasoning_effort = {effort_toml}")
+        proxy_base: str | None = None
+        if spec.llm_proxy_token:
+            proxy_base = f"{spec.worker_plane_url.rstrip('/')}/llm-proxy/openai/v1"
+            # Modern Codex CLI (>= 0.118) reads openai_base_url from config.toml (ignores env var).
+            config_lines.append(
+                f"openai_base_url = {_validate_toml_scalar(proxy_base, label='worker_plane_url')}"
+            )
         config_lines.extend(
             [
                 "[mcp_servers.sourdough]",
@@ -172,9 +179,9 @@ class CodexHarnessDriver:
         ]
         staged: list[tuple[str, str]] = [("config.toml", "\n".join(config_lines) + "\n")]
         ephemeral_secrets: tuple[str, ...] = ()
-        if spec.llm_proxy_token:
-            proxy_base = f"{spec.worker_plane_url.rstrip('/')}/llm-proxy/openai/v1"
+        if spec.llm_proxy_token and proxy_base is not None:
             env_pairs.append(("OPENAI_API_KEY", spec.llm_proxy_token))
+            env_pairs.append(("CODEX_API_KEY", spec.llm_proxy_token))
             env_pairs.append(("OPENAI_BASE_URL", proxy_base))
         else:
             host_auth = _read_nonprod_host_codex_auth(

@@ -42,6 +42,7 @@ from sourdough.platform.egress.llm_proxy import RegisteredProxyGrant
 from sourdough.platform.git_cli import clone_standalone, resolve_ref_sha
 
 if TYPE_CHECKING:
+    from sourdough.domain.types import WorkspaceRecord
     from sourdough.platform.db import WriteTransaction
 
 logger = logging.getLogger("sourdough.scheduler")
@@ -386,11 +387,17 @@ def _build_exception_run_result(
 
 
 def _record_wip_conflict_tx(
-    rt: CompanyRuntime, *, work_id: str, base_sha: str
+    rt: CompanyRuntime,
+    *,
+    work_id: str,
+    base_sha: str,
+    company_workspace: bool = False,
 ) -> WorkRecord | None:
+    col = "company_wip_ref" if company_workspace else "wip_ref"
+    ws_label = "company workspace" if company_workspace else "workspace"
     with rt.db.write_tx() as tx:
         tx.execute(
-            "UPDATE work SET wip_ref = NULL, updated_at = ? WHERE work_id = ?",
+            f"UPDATE work SET {col} = NULL, updated_at = ? WHERE work_id = ?",
             (rt.now_iso(), work_id),
         )
         append_work_update_tx(
@@ -401,7 +408,7 @@ def _record_wip_conflict_tx(
             actor_id="scheduler",
             kind="wip_replay_conflict",
             note=(
-                f"Saved WIP edits conflicted with newer main; resumed cleanly on "
+                f"Saved {ws_label} WIP edits conflicted with newer main; resumed cleanly on "
                 f"fresh base {base_sha[:8]}."
             ),
         )
@@ -450,6 +457,65 @@ def _has_any_llm_secret_row(rt: CompanyRuntime, provider: str | None) -> bool:
     return row is not None
 
 
+async def _prepare_run_clones(
+    rt: CompanyRuntime,
+    *,
+    work: WorkRecord,
+    ws: WorkspaceRecord,
+    company_ws: WorkspaceRecord,
+    run_clone_root: pathlib.Path,
+) -> tuple[WorkRecord, str, pathlib.Path, pathlib.Path | None, str | None]:
+    work_clone = run_clone_root / "repo"
+    company_clone: pathlib.Path | None = None
+    company_base_sha: str | None = None
+    repo_path = pathlib.Path(ws.root_path)
+    if work.mode == "audit" and work.target_changeset_id:
+        c_row = rt.db.fetchone(
+            "SELECT checked_sha FROM changesets WHERE changeset_id = ?",
+            (work.target_changeset_id,),
+        )
+        base_sha = (
+            str(c_row["checked_sha"])
+            if c_row is not None
+            else await resolve_ref_sha(repo_path, f"refs/heads/{ws.default_branch}")
+        )
+    else:
+        base_sha = await resolve_ref_sha(repo_path, f"refs/heads/{ws.default_branch}")
+
+    if work.mode == "isolated_research":
+        work_clone.mkdir(parents=True, exist_ok=True)
+        return work, base_sha, work_clone, None, None
+
+    wip_conflicted = await clone_standalone(
+        repo_path, work_clone, commit_sha=base_sha, wip_ref=work.wip_ref
+    )
+    if wip_conflicted:
+        refreshed = _record_wip_conflict_tx(rt, work_id=work.work_id, base_sha=base_sha)
+        if refreshed is not None:
+            work = refreshed
+    if ws.kind == "attached_git" and work.mode == "execute":
+        company_clone = run_clone_root / "company"
+        company_base_sha = await resolve_ref_sha(
+            pathlib.Path(company_ws.root_path), f"refs/heads/{company_ws.default_branch}"
+        )
+        co_wip_conflicted = await clone_standalone(
+            pathlib.Path(company_ws.root_path),
+            company_clone,
+            commit_sha=company_base_sha,
+            wip_ref=work.company_wip_ref,
+        )
+        if co_wip_conflicted:
+            refreshed_co = _record_wip_conflict_tx(
+                rt,
+                work_id=work.work_id,
+                base_sha=company_base_sha,
+                company_workspace=True,
+            )
+            if refreshed_co is not None:
+                work = refreshed_co
+    return work, base_sha, work_clone, company_clone, company_base_sha
+
+
 async def execute_claimed_run(
     rt: CompanyRuntime,
     *,
@@ -460,9 +526,6 @@ async def execute_claimed_run(
 ) -> None:
     """Prepare dual-plane standalone clones, register `0ms` tokens, execute `WorkerPort`, settle."""
     run_clone_root = rt.clones_dir / run_id
-    work_clone = run_clone_root / "repo"
-    company_clone: pathlib.Path | None = None
-    company_base_sha: str | None = None
     mcp_token = new_ephemeral_token()
     llm_token: str | None = None
     finalized = False
@@ -475,40 +538,13 @@ async def execute_claimed_run(
                 0,
                 _compute_remaining_budget_micros(rt, tx, company=company, agent=agent, work=work),
             )
-        repo_path = pathlib.Path(ws.root_path)
-        if work.mode == "audit" and work.target_changeset_id:
-            c_row = rt.db.fetchone(
-                "SELECT checked_sha FROM changesets WHERE changeset_id = ?",
-                (work.target_changeset_id,),
-            )
-            base_sha = (
-                str(c_row["checked_sha"])
-                if c_row is not None
-                else await resolve_ref_sha(repo_path, f"refs/heads/{ws.default_branch}")
-            )
-        else:
-            base_sha = await resolve_ref_sha(repo_path, f"refs/heads/{ws.default_branch}")
-
-        if work.mode == "isolated_research":
-            work_clone.mkdir(parents=True, exist_ok=True)
-        else:
-            wip_conflicted = await clone_standalone(
-                repo_path, work_clone, commit_sha=base_sha, wip_ref=work.wip_ref
-            )
-            if wip_conflicted:
-                refreshed = _record_wip_conflict_tx(rt, work_id=work.work_id, base_sha=base_sha)
-                if refreshed is not None:
-                    work = refreshed
-            if ws.kind == "attached_git" and work.mode == "execute":
-                company_clone = run_clone_root / "company"
-                company_base_sha = await resolve_ref_sha(
-                    pathlib.Path(company_ws.root_path), f"refs/heads/{company_ws.default_branch}"
-                )
-                await clone_standalone(
-                    pathlib.Path(company_ws.root_path),
-                    company_clone,
-                    commit_sha=company_base_sha,
-                )
+        work, base_sha, work_clone, company_clone, company_base_sha = await _prepare_run_clones(
+            rt,
+            work=work,
+            ws=ws,
+            company_ws=company_ws,
+            run_clone_root=run_clone_root,
+        )
 
         ctx = ActiveRunContext(
             token=mcp_token,
