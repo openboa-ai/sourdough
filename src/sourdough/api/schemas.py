@@ -18,6 +18,7 @@ from sourdough.domain.types import (
     StopKind,
     TriggerKind,
     WorkPriority,
+    WorkStatus,
     WritePolicy,
 )
 
@@ -254,3 +255,42 @@ class BriefingResponse(StrictModel):
     completed_work: list[CompletedWorkSummaryResponse]
     counts: BriefingCountsResponse
     spend: BriefingSpendResponse
+
+
+class WorkSummaryResponse(BaseModel):
+    """Client projection of a `WorkRecord` item returned by `GET /api/v1/work`."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    work_id: str
+    title: str
+    status: WorkStatus
+    agent_id: str | None
+    priority: WorkPriority
+    updated_at: str
+    completed_at: str | None
+
+
+class WorkListResponse(StrictModel):
+    """Envelope returned by `GET /api/v1/work`."""
+
+    items: list[WorkSummaryResponse]
+
+
+class AgentSummaryResponse(BaseModel):
+    """Client projection of an `AgentRecord` item returned by `GET /api/v1/agents`."""
+
+    model_config = ConfigDict(extra="ignore")
+
+    agent_id: str
+    slug: str
+    name: str
+    status: AgentStatus
+    harness: str
+    model: str
+
+
+class AgentListResponse(StrictModel):
+    """Envelope returned by `GET /api/v1/agents`."""
+
+    items: list[AgentSummaryResponse]

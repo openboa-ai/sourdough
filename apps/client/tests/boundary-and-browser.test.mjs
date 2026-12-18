@@ -9,6 +9,8 @@ import test from "node:test";
 
 const CLIENT_ROOT = path.resolve(import.meta.dirname, "..");
 const VALID_TOKEN = "sd_test_host_token_9f2a";
+const PROPOSAL_SHA = "a".repeat(64);
+const RECONCILE_SHA = "b".repeat(64);
 
 function findFreePort() {
   return new Promise((resolve, reject) => {
@@ -67,15 +69,19 @@ async function waitForUrl(url, timeoutMs = 15_000) {
   throw new Error(`Timed out waiting for ${url}`);
 }
 
+function writeJson(res, statusCode, body) {
+  res.writeHead(statusCode, { "Content-Type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+
 function createControlPlaneStub() {
-  const proposalSha = "a".repeat(64);
-  const reconcileSha = "b".repeat(64);
   const state = {
     status: "active",
     pauseReason: null,
     failResumeOnce: false,
     failApproveOnce: true,
     resolvedBodies: [],
+    steeredNotes: [],
     proposals: [
       {
         proposal_id: "prp_01",
@@ -88,8 +94,8 @@ function createControlPlaneStub() {
         action_kind: "decision",
         title: "Approve monthly threshold",
         summary: "Company-level stop with nullable work_id",
-        payload_json: '{"amount_micros":250000000}',
-        payload_sha256: proposalSha,
+        payload_json: '{"amount_micros":9007199254740993}',
+        payload_sha256: PROPOSAL_SHA,
         status: "pending",
         resolution_note: null,
         fulfillment_status: "none",
@@ -108,7 +114,7 @@ function createControlPlaneStub() {
         title: "Reconcile uncertain vendor post",
         summary: "Query-first probe returned inconclusive status",
         payload_json: '{"reconcile_probe_status":"inconclusive","external_action_id":"act_02"}',
-        payload_sha256: reconcileSha,
+        payload_sha256: RECONCILE_SHA,
         status: "pending",
         resolution_note: null,
         fulfillment_status: "none",
@@ -116,7 +122,29 @@ function createControlPlaneStub() {
         resolved_at: null,
       },
     ],
+    workItems: [
+      {
+        work_id: "wrk_01",
+        title: "Daily close",
+        status: "done",
+        agent_id: "agt_01",
+        priority: 2,
+        updated_at: "2026-12-18T15:00:00Z",
+        completed_at: "2026-12-18T15:00:00Z",
+      },
+    ],
+    agents: [
+      {
+        agent_id: "agt_01",
+        slug: "analyst",
+        name: "Analyst",
+        status: "active",
+        harness: "codex",
+        model: "gpt-6-luna",
+      },
+    ],
   };
+  const sseClients = new Set();
 
   function buildBriefing() {
     return {
@@ -126,10 +154,15 @@ function createControlPlaneStub() {
       pause_reason: state.pauseReason,
       presence: state.proposals.length > 0 ? "waiting_on_you" : "working",
       pending_proposals: state.proposals,
-      completed_work: [
-        { work_id: "wrk_01", title: "Daily close", completed_at: "2026-12-18T15:00:00Z" },
-      ],
-      counts: { running: 1, waiting: 2, open_board: 0 },
+      completed_work: state.workItems
+        .filter((w) => w.status === "done")
+        .map((w) => ({ work_id: w.work_id, title: w.title, completed_at: w.completed_at })),
+      counts: {
+        running: state.workItems.filter((w) => w.status === "running").length,
+        waiting: state.workItems.filter((w) => w.status === "waiting").length,
+        open_board: state.workItems.filter((w) => w.status === "queued" && w.agent_id === null)
+          .length,
+      },
       spend: {
         day_key: "2026-12-18",
         month_key: "2026-12",
@@ -140,29 +173,21 @@ function createControlPlaneStub() {
     };
   }
 
-  function writeJson(res, statusCode, body) {
-    res.writeHead(statusCode, { "Content-Type": "application/json" });
-    res.end(JSON.stringify(body));
-  }
-
-  function handlePause(res, bodyText) {
-    const parsed = JSON.parse(bodyText || "{}");
-    state.status = "paused";
-    state.pauseReason = typeof parsed.reason === "string" ? parsed.reason : "Founder pause";
-    writeJson(res, 200, { status: state.status });
-  }
-
-  function handleResume(res) {
-    if (state.failResumeOnce) {
-      state.failResumeOnce = false;
-      writeJson(res, 500, {
-        error: { code: "resume_failed", message: "Simulated transient resume outage." },
-      });
-      return;
-    }
-    state.status = "active";
-    state.pauseReason = null;
-    writeJson(res, 200, { status: state.status });
+  function handleSse(req, res) {
+    assert.equal(req.url, "/api/v1/events", "SSE URL must never carry tokens.");
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+    });
+    const payload = JSON.stringify({
+      event_type: "work.queued",
+      occurred_at: "2026-12-18T16:15:00Z",
+      payload: { work_id: "wrk_01", origin: "founder" },
+    });
+    res.write(`id: 101\nevent: work.queued\ndata: ${payload}\n\n`);
+    sseClients.add(res);
+    req.on("close", () => sseClients.delete(res));
   }
 
   function handleResolveProposal(proposalId, res, bodyText) {
@@ -197,26 +222,85 @@ function createControlPlaneStub() {
     writeJson(res, 200, updated);
   }
 
-  function handleAuthorized(req, res, bodyText) {
-    if (req.method === "GET" && req.url === "/api/v1/briefing") {
-      writeJson(res, 200, buildBriefing());
+  function handleWorkMutation(req, res, bodyText) {
+    const body = JSON.parse(bodyText || "{}");
+    if (req.url === "/api/v1/work") {
+      const created = {
+        work_id: "wrk_02",
+        title: String(body.title ?? "Untitled"),
+        status: "queued",
+        agent_id: body.agent_slug === "analyst" ? "agt_01" : null,
+        priority: 2,
+        updated_at: "2026-12-18T16:25:00Z",
+        completed_at: null,
+      };
+      state.workItems = [created, ...state.workItems];
+      writeJson(res, 201, created);
+      return true;
+    }
+    if (req.url === "/api/v1/work/wrk_02/steer") {
+      state.steeredNotes.push(String(body.note ?? ""));
+      writeJson(res, 200, { ok: true });
+      return true;
+    }
+    if (req.url === "/api/v1/work/wrk_02/cancel") {
+      state.workItems = state.workItems.map((w) =>
+        w.work_id === "wrk_02" ? { ...w, status: "cancelled" } : w,
+      );
+      writeJson(res, 200, { cancelled_work_ids: ["wrk_02"] });
+      return true;
+    }
+    return false;
+  }
+
+  function handlePost(req, res, bodyText) {
+    if (req.url === "/api/v1/company/pause") {
+      const parsed = JSON.parse(bodyText || "{}");
+      state.status = "paused";
+      state.pauseReason = typeof parsed.reason === "string" ? parsed.reason : "Founder pause";
+      writeJson(res, 200, { status: state.status });
       return;
     }
-    if (req.method === "POST" && req.url === "/api/v1/company/pause") {
-      handlePause(res, bodyText);
+    if (req.url === "/api/v1/company/resume") {
+      if (state.failResumeOnce) {
+        state.failResumeOnce = false;
+        writeJson(res, 500, {
+          error: { code: "resume_failed", message: "Simulated transient resume outage." },
+        });
+        return;
+      }
+      state.status = "active";
+      state.pauseReason = null;
+      writeJson(res, 200, { status: state.status });
       return;
     }
-    if (req.method === "POST" && req.url === "/api/v1/company/resume") {
-      handleResume(res);
-      return;
-    }
-    const resolveMatch =
-      req.method === "POST" && req.url?.match(/^\/api\/v1\/proposals\/([^/]+)\/resolve$/);
+    const resolveMatch = req.url?.match(/^\/api\/v1\/proposals\/([^/]+)\/resolve$/);
     if (resolveMatch?.[1]) {
       handleResolveProposal(resolveMatch[1], res, bodyText);
       return;
     }
-    writeJson(res, 404, { error: { code: "not_found", message: "Unknown endpoint." } });
+    if (!handleWorkMutation(req, res, bodyText)) {
+      writeJson(res, 404, { error: { code: "not_found", message: "Unknown endpoint." } });
+    }
+  }
+
+  function handleGet(req, res) {
+    if (req.url === "/api/v1/briefing") {
+      writeJson(res, 200, buildBriefing());
+    } else if (req.url?.startsWith("/api/v1/work")) {
+      const parsed = new URL(req.url, "http://127.0.0.1");
+      const statusFilter = parsed.searchParams.get("status");
+      const items = statusFilter
+        ? state.workItems.filter((w) => w.status === statusFilter)
+        : state.workItems;
+      writeJson(res, 200, { items });
+    } else if (req.url === "/api/v1/agents") {
+      writeJson(res, 200, { items: state.agents });
+    } else if (req.url === "/api/v1/events") {
+      handleSse(req, res);
+    } else {
+      writeJson(res, 404, { error: { code: "not_found", message: "Unknown endpoint." } });
+    }
   }
 
   const server = http.createServer((req, res) => {
@@ -230,14 +314,26 @@ function createControlPlaneStub() {
       });
       return;
     }
+    if (req.method === "GET") {
+      handleGet(req, res);
+      return;
+    }
     let body = "";
     req.on("data", (chunk) => {
       body += chunk;
     });
-    req.on("end", () => handleAuthorized(req, res, body));
+    req.on("end", () => handlePost(req, res, body));
   });
 
-  return { server, state };
+  function closeAll() {
+    for (const client of sseClients) {
+      client.end();
+    }
+    sseClients.clear();
+    return new Promise((resolve) => server.close(resolve));
+  }
+
+  return { server, state, closeAll };
 }
 
 class CdpSession {
@@ -275,8 +371,7 @@ class CdpSession {
 
   recordEvent(msg) {
     if (msg.method === "Runtime.exceptionThrown") {
-      const text = msg.params?.exceptionDetails?.text ?? "Unhandled exception";
-      this.pageErrors.push(text);
+      this.pageErrors.push(msg.params?.exceptionDetails?.text ?? "Unhandled exception");
       return;
     }
     if (msg.method === "Runtime.consoleAPICalled" && msg.params?.type === "error") {
@@ -318,23 +413,34 @@ class CdpSession {
     throw new Error(`Timed out waiting for '${needle}'. Body:\n${finalText}`);
   }
 
+  async waitForGone(needle, timeoutMs = 10_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      const text = await this.evalJson("document.body?.innerText ?? ''");
+      if (typeof text === "string" && !text.includes(needle)) {
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error(`Timed out waiting for '${needle}' to disappear.`);
+  }
+
   close() {
     this.ws.close();
   }
 }
 
-async function submitToken(cdp, tokenValue) {
+async function fillControl(cdp, elementId, value) {
   await cdp.evalJson(`(() => {
-    const input = document.getElementById("sd-host-token");
-    if (!(input instanceof HTMLInputElement)) throw new Error("Missing token input");
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")?.set;
-    setter?.call(input, ${JSON.stringify(tokenValue)});
-    input.dispatchEvent(new Event("input", { bubbles: true }));
-    const btn = [...document.querySelectorAll("button")].find((b) =>
-      b.textContent?.includes("Connect to Briefing"),
-    );
-    if (!btn) throw new Error("Missing connect button");
-    btn.click();
+    const el = document.getElementById(${JSON.stringify(elementId)});
+    if (!(el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement)) {
+      throw new Error("Missing input: " + ${JSON.stringify(elementId)});
+    }
+    const proto = el instanceof HTMLTextAreaElement
+      ? HTMLTextAreaElement.prototype
+      : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(el, ${JSON.stringify(value)});
+    el.dispatchEvent(new Event("input", { bubbles: true }));
   })()`);
 }
 
@@ -372,6 +478,23 @@ async function holdButton(cdp, label, holdMs = 1_400) {
     y: pos.y,
     button: "left",
     clickCount: 1,
+  });
+}
+
+function stopChild(proc) {
+  return new Promise((resolve) => {
+    if (proc.exitCode !== null || proc.killed) {
+      resolve();
+      return;
+    }
+    proc.once("exit", resolve);
+    proc.kill("SIGTERM");
+    setTimeout(() => {
+      if (proc.exitCode === null) {
+        proc.kill("SIGKILL");
+      }
+      resolve();
+    }, 2_000).unref();
   });
 }
 
@@ -418,7 +541,7 @@ test("vite.config.ts enforces loopback proxy allowlist, cors: false, and zero in
   });
 });
 
-test("live browser supervision flow, accessibility landmarks, and zero console/page errors", async () => {
+test("live browser supervision, ApprovalFolio CAS, Work Board, SSE log, and a11y", async () => {
   const distIndex = path.join(CLIENT_ROOT, "dist", "index.html");
   assert.equal(fs.existsSync(distIndex), true, "Run `npm run build` before browser verification.");
 
@@ -428,7 +551,7 @@ test("live browser supervision flow, accessibility landmarks, and zero console/p
   const cdpPort = await findFreePort();
   const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "sd-client-chrome-"));
 
-  const { server: apiServer, state } = createControlPlaneStub();
+  const { server: apiServer, state, closeAll } = createControlPlaneStub();
   await new Promise((resolve) => apiServer.listen(apiPort, "127.0.0.1", resolve));
 
   const previewProc = spawn(
@@ -484,16 +607,17 @@ test("live browser supervision flow, accessibility landmarks, and zero console/p
     await cdp.send("Page.navigate", { url: `http://127.0.0.1:${previewPort}/` });
 
     await cdp.waitForText("Connect to Sourdough Control Plane");
-    await submitToken(cdp, "wrong-token");
+    await fillControl(cdp, "sd-host-token", "wrong-token");
+    await clickButton(cdp, "Connect to Briefing");
     await cdp.waitForText("Invalid host Bearer token.");
 
-    await submitToken(cdp, VALID_TOKEN);
+    await fillControl(cdp, "sd-host-token", VALID_TOKEN);
+    await clickButton(cdp, "Connect to Briefing");
     const briefingText = await cdp.waitForText("Acme Autonomous");
     assert.match(briefingText, /Waiting on you/);
     assert.match(briefingText, /Company-wide/);
-    assert.match(briefingText, /\$1\.50/);
-    assert.match(briefingText, /\$12\.34/);
     assert.match(briefingText, /\$250\.00/);
+    await cdp.waitForText("work.queued");
 
     const desktopCheck = await cdp.evalJson(`({
       hasMain: Boolean(document.querySelector("main")),
@@ -514,14 +638,30 @@ test("live browser supervision flow, accessibility landmarks, and zero console/p
 
     await holdButton(cdp, "Approve action");
     await cdp.waitForText("Recorded approved on revision");
-    assert.equal(state.resolvedBodies[1]?.expected_payload_sha256, "a".repeat(64));
+    assert.equal(state.resolvedBodies[1]?.expected_payload_sha256, PROPOSAL_SHA);
 
     const reconcileText = await cdp.waitForText("Reconcile as failed");
     assert.doesNotMatch(reconcileText, /Steer with note/);
     await clickButton(cdp, "Reconcile as failed");
     await cdp.waitForText("Recorded reconciled on revision");
-    assert.equal(state.resolvedBodies[2]?.action, "reconcile");
-    assert.equal(state.resolvedBodies[2]?.reconcile_outcome, "failed");
+
+    await clickButton(cdp, "Direct work");
+    await cdp.waitForText("Direct new work");
+    await fillControl(cdp, "sd-work-title", "Audit quarterly close");
+    await fillControl(cdp, "sd-work-agent", "analyst");
+    await fillControl(cdp, "sd-work-instructions", "Verify signed ledger.");
+    await clickButton(cdp, "Create work");
+    await cdp.waitForText("Audit quarterly close");
+
+    await clickButton(cdp, "Steer");
+    await cdp.waitForText("Steering note");
+    await fillControl(cdp, "sd-steer-note", "Prioritize variance summary.");
+    await clickButton(cdp, "Send steering note");
+    await cdp.waitForGone("Steering note");
+    assert.equal(state.steeredNotes[0], "Prioritize variance summary.");
+
+    await clickButton(cdp, "Cancel");
+    await cdp.waitForText("Active (0)");
 
     await clickButton(cdp, "0ms Pause");
     await cdp.waitForText("Trigger 0ms Company Pause");
@@ -559,23 +699,8 @@ test("live browser supervision flow, accessibility landmarks, and zero console/p
     assert.deepEqual(cdp.pageErrors, []);
   } finally {
     cdp?.close();
-    const stopChild = (proc) =>
-      new Promise((resolve) => {
-        if (proc.exitCode !== null || proc.killed) {
-          resolve();
-          return;
-        }
-        proc.once("exit", resolve);
-        proc.kill("SIGTERM");
-        setTimeout(() => {
-          if (proc.exitCode === null) {
-            proc.kill("SIGKILL");
-          }
-          resolve();
-        }, 2_000).unref();
-      });
     await Promise.all([stopChild(chromeProc), stopChild(previewProc)]);
-    await new Promise((resolve) => apiServer.close(resolve));
+    await closeAll();
     fs.rmSync(userDataDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });

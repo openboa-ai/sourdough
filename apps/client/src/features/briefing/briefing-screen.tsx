@@ -12,25 +12,39 @@ import {
 import { HonestRealityTray } from "@openboa/yogurt/agent-kit";
 import { useState } from "react";
 import type {
+  AgentSummaryItem,
   BriefingSnapshot,
+  ControlPlaneEvent,
+  CreateWorkInput,
   PresenceState,
   ProposalRecord,
   ResolveProposalInput,
+  WorkSummary,
 } from "../../api/types";
 import { formatMicrosUsd, formatShortTimestamp } from "../../shared/money";
 import { ProposalsSection } from "./proposals-section";
+import { WorkSection } from "./work-section";
 
 interface BriefingScreenProps {
   readonly briefing: BriefingSnapshot;
+  readonly workItems: readonly WorkSummary[];
+  readonly workTruncated: boolean;
+  readonly agents: readonly AgentSummaryItem[];
+  readonly events: readonly ControlPlaneEvent[];
   readonly lastSyncedAt: string | null;
+  readonly streamState: "live" | "connecting" | "degraded";
   readonly syncError: string | null;
   readonly onRefresh: () => void;
+  readonly onReconnectStream: () => void;
   readonly onPause: (reason: string) => Promise<void>;
   readonly onResume: () => Promise<void>;
   readonly onResolveProposal: (
     proposalId: string,
     input: ResolveProposalInput,
   ) => Promise<ProposalRecord>;
+  readonly onCreateWork: (input: CreateWorkInput) => Promise<void>;
+  readonly onSteerWork: (workId: string, note: string) => Promise<void>;
+  readonly onCancelWork: (workId: string, reason: string) => Promise<void>;
 }
 
 const PRESENCE_META: Record<PresenceState, { readonly label: string; readonly tone: Tone }> = {
@@ -39,15 +53,24 @@ const PRESENCE_META: Record<PresenceState, { readonly label: string; readonly to
   quiet: { label: "Quiet ($0 idle)", tone: "neutral" },
 };
 
-/** Calm `$0`-LLM Founder Briefing: Presence, Spend, and `0ms` Company Pause. */
+/** Calm `$0`-LLM Founder Briefing: Presence, Spend, Human Stops, Work Board, and `0ms` Pause. */
 export function BriefingScreen({
   briefing,
+  workItems,
+  workTruncated,
+  agents,
+  events,
   lastSyncedAt,
+  streamState,
   syncError,
   onRefresh,
+  onReconnectStream,
   onPause,
   onResume,
   onResolveProposal,
+  onCreateWork,
+  onSteerWork,
+  onCancelWork,
 }: BriefingScreenProps) {
   const [pauseOpen, setPauseOpen] = useState(false);
   const [pauseReason, setPauseReason] = useState("Founder inspection pause");
@@ -72,8 +95,8 @@ export function BriefingScreen({
         title={briefing.company_name}
         detail={
           lastSyncedAt
-            ? `Observed at ${formatShortTimestamp(lastSyncedAt)} · ${briefing.pending_proposals.length} pending stops`
-            : `${briefing.pending_proposals.length} pending stops`
+            ? `Observed at ${formatShortTimestamp(lastSyncedAt)} · ${agents.length} registered agents`
+            : `${agents.length} registered agents`
         }
         leading={
           <Badge tone={isPaused ? "danger" : presenceMeta.tone} dot>
@@ -128,13 +151,16 @@ export function BriefingScreen({
         />
       )}
 
-      {syncError !== null && (
+      {(streamState === "degraded" || syncError !== null) && (
         <HonestRealityTray
-          title="Control Plane observation degraded"
-          reason={syncError}
+          title="Live Control Plane observation degraded"
+          reason={
+            syncError ??
+            "SSE event stream interrupted; displayed counts reflect the last confirmed snapshot."
+          }
           tone="stale"
-          retryLabel="Retry"
-          onRetry={onRefresh}
+          retryLabel={streamState === "degraded" ? "Reconnect" : "Retry"}
+          onRetry={streamState === "degraded" ? onReconnectStream : onRefresh}
         />
       )}
 
@@ -162,11 +188,22 @@ export function BriefingScreen({
           label="Active work"
           value={briefing.counts.running}
           detail={`${briefing.counts.waiting} waiting · ${briefing.counts.open_board} open board`}
-          source="SQLite WAL"
+          source={streamState === "live" ? "SSE + 15s sync" : "15s snapshot"}
         />
       </div>
 
       <ProposalsSection proposals={briefing.pending_proposals} onResolve={onResolveProposal} />
+
+      <WorkSection
+        completedWork={briefing.completed_work}
+        workItems={workItems}
+        workTruncated={workTruncated}
+        agents={agents}
+        events={events}
+        onCreateWork={onCreateWork}
+        onSteerWork={onSteerWork}
+        onCancelWork={onCancelWork}
+      />
 
       <ConfirmDialog
         open={pauseOpen}

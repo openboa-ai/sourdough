@@ -9,18 +9,26 @@ import sys
 from typing import TYPE_CHECKING, get_args
 
 from sourdough.api.schemas import (
+    AgentListResponse,
     BriefingResponse,
+    CancelWorkRequest,
+    CreateWorkRequest,
     ReconcileOutcome,
     ResolutionAction,
     ResolveProposalRequest,
+    SteerWorkRequest,
+    WorkListResponse,
 )
 from sourdough.domain.types import (
+    AgentStatus,
     CompanyStatus,
     FulfillmentStatus,
     PresenceState,
     ProposalActionKind,
     ProposalStatus,
     StopKind,
+    WorkPriority,
+    WorkStatus,
 )
 
 if TYPE_CHECKING:
@@ -39,10 +47,21 @@ _LITERALS: tuple[tuple[str, str, object], ...] = (
     ("PROPOSAL_ACTION_KINDS", "ProposalActionKind", ProposalActionKind),
     ("PROPOSAL_STATUSES", "ProposalStatus", ProposalStatus),
     ("FULFILLMENT_STATUSES", "FulfillmentStatus", FulfillmentStatus),
+    ("WORK_STATUSES", "WorkStatus", WorkStatus),
+    ("AGENT_STATUSES", "AgentStatus", AgentStatus),
     ("RESOLUTION_ACTIONS", "ResolutionAction", ResolutionAction),
     ("RECONCILE_OUTCOMES", "ReconcileOutcome", ReconcileOutcome),
+    ("WORK_PRIORITIES", "WorkPriority", WorkPriority),
 )
-_MODELS: tuple[type[BaseModel], ...] = (BriefingResponse, ResolveProposalRequest)
+_MODELS: tuple[type[BaseModel], ...] = (
+    BriefingResponse,
+    WorkListResponse,
+    AgentListResponse,
+    ResolveProposalRequest,
+    CreateWorkRequest,
+    SteerWorkRequest,
+    CancelWorkRequest,
+)
 _PRIM = {
     "string": "string",
     "integer": "number",

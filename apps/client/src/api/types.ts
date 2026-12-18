@@ -1,4 +1,6 @@
 import {
+  AGENT_STATUSES,
+  type AgentSummaryResponse,
   type BriefingResponse,
   COMPANY_STATUSES,
   FULFILLMENT_STATUSES,
@@ -7,15 +9,32 @@ import {
   PROPOSAL_STATUSES,
   type ProposalResponse,
   STOP_KINDS,
+  WORK_PRIORITIES,
+  WORK_STATUSES,
+  type WorkPriority,
+  type WorkSummaryResponse,
 } from "./schema.generated.ts";
 
 export type {
+  AgentSummaryResponse as AgentSummaryItem,
   BriefingResponse as BriefingSnapshot,
+  CompletedWorkSummaryResponse as CompletedWorkSummary,
+  CreateWorkRequest as CreateWorkInput,
   PresenceState,
   ProposalResponse as ProposalRecord,
   ResolveProposalRequest as ResolveProposalInput,
   StopKind,
+  WorkStatus,
+  WorkSummaryResponse as WorkSummary,
 } from "./schema.generated.ts";
+
+export interface ControlPlaneEvent {
+  readonly event_id: string;
+  readonly cursor_id: string | null;
+  readonly event_type: string;
+  readonly occurred_at: string;
+  readonly summary: string;
+}
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
@@ -47,10 +66,10 @@ function int(o: Record<string, unknown>, k: string): number {
   return v;
 }
 
-function pick<T extends string>(v: string, allowed: readonly T[], label: string): T {
+function pick<T extends string | number>(v: unknown, allowed: readonly T[], label: string): T {
   const found = allowed.find((item) => item === v);
   if (found === undefined) {
-    throw new Error(`Unsupported ${label}: ${v}`);
+    throw new Error(`Unsupported ${label}: ${String(v)}`);
   }
   return found;
 }
@@ -122,5 +141,79 @@ export function parseBriefingSnapshot(raw: unknown): BriefingResponse {
       monthly_spent_micros: int(spend, "monthly_spent_micros"),
       financial_committed_micros: int(spend, "financial_committed_micros"),
     },
+  };
+}
+
+/** Validate `GET /api/v1/work` against `WorkListResponse`. */
+export function parseWorkList(raw: unknown): readonly WorkSummaryResponse[] {
+  if (!isObj(raw) || !Array.isArray(raw.items)) {
+    throw new Error("Work list payload missing items array.");
+  }
+  return raw.items.map((item) => {
+    if (!isObj(item)) {
+      throw new Error("Work list entry must be an object.");
+    }
+    return {
+      work_id: str(item, "work_id"),
+      title: str(item, "title"),
+      status: pick(str(item, "status"), WORK_STATUSES, "work status"),
+      agent_id: optStr(item, "agent_id"),
+      priority: pick<WorkPriority>(int(item, "priority"), WORK_PRIORITIES, "work priority"),
+      updated_at: str(item, "updated_at"),
+      completed_at: optStr(item, "completed_at"),
+    };
+  });
+}
+
+/** Validate `GET /api/v1/agents` against `AgentListResponse`. */
+export function parseAgentList(raw: unknown): readonly AgentSummaryResponse[] {
+  if (!isObj(raw) || !Array.isArray(raw.items)) {
+    throw new Error("Agent list payload missing items array.");
+  }
+  return raw.items.map((item) => {
+    if (!isObj(item)) {
+      throw new Error("Agent list entry must be an object.");
+    }
+    return {
+      agent_id: str(item, "agent_id"),
+      slug: str(item, "slug"),
+      name: str(item, "name"),
+      status: pick(str(item, "status"), AGENT_STATUSES, "agent status"),
+      harness: str(item, "harness"),
+      model: str(item, "model"),
+    };
+  });
+}
+
+function formatPayloadValue(value: unknown): string {
+  const text = typeof value === "object" && value !== null ? JSON.stringify(value) : String(value);
+  return text.length > 80 ? `${text.slice(0, 77)}...` : text;
+}
+
+/** Parse one SSE event frame emitted by `GET /api/v1/events`. */
+export function parseEventEnvelope(eventId: string, rawJson: string): ControlPlaneEvent | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawJson);
+  } catch {
+    return null;
+  }
+  if (!isObj(parsed)) {
+    return null;
+  }
+  const eventType = typeof parsed.event_type === "string" ? parsed.event_type : "event";
+  const occurredAt = typeof parsed.occurred_at === "string" ? parsed.occurred_at : "";
+  const payload = isObj(parsed.payload) ? parsed.payload : {};
+  const summary = Object.entries(payload)
+    .slice(0, 3)
+    .map(([k, v]) => `${k}=${formatPayloadValue(v)}`)
+    .join(" · ");
+  const cursorId = /^\d+$/.test(eventId) ? eventId : null;
+  return {
+    event_id: eventId || `${eventType}:${occurredAt}`,
+    cursor_id: cursorId,
+    event_type: eventType,
+    occurred_at: occurredAt,
+    summary: summary || eventType,
   };
 }
