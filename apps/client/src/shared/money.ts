@@ -31,3 +31,40 @@ export function formatShortTimestamp(iso: string | null): string {
     ? iso
     : `${date.toISOString().replace("T", " ").slice(0, 16)} UTC`;
 }
+
+const JSON_TOKEN_RE = /"(?:\\.|[^"\\])*"|[{}[\],:]|[^\s{}[\],:"]+/g;
+
+function stepJsonToken(token: string, depth: number): readonly [string, number] {
+  switch (token) {
+    case "{":
+    case "[":
+      return [`${token}\n${"  ".repeat(depth + 1)}`, depth + 1];
+    case "}":
+    case "]": {
+      const next = Math.max(0, depth - 1);
+      return [`\n${"  ".repeat(next)}${token}`, next];
+    }
+    case ",":
+      return [`,\n${"  ".repeat(depth)}`, depth];
+    case ":":
+      return [": ", depth];
+    default:
+      return [token, depth];
+  }
+}
+
+/** Pretty-print canonical JSON without parsing numbers so 64-bit integer literals stay exact. */
+export function formatLosslessJson(raw: string): string {
+  const tokens = raw.match(JSON_TOKEN_RE);
+  if (tokens === null) {
+    return raw;
+  }
+  let out = "";
+  let depth = 0;
+  for (const token of tokens) {
+    const [chunk, nextDepth] = stepJsonToken(token, depth);
+    out += chunk;
+    depth = nextDepth;
+  }
+  return out;
+}

@@ -172,21 +172,22 @@ export function App() {
       throw new Error("Not connected to Control Plane.");
     }
     const sessionSeq = sessionSeqRef.current;
+    const isSameSession = (): boolean =>
+      sessionSeq === sessionSeqRef.current && tokenRef.current === activeToken;
     abortActiveRead();
     try {
       const updated = await resolveProposal(activeToken, proposalId, input);
-      if (sessionSeq === sessionSeqRef.current && tokenRef.current === activeToken) {
+      if (isSameSession()) {
         await syncAll(activeToken);
       }
       return updated;
     } catch (err: unknown) {
-      if (
-        sessionSeq === sessionSeqRef.current &&
-        tokenRef.current === activeToken &&
-        isAuthError(err)
-      ) {
-        abortActiveRead();
-        reportError(err, "Authentication required.");
+      if (isSameSession()) {
+        if (isAuthError(err)) {
+          reportError(err, "Authentication required.");
+        } else {
+          await syncAll(activeToken);
+        }
       }
       throw err;
     }

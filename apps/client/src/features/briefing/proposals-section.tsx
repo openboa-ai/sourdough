@@ -18,7 +18,7 @@ import {
 } from "@openboa/yogurt/agent-kit";
 import { useRef, useState } from "react";
 import type { ProposalRecord, ResolveProposalInput, StopKind } from "../../api/types";
-import { formatShortTimestamp } from "../../shared/money";
+import { formatLosslessJson, formatShortTimestamp } from "../../shared/money";
 
 interface ProposalsSectionProps {
   readonly proposals: readonly ProposalRecord[];
@@ -38,14 +38,6 @@ function riskTierForStop(stopKind: StopKind): RiskTier {
 
 function isIrreversibleStop(stopKind: StopKind): boolean {
   return stopKind === "financial_threshold" || stopKind === "irreversible_external";
-}
-
-function formatPayloadPreview(rawJson: string): string {
-  try {
-    return JSON.stringify(JSON.parse(rawJson), null, 2);
-  } catch {
-    return rawJson;
-  }
 }
 
 function isUnknownReconcileProposal(proposal: ProposalRecord): boolean {
@@ -79,9 +71,10 @@ interface ProposalItemProps {
   readonly proposal: ProposalRecord;
   readonly onResolve: (proposalId: string, input: ResolveProposalInput) => Promise<ProposalRecord>;
   readonly onReceipt: (receipt: ReceiptRecord) => void;
+  readonly onOutcomeError: (proposalId: string, message: string) => void;
 }
 
-function ProposalItem({ proposal, onResolve, onReceipt }: ProposalItemProps) {
+function ProposalItem({ proposal, onResolve, onReceipt, onOutcomeError }: ProposalItemProps) {
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -113,6 +106,10 @@ function ProposalItem({ proposal, onResolve, onReceipt }: ProposalItemProps) {
           { id: "sha", label: "Payload SHA", value: shortSha },
         ],
       });
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : "Failed to resolve proposal.";
+      onOutcomeError(proposal.proposal_id, message);
+      throw err;
     } finally {
       inFlightRef.current = false;
       setBusy(false);
@@ -229,7 +226,7 @@ function ProposalItem({ proposal, onResolve, onReceipt }: ProposalItemProps) {
           )}
         </ButtonGroup>
         <Disclosure label="Inspect exact CAS payload">
-          <pre className="sd-payload-pre">{formatPayloadPreview(proposal.payload_json)}</pre>
+          <pre className="sd-payload-pre">{formatLosslessJson(proposal.payload_json)}</pre>
         </Disclosure>
       </div>
     </ApprovalFolio>
@@ -239,6 +236,13 @@ function ProposalItem({ proposal, onResolve, onReceipt }: ProposalItemProps) {
 /** Pending Founder Human Stops requiring explicit CAS approval, steering, or reconciliation. */
 export function ProposalsSection({ proposals, onResolve }: ProposalsSectionProps) {
   const [lastReceipt, setLastReceipt] = useState<ReceiptRecord | null>(null);
+  const [lastError, setLastError] = useState<{
+    readonly proposalId: string;
+    readonly message: string;
+  } | null>(null);
+
+  const showDetachedError =
+    lastError !== null && !proposals.some((item) => item.proposal_id === lastError.proposalId);
 
   return (
     <Stack gap={16}>
@@ -247,6 +251,11 @@ export function ProposalsSection({ proposals, onResolve }: ProposalsSectionProps
         <Badge tone={proposals.length > 0 ? "warning" : "neutral"}>{proposals.length}</Badge>
       </div>
       {lastReceipt !== null && <Receipt record={lastReceipt} />}
+      {showDetachedError && (
+        <Notice title="Proposal resolution outcome" tone="danger">
+          {lastError.message}
+        </Notice>
+      )}
       {proposals.length === 0 ? (
         <EmptyResult
           title="No decisions waiting on you"
@@ -259,7 +268,13 @@ export function ProposalsSection({ proposals, onResolve }: ProposalsSectionProps
               key={proposal.proposal_id}
               proposal={proposal}
               onResolve={onResolve}
-              onReceipt={setLastReceipt}
+              onReceipt={(receipt) => {
+                setLastError(null);
+                setLastReceipt(receipt);
+              }}
+              onOutcomeError={(proposalId, message) => {
+                setLastError({ proposalId, message });
+              }}
             />
           ))}
         </Stack>
