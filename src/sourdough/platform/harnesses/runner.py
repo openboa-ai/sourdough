@@ -349,9 +349,13 @@ class HarnessWorker:
                 company_clone_dir=spec.company_clone_dir,
                 staged_config_dir=stage_dir,
                 responses_dir=spec.response_spill_dir,
+                agent_home_dir=spec.agent_home_dir,
             )
             inv = driver.prepare_invocation(spec, guest)
-            all_ephemeral = (*inv.ephemeral_secrets, *((spec.mcp_token,) if spec.mcp_token else ()))
+            all_ephemeral = (
+                *inv.ephemeral_secrets,
+                *((spec.mcp_token,) if spec.mcp_token else ()),
+            )
             for idx, secret_val in enumerate(all_ephemeral):
                 sec_key = f"ephemeral:{spec.run_id}:{idx}"
                 self._scrubber.register_secret(sec_key, secret_val)
@@ -383,6 +387,7 @@ class HarnessWorker:
                     company_clone_writable=spec.writable and spec.company_clone_dir is not None,
                     extra_ro_mounts=extra_ro,
                     extra_rw_mounts=extra_rw,
+                    agent_home_dir=spec.agent_home_dir,
                 )
             )
             with self._lock:

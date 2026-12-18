@@ -66,6 +66,7 @@ class SandboxProvider(Protocol):
         company_clone_dir: pathlib.Path | None = None,
         staged_config_dir: pathlib.Path | None = None,
         responses_dir: pathlib.Path | None = None,
+        agent_home_dir: pathlib.Path | None = None,
     ) -> GuestPaths:
         """Translate host clone/config directories into guest-visible paths."""
 

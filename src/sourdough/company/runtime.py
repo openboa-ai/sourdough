@@ -332,7 +332,7 @@ async def destroy_work_sandbox(
     rt: CompanyRuntime, work_id: str, *, preserve_git_repo: bool = False
 ) -> None:
     """Destroy compute and disk state for `work_id`, optionally keeping `repo/` for `done` git."""
-    if not _is_safe_sandbox_key(work_id):
+    if work_id == "agents" or not _is_safe_sandbox_key(work_id):
         return
     try:
         try:
@@ -353,13 +353,13 @@ async def destroy_work_sandbox(
 
 
 async def sweep_terminal_sandboxes(rt: CompanyRuntime) -> int:
-    """Purge persistent sandboxes belonging to terminal or deleted works."""
+    """Purge persistent work sandboxes for terminal works while preserving `agents/` homes."""
     if not rt.sandboxes_dir.is_dir():
         return 0
     swept = 0
     for child in list(rt.sandboxes_dir.iterdir()):
         wid = child.name
-        if rt.is_work_active(wid):
+        if wid == "agents" or rt.is_work_active(wid):
             continue
         if not _is_safe_sandbox_key(wid):
             rmtree_nofollow_force(child)

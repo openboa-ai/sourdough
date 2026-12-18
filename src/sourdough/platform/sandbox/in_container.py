@@ -94,25 +94,32 @@ def _harden_company_dir_for_worker(company_dir: pathlib.Path) -> None:
 
 
 def _harden_clones_run_parent(company_dir: pathlib.Path, work_resolved: pathlib.Path) -> None:
-    """Set `0:0` `0711` ONLY on `<company_dir>/{clones,sandboxes}/<id>` (never `/tmp`)."""
+    """Set `0:0` `0711` on ancestor dirs strictly inside `<company_dir>/{clones,sandboxes}`."""
     allowed_roots = (
         (company_dir / "clones").resolve(),
         (company_dir / "sandboxes").resolve(),
     )
-    parent = work_resolved.parent
-    if parent.parent not in allowed_roots:
+    ancestors: list[pathlib.Path] = []
+    cur = work_resolved.parent
+    while cur not in allowed_roots and cur != cur.parent:
+        if not any(cur.is_relative_to(root) for root in allowed_roots):
+            return
+        ancestors.append(cur)
+        cur = cur.parent
+    if cur not in allowed_roots:
         return
-    try:
-        fd = os.open(str(parent), DIR_NOFOLLOW_FLAGS)
-    except OSError:
-        return
-    try:
-        os.fchown(fd, 0, 0)
-        os.fchmod(fd, 0o711)
-    except OSError:
-        pass
-    finally:
-        os.close(fd)
+    for anc in reversed(ancestors):
+        try:
+            fd = os.open(str(anc), DIR_NOFOLLOW_FLAGS)
+        except OSError:
+            continue
+        try:
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o711)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
 
 
 _FORBIDDEN_WORKER_HOMES: Final[frozenset[str]] = frozenset({"/", "/root", "/var/root"})
@@ -183,6 +190,26 @@ class ContainerSandboxProvider:
         self._uid, self._gid, self._username, self._home_dir = _resolve_worker_identity(worker_user)
         self._lock = threading.RLock()
         self._active_pids: set[int] = set()
+        self._active_agent_homes: dict[pathlib.Path, int] = {}
+
+    def _lock_idle_agent_home(self, agent_home: pathlib.Path) -> None:
+        if os.geteuid() != 0:
+            return
+        parent = agent_home.parent
+        agents_root = (self._company_dir / "sandboxes" / "agents").resolve()
+        if parent.parent != agents_root:
+            return
+        try:
+            fd = os.open(str(parent), DIR_NOFOLLOW_FLAGS)
+        except OSError:
+            return
+        try:
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o700)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
 
     def resolve_guest_paths(
         self,
@@ -191,6 +218,7 @@ class ContainerSandboxProvider:
         company_clone_dir: pathlib.Path | None = None,
         staged_config_dir: pathlib.Path | None = None,
         responses_dir: pathlib.Path | None = None,
+        agent_home_dir: pathlib.Path | None = None,
     ) -> GuestPaths:
         """In-container sandbox shares container filesystem paths directly."""
         return GuestPaths(
@@ -198,8 +226,55 @@ class ContainerSandboxProvider:
             company_dir=str(company_clone_dir.resolve()) if company_clone_dir else None,
             config_dir=str(staged_config_dir.resolve()) if staged_config_dir else None,
             responses_dir=str(responses_dir.resolve()) if responses_dir else None,
+            agent_home_dir=str(agent_home_dir.resolve()) if agent_home_dir else None,
             tmp_dir="/tmp",
         )
+
+    def _prepare_agent_home_locked(self, agent_home_resolved: pathlib.Path | None) -> None:
+        if agent_home_resolved is None or not agent_home_resolved.is_dir():
+            return
+        with self._lock:
+            if self._active_agent_homes.get(agent_home_resolved, 0) <= 0:
+                return
+            _harden_clones_run_parent(self._company_dir, agent_home_resolved)
+            st_home = os.lstat(agent_home_resolved)
+            if st_home.st_uid != self._uid or st_home.st_gid != self._gid:
+                prepare_tree_nofollow(
+                    agent_home_resolved, uid=self._uid, gid=self._gid, writable=True
+                )
+
+    def _prepare_container_dirs(
+        self,
+        *,
+        work_resolved: pathlib.Path,
+        writable: bool,
+        company_resolved: pathlib.Path | None,
+        company_clone_writable: bool,
+        agent_home_resolved: pathlib.Path | None,
+        safe_ro: Sequence[pathlib.Path],
+        safe_rw: Sequence[pathlib.Path],
+    ) -> None:
+        if os.geteuid() != 0:
+            return
+        if work_resolved.is_relative_to(self._company_dir):
+            _harden_clones_run_parent(self._company_dir, work_resolved)
+            prepare_tree_nofollow(work_resolved, uid=self._uid, gid=self._gid, writable=writable)
+        elif writable:
+            assert_worker_dir_writable(work_resolved, uid=self._uid, gid=self._gid)
+        if company_resolved is not None:
+            _harden_clones_run_parent(self._company_dir, company_resolved)
+            prepare_tree_nofollow(
+                company_resolved,
+                uid=self._uid,
+                gid=self._gid,
+                writable=company_clone_writable,
+            )
+        self._prepare_agent_home_locked(agent_home_resolved)
+        for mounts, is_rw in ((safe_ro, False), (safe_rw, True)):
+            for hp in mounts:
+                if hp.is_dir():
+                    _harden_clones_run_parent(self._company_dir, hp)
+                    prepare_tree_nofollow(hp, uid=self._uid, gid=self._gid, writable=is_rw)
 
     async def spawn_worker(self, spec: SandboxLaunchSpec) -> SandboxProcess:
         """Spawn a parallel-safe unprivileged worker process without global concurrency=1 lock."""
@@ -217,48 +292,67 @@ class ContainerSandboxProvider:
         safe_rw = tuple(
             assert_safe_sandbox_path(self._company_dir, p) for p, _ in spec.extra_rw_mounts
         )
-        if os.geteuid() == 0:
-            if work_resolved.is_relative_to(self._company_dir):
-                _harden_clones_run_parent(self._company_dir, work_resolved)
-                prepare_tree_nofollow(
-                    work_resolved, uid=self._uid, gid=self._gid, writable=spec.writable
-                )
-            elif spec.writable:
-                assert_worker_dir_writable(work_resolved, uid=self._uid, gid=self._gid)
-            if company_resolved is not None:
-                _harden_clones_run_parent(self._company_dir, company_resolved)
-                prepare_tree_nofollow(
-                    company_resolved,
-                    uid=self._uid,
-                    gid=self._gid,
-                    writable=spec.company_clone_writable,
-                )
-            for mounts, is_rw in ((safe_ro, False), (safe_rw, True)):
-                for hp in mounts:
-                    if hp.is_dir():
-                        _harden_clones_run_parent(self._company_dir, hp)
-                        prepare_tree_nofollow(hp, uid=self._uid, gid=self._gid, writable=is_rw)
-        env = build_clean_host_env(dict(spec.env))
-        env["USER"] = self._username
-        env.setdefault("HOME", self._home_dir)
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=str(work_resolved),
-            env=env,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-            user=self._uid,
-            group=self._gid,
-            extra_groups=[],
+        agent_home_resolved = (
+            assert_safe_sandbox_path(self._company_dir, spec.agent_home_dir)
+            if spec.agent_home_dir is not None
+            else None
         )
+        if agent_home_resolved is not None:
+            with self._lock:
+                self._active_agent_homes[agent_home_resolved] = (
+                    self._active_agent_homes.get(agent_home_resolved, 0) + 1
+                )
+
+        def _release_agent_home() -> None:
+            if agent_home_resolved is None:
+                return
+            with self._lock:
+                rem = self._active_agent_homes.get(agent_home_resolved, 0) - 1
+                if rem > 0:
+                    self._active_agent_homes[agent_home_resolved] = rem
+                    return
+                self._active_agent_homes.pop(agent_home_resolved, None)
+                self._lock_idle_agent_home(agent_home_resolved)
+
+        try:
+            await asyncio.to_thread(
+                self._prepare_container_dirs,
+                work_resolved=work_resolved,
+                writable=spec.writable,
+                company_resolved=company_resolved,
+                company_clone_writable=spec.company_clone_writable,
+                agent_home_resolved=agent_home_resolved,
+                safe_ro=safe_ro,
+                safe_rw=safe_rw,
+            )
+            env = build_clean_host_env(dict(spec.env))
+            env["USER"] = self._username
+            env.setdefault(
+                "HOME",
+                str(agent_home_resolved) if agent_home_resolved is not None else self._home_dir,
+            )
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(work_resolved),
+                env=env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+                user=self._uid,
+                group=self._gid,
+                extra_groups=[],
+            )
+        except BaseException:
+            _release_agent_home()
+            raise
         with self._lock:
             self._active_pids.add(proc.pid)
 
         def _unregister() -> None:
             with self._lock:
                 self._active_pids.discard(proc.pid)
+            _release_agent_home()
 
         return SubprocessSandboxProcess(
             sandbox_id=f"ctr-{spec.run_id[-12:]}",
@@ -327,10 +421,18 @@ class ContainerSandboxProvider:
         _ = sandbox_key
 
     async def reap_orphans(self) -> int:
-        """Terminate any tracked active worker process groups."""
+        """Terminate tracked worker process groups and lock idle `sandboxes/agents/*` dirs."""
         with self._lock:
             pids = tuple(self._active_pids)
             self._active_pids.clear()
+            active_homes = set(self._active_agent_homes.keys())
+            agents_root = self._company_dir / "sandboxes" / "agents"
+            if os.geteuid() == 0 and agents_root.is_dir() and not agents_root.is_symlink():
+                for child in list(agents_root.iterdir()):
+                    if child.is_dir() and not child.is_symlink():
+                        home_path = (child / "home").resolve()
+                        if home_path not in active_homes:
+                            self._lock_idle_agent_home(home_path)
         reaped = 0
         for pid in pids:
             with contextlib.suppress(ProcessLookupError, PermissionError, OSError):

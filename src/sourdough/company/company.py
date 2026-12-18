@@ -508,6 +508,8 @@ def _scrub_all_persistent_harness_homes(rt: CompanyRuntime) -> None:
     if not rt.sandboxes_dir.is_dir() or rt.sandboxes_dir.is_symlink():
         return
     for child in list(rt.sandboxes_dir.iterdir()):
+        if child.name == "agents":
+            continue
         if child.is_dir() and not child.is_symlink():
             harness_home = child / "harness-home"
             if harness_home.is_dir() and not harness_home.is_symlink():

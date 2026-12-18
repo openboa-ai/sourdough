@@ -19,7 +19,10 @@ Build the hardened worker sandbox image and run `sourdough-server` as a host/VM 
 ```bash
 cp deploy/.env.example deploy/.env
 docker network create --internal sourdough-internal
+# Minimal CLI/code sandbox:
 docker build -f deploy/agent-sandbox.Dockerfile -t sourdough-agent:local .
+# Or full agent computer image (Chromium + Playwright + Xvfb + xauth + xdotool + scrot):
+# docker build -f deploy/agent-computer.Dockerfile -t sourdough-computer:local .
 ENV=production sourdough-server \
   --company-dir /var/lib/sourdough/company \
   --port 4310 \

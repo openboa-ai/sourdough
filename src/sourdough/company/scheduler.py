@@ -27,7 +27,7 @@ from sourdough.company.triggers import evaluate_due_triggers
 from sourdough.company.work import append_work_update_tx, wake_dependent_works_tx
 from sourdough.company.workspaces import get_workspace_by_id
 from sourdough.domain.clock import format_utc, utc_day_key, utc_month_key
-from sourdough.domain.errors import InvariantError, NotFoundError
+from sourdough.domain.errors import ForbiddenError, InvariantError, NotFoundError
 from sourdough.domain.ids import new_ephemeral_token, new_id, new_trace_id
 from sourdough.domain.scheduling import select_next_dispatchable
 from sourdough.domain.types import (
@@ -45,6 +45,7 @@ from sourdough.platform.git_cli import clone_work_repo
 from sourdough.platform.harnesses.registry import try_parse_session_id
 from sourdough.platform.host_files import (
     assert_safe_external_workspace_root,
+    assert_safe_sandbox_path,
     read_relpath_nofollow,
 )
 
@@ -470,6 +471,45 @@ def _has_any_llm_secret_row(rt: CompanyRuntime, provider: str | None) -> bool:
     return row is not None
 
 
+def _prepare_agent_home(rt: CompanyRuntime, agent_id: str) -> pathlib.Path:
+    """Provision persistent per-agent computer home at `sandboxes/agents/<agent_id>/home`."""
+    if not agent_id or agent_id in {".", ".."} or "/" in agent_id or "\\" in agent_id:
+        raise ForbiddenError(
+            "unsafe_agent_home", f"Unsafe agent_id for computer home: {agent_id!r}"
+        )
+    agents_root = rt.sandboxes_dir / "agents"
+    agent_dir = agents_root / agent_id
+    home_dir = agent_dir / "home"
+    for p in (rt.sandboxes_dir, agents_root, agent_dir, home_dir):
+        if p.is_symlink():
+            raise ForbiddenError("unsafe_agent_home", f"Symlink forbidden in agent home path: {p}")
+    home_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return assert_safe_sandbox_path(rt.company_dir, home_dir)
+
+
+def _abort_prelaunch_for_inactive_agent(
+    rt: CompanyRuntime, *, run_id: str, work_id: str, agent_status: str
+) -> None:
+    now = rt.now_iso()
+    next_work_status = "cancelled" if agent_status == "retired" else "queued"
+    with rt.db.write_tx() as tx:
+        tx.execute(
+            "UPDATE runs SET status = 'interrupted', finished_at = ?, "
+            "cost_basis = 'unknown_killed' WHERE run_id = ? AND status = 'running'",
+            (now, run_id),
+        )
+        tx.execute(
+            "UPDATE work SET status = ?, lease_until = NULL, "
+            "completed_at = CASE WHEN ? = 'cancelled' THEN ? ELSE completed_at END, updated_at = ? "
+            "WHERE work_id = ? AND status = 'running'",
+            (next_work_status, next_work_status, now, now, work_id),
+        )
+        if next_work_status == "cancelled":
+            wake_dependent_works_tx(
+                rt, tx, finished_work_ids=(work_id,), terminal_status="cancelled"
+            )
+
+
 async def _prepare_work_sandbox(
     rt: CompanyRuntime, *, work: WorkRecord, agent: AgentRecord, ws: WorkspaceRecord
 ) -> tuple[pathlib.Path, pathlib.Path | None, pathlib.Path, bool]:
@@ -599,12 +639,15 @@ async def execute_claimed_run(
         work_dir, company_dir, harness_home, resumed_sandbox = await _prepare_work_sandbox(
             rt, work=work, agent=agent, ws=ws
         )
+        agent_home = _prepare_agent_home(rt, agent.agent_id)
 
         run_live = rt.db.fetchone(
             """
-            SELECT r.status AS run_status, w.status AS work_status, c.status AS company_status
+            SELECT r.status AS run_status, w.status AS work_status, c.status AS company_status,
+                   a.status AS agent_status
             FROM runs r
             JOIN work w ON w.work_id = r.work_id
+            JOIN agents a ON a.agent_id = r.agent_id
             JOIN company c ON c.singleton_slot = 1
             WHERE r.run_id = ?
             """,
@@ -618,6 +661,12 @@ async def execute_claimed_run(
         ):
             finalized = True
             return
+        if str(run_live["agent_status"]) != "active":
+            _abort_prelaunch_for_inactive_agent(
+                rt, run_id=run_id, work_id=work.work_id, agent_status=str(run_live["agent_status"])
+            )
+            finalized = True
+            return
 
         responses_dir = rt.sandboxes_dir / work.work_id / "responses"
         responses_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -626,6 +675,7 @@ async def execute_claimed_run(
             company_clone_dir=company_dir,
             staged_config_dir=harness_home,
             responses_dir=responses_dir,
+            agent_home_dir=agent_home,
         )
         renew_lease = _make_lease_renewer(
             rt,
@@ -712,6 +762,7 @@ async def execute_claimed_run(
             is_production=rt.is_production,
             allow_host_auth=(not rt.is_production and not has_vault_provider),
             harness_home_dir=harness_home,
+            agent_home_dir=agent_home,
             response_spill_dir=responses_dir,
             resume_session_id=resume_session_id,
             persistent_home=True,

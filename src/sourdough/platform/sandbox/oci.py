@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
+import pathlib
 import shutil
+import tempfile
 import uuid
 from typing import TYPE_CHECKING, Final
 
@@ -28,7 +31,6 @@ from sourdough.platform.sandbox.env_policy import (
 )
 
 if TYPE_CHECKING:
-    import pathlib
     from collections.abc import Mapping, Sequence
 
     from sourdough.domain.ports import SandboxProcess
@@ -86,6 +88,7 @@ class OciSandboxProvider:
         company_clone_dir: pathlib.Path | None = None,
         staged_config_dir: pathlib.Path | None = None,
         responses_dir: pathlib.Path | None = None,
+        agent_home_dir: pathlib.Path | None = None,
     ) -> GuestPaths:
         """Map host clone and config paths to container mount targets."""
         _ = host_work_dir
@@ -94,6 +97,7 @@ class OciSandboxProvider:
             company_dir="/company" if company_clone_dir is not None else None,
             config_dir="/run/sourdough" if staged_config_dir is not None else None,
             responses_dir="/run/sourdough-responses" if responses_dir is not None else None,
+            agent_home_dir="/home/agent" if agent_home_dir is not None else None,
             tmp_dir="/tmp",
         )
 
@@ -115,6 +119,8 @@ class OciSandboxProvider:
         company_clone_writable: bool = False,
         extra_ro_mounts: Sequence[tuple[pathlib.Path, str]] = (),
         extra_rw_mounts: Sequence[tuple[pathlib.Path, str]] = (),
+        agent_home_dir: pathlib.Path | None = None,
+        env_file: pathlib.Path | None = None,
         work_id: str | None = None,
     ) -> list[str]:
         """Construct hardened non-root OCI `docker run` argv with key-only `-e` env forwarding."""
@@ -123,6 +129,7 @@ class OciSandboxProvider:
         net = validate_oci_network(network)
         work_dir = self._safe_path(work_dir)
         company_clone_dir = self._safe_path(company_clone_dir) if company_clone_dir else None
+        agent_home_safe = self._safe_path(agent_home_dir) if agent_home_dir else None
         extra_ro_mounts = tuple((self._safe_path(src), dst) for src, dst in extra_ro_mounts)
         extra_rw_mounts = tuple((self._safe_path(src), dst) for src, dst in extra_rw_mounts)
         argv = [
@@ -147,6 +154,7 @@ class OciSandboxProvider:
             self._memory_limit,
             "--cpus",
             self._cpu_limit,
+            "--shm-size=256m",
             "--tmpfs",
             "/tmp:rw,nosuid,nodev,size=1g",
             "--label",
@@ -169,13 +177,82 @@ class OciSandboxProvider:
                     _build_mount(company_clone_dir, "/company", writable=company_clone_writable),
                 ]
             )
+        if agent_home_safe is not None:
+            argv.extend(["--mount", _build_mount(agent_home_safe, "/home/agent", writable=True)])
         for src, dst in extra_ro_mounts:
             argv.extend(["--mount", _build_mount(src, dst, writable=False)])
         for src, dst in extra_rw_mounts:
             argv.extend(["--mount", _build_mount(src, dst, writable=True)])
+        if env_file is not None:
+            safe_ef = self._safe_path(env_file)
+            ef_str = str(safe_ef)
+            if (
+                not ef_str
+                or ef_str.startswith("-")
+                or any(c in ef_str for c in ("\x00", "\r", "\n"))
+            ):
+                raise ValidationError("invalid_oci_arg", f"Invalid OCI env_file: {ef_str!r}")
+            argv.extend(["--env-file", ef_str])
         for key in validate_extra_env(env, strict_oci=True):
             argv.extend(["-e", key])
         return [*argv, self._image, *cmd]
+
+    def _prepare_oci_mounts(
+        self,
+        *,
+        work_dir: pathlib.Path,
+        writable: bool,
+        company_dir_mount: pathlib.Path | None,
+        company_clone_writable: bool,
+        agent_home_mount: pathlib.Path | None,
+        extra_ro: Sequence[tuple[pathlib.Path, str]],
+        extra_rw: Sequence[tuple[pathlib.Path, str]],
+    ) -> None:
+        if os.geteuid() != 0 or (uid_gid := parse_numeric_uid_gid(self._user)) is None:
+            return
+        uid, gid = uid_gid
+        if self._company_dir is None or work_dir.is_relative_to(self._company_dir):
+            prepare_tree_nofollow(work_dir, uid=uid, gid=gid, writable=writable)
+        elif writable:
+            assert_worker_dir_writable(work_dir, uid=uid, gid=gid)
+        if company_dir_mount is not None:
+            prepare_tree_nofollow(
+                company_dir_mount, uid=uid, gid=gid, writable=company_clone_writable
+            )
+        if agent_home_mount is not None:
+            st_home = os.lstat(agent_home_mount)
+            if st_home.st_uid != uid or st_home.st_gid != gid:
+                prepare_tree_nofollow(agent_home_mount, uid=uid, gid=gid, writable=True)
+        for mounts, is_rw in ((extra_ro, False), (extra_rw, True)):
+            for hp, _ in mounts:
+                if hp.is_dir():
+                    prepare_tree_nofollow(hp, uid=uid, gid=gid, writable=is_rw)
+
+    def _write_server_env_file(self, *, has_agent_home: bool) -> pathlib.Path | None:
+        server_env: dict[str, str] = {"HOME": "/home/agent"} if has_agent_home else {}
+        if not server_env:
+            return None
+        tmp_dir: str | None = None
+        if self._company_dir is not None:
+            clones_dir = self._company_dir / "clones"
+            clones_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            tmp_dir = str(clones_dir)
+        fd, raw_path = tempfile.mkstemp(prefix="sd-env-", dir=tmp_dir)
+        env_file_path = pathlib.Path(raw_path)
+        fd_owned = True
+        try:
+            os.fchmod(fd, 0o600)
+            fd_owned = False
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write("\n".join(f"{k}={v}" for k, v in server_env.items()) + "\n")
+        except BaseException:
+            if fd_owned:
+                with contextlib.suppress(OSError):
+                    os.close(fd)
+            with contextlib.suppress(OSError):
+                env_file_path.unlink()
+            raise
+        return env_file_path
 
     async def spawn_worker(self, spec: SandboxLaunchSpec) -> SandboxProcess:
         """Spawn a hardened OCI container running the worker harness."""
@@ -183,51 +260,64 @@ class OciSandboxProvider:
         company_dir_mount = (
             self._safe_path(spec.company_clone_dir) if spec.company_clone_dir is not None else None
         )
+        agent_home_mount = (
+            self._safe_path(spec.agent_home_dir) if spec.agent_home_dir is not None else None
+        )
         extra_ro = tuple((self._safe_path(src), dst) for src, dst in spec.extra_ro_mounts)
         extra_rw = tuple((self._safe_path(src), dst) for src, dst in spec.extra_rw_mounts)
-        if os.geteuid() == 0 and (uid_gid := parse_numeric_uid_gid(self._user)) is not None:
-            uid, gid = uid_gid
-            if self._company_dir is None or work_dir.is_relative_to(self._company_dir):
-                prepare_tree_nofollow(work_dir, uid=uid, gid=gid, writable=spec.writable)
-            elif spec.writable:
-                assert_worker_dir_writable(work_dir, uid=uid, gid=gid)
-            if company_dir_mount is not None:
-                prepare_tree_nofollow(
-                    company_dir_mount, uid=uid, gid=gid, writable=spec.company_clone_writable
-                )
-            for mounts, is_rw in ((extra_ro, False), (extra_rw, True)):
-                for hp, _ in mounts:
-                    if hp.is_dir():
-                        prepare_tree_nofollow(hp, uid=uid, gid=gid, writable=is_rw)
+        await asyncio.to_thread(
+            self._prepare_oci_mounts,
+            work_dir=work_dir,
+            writable=spec.writable,
+            company_dir_mount=company_dir_mount,
+            company_clone_writable=spec.company_clone_writable,
+            agent_home_mount=agent_home_mount,
+            extra_ro=extra_ro,
+            extra_rw=extra_rw,
+        )
         cname = f"sd-wrk-{spec.run_id[-12:]}"
         env_map = dict(spec.env)
-        argv = self.build_run_argv(
-            container_name=cname,
-            work_dir=work_dir,
-            command=spec.command,
-            writable=spec.writable,
-            network=spec.internal_network,
-            env=env_map,
-            company_clone_dir=company_dir_mount,
-            company_clone_writable=spec.company_clone_writable,
-            extra_ro_mounts=extra_ro,
-            extra_rw_mounts=extra_rw,
-            work_id=spec.work_id,
-        )
-        client_env = build_docker_client_env(env_map)
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            env=client_env,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
+        env_file_path = self._write_server_env_file(has_agent_home=agent_home_mount is not None)
+
+        def _cleanup_env_file() -> None:
+            if env_file_path is not None:
+                with contextlib.suppress(OSError):
+                    env_file_path.unlink()
+
+        try:
+            argv = self.build_run_argv(
+                container_name=cname,
+                work_dir=work_dir,
+                command=spec.command,
+                writable=spec.writable,
+                network=spec.internal_network,
+                env=env_map,
+                company_clone_dir=company_dir_mount,
+                company_clone_writable=spec.company_clone_writable,
+                extra_ro_mounts=extra_ro,
+                extra_rw_mounts=extra_rw,
+                agent_home_dir=agent_home_mount,
+                env_file=env_file_path,
+                work_id=spec.work_id,
+            )
+            client_env = build_docker_client_env(env_map)
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                env=client_env,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
+            )
+        except BaseException:
+            _cleanup_env_file()
+            raise
         return SubprocessSandboxProcess(
             sandbox_id=cname,
             proc=proc,
             on_kill_cmd=(self._docker_bin, "kill", "--", cname),
             kill_env=build_docker_client_env(),
+            on_cleanup=_cleanup_env_file,
         )
 
     async def run_airgapped_command(

@@ -149,6 +149,7 @@ class HostOsSandboxProvider:
         company_clone_dir: pathlib.Path | None = None,
         staged_config_dir: pathlib.Path | None = None,
         responses_dir: pathlib.Path | None = None,
+        agent_home_dir: pathlib.Path | None = None,
     ) -> GuestPaths:
         """Host OS sandbox shares host path namespace directly."""
         return GuestPaths(
@@ -156,6 +157,7 @@ class HostOsSandboxProvider:
             company_dir=str(company_clone_dir.resolve()) if company_clone_dir else None,
             config_dir=str(staged_config_dir.resolve()) if staged_config_dir else None,
             responses_dir=str(responses_dir.resolve()) if responses_dir else None,
+            agent_home_dir=str(agent_home_dir.resolve()) if agent_home_dir else None,
             tmp_dir="/tmp",
         )
 
@@ -224,6 +226,8 @@ class HostOsSandboxProvider:
         """Spawn an OS-contained worker process denying `<company_dir>`."""
         extra_ro = [src for src, _ in spec.extra_ro_mounts]
         extra_rw = [src for src, _ in spec.extra_rw_mounts]
+        if spec.agent_home_dir is not None:
+            extra_rw.append(spec.agent_home_dir)
         if spec.company_clone_dir is not None:
             if spec.company_clone_writable:
                 extra_rw.append(spec.company_clone_dir)
@@ -239,6 +243,8 @@ class HostOsSandboxProvider:
         )
         host_env = dict(spec.env)
         host_env.setdefault("TMPDIR", "/tmp")
+        if spec.agent_home_dir is not None and "HOME" not in host_env:
+            host_env["HOME"] = str(spec.agent_home_dir.resolve())
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(spec.work_dir.resolve()),
