@@ -82,12 +82,6 @@ class BudgetExceededError(SourdoughError):
     status_code = 429
 
 
-class RateLimitError(SourdoughError):
-    """Commons quota, peer post cap, or trigger frequency ceiling reached (HTTP 429)."""
-
-    status_code = 429
-
-
 class ExternalGatewayError(SourdoughError):
     """Upstream external connector, SSRF, or MCP gateway failure (HTTP 502)."""
 

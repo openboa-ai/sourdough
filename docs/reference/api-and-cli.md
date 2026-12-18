@@ -17,7 +17,7 @@ Sourdough runs **two isolated HTTP listeners**:
 | **Agents & Triggers** | `GET /api/v1/agents` · `POST /api/v1/agents` *(sets `mandate`, open `harness`, `harness_options`, `allowed_connectors`, `daily_budget_micros`, `max_concurrent_runs`)* · `PATCH /api/v1/agents/{agent_id}` · `GET /api/v1/triggers` · `POST /api/v1/triggers` *(`cron \| timer \| signal`)* · `PATCH /api/v1/triggers/{trigger_id}` |
 | **Work & Runs** | `GET /api/v1/work` · `POST /api/v1/work` *(supports `open` unclaimed board items, targeted `agent_id`, `workspace_id`, `partition_key`, `priority`, `available_at`, `claim_key`, `depends_on`, `max_tree_cost_micros`)* · `GET /api/v1/work/{work_id}` · `POST /api/v1/work/{work_id}/steer` · `POST /api/v1/work/{work_id}/cancel` *(cascading)* · `GET /api/v1/runs/{run_id}/logs` |
 | **Proposals** | `GET /api/v1/proposals` · `POST /api/v1/proposals/{proposal_id}/resolve` *(requires `expected_payload_sha256`; auto-mirrors non-empty `resolution_note` into `charter/founder-decisions.md`)* |
-| **External World, Secrets & Audit** | `GET /api/v1/secrets` · `POST /api/v1/secrets` *(creates or rotates active `slug`, requires `scope`)* · `POST /api/v1/secrets/{secret_id}/revoke` · `GET /api/v1/connectors` · `POST /api/v1/connectors` *(with `operation_rules`, optional `reconcile_rules`, `rate_limit_policy`, `pinned_tools_sha256`, `webhook_secret_id`)* · `PATCH /api/v1/connectors/{connector_id}` · `GET /api/v1/external-actions` · `POST /api/v1/signals` *(HMAC/replay-verified idempotent untrusted inbound `Signal` ingest + 4-step routing)* · `GET /api/v1/signals` · `GET /api/v1/audit` |
+| **External World, Secrets & Audit** | `GET /api/v1/secrets` · `POST /api/v1/secrets` *(creates or rotates active `slug`, requires `scope`)* · `POST /api/v1/secrets/{secret_id}/revoke` · `GET /api/v1/connectors` · `POST /api/v1/connectors` *(with `default_write_policy`, optional `operation_rules`, `reconcile_rules`, `webhook_secret_id`)* · `PATCH /api/v1/connectors/{connector_id}` · `GET /api/v1/external-actions` · `POST /api/v1/signals` *(HMAC/replay-verified idempotent untrusted inbound `Signal` ingest + 4-step routing)* · `GET /api/v1/signals` · `GET /api/v1/audit` |
 
 ---
 
@@ -38,7 +38,7 @@ sourdough signal send --connector mail --event-id msg-1 --correlation-key thread
 sourdough briefing                                  # $0-LLM presence, proposals, spend
 sourdough proposal resolve <proposal_id> --action approve|steer|reject|reconcile --sha <payload_sha256> [--note "..."]
 sourdough secret set --slug <slug> --scope connector|llm_provider
-sourdough connector add --slug <slug> [--kind http|mcp] --base-url <url> --allow-host <host> [--allow-method GET|POST] [--allow-path /v1/**] [--allow-tool NAME|*] [--operation-rules FILE] [--reconcile-rules FILE]
+sourdough connector add --slug <slug> [--kind http|mcp] --base-url <url> --allow-host <host> [--default-write-policy approve|allow] [--operation-rules FILE] [--reconcile-rules FILE]
 sourdough pause --reason "..."                      # Serialized 0ms kill switch
 sourdough resume
 ```

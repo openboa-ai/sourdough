@@ -79,7 +79,7 @@ class SandboxProvider(Protocol):
         timeout_seconds: int,
         env: Mapping[str, str] | None = None,
     ) -> SandboxCommandResult:
-        """Execute a standing check or trigger precheck with zero network egress."""
+        """Execute a trigger precheck with zero network egress."""
 
     async def verify_network(self, internal_network: str) -> None:
         """Fail-closed verify that `internal_network` blocks direct internet egress."""

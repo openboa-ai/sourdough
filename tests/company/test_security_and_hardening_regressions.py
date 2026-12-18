@@ -67,6 +67,7 @@ from sourdough.domain.types import (
     TokenUsage,
     WorkerRunResult,
     WorkerRunSpec,
+    WritePolicy,
 )
 from sourdough.platform.egress.http_client import dispatch_connector_http
 from sourdough.platform.egress.llm_proxy import LlmBudgetProxy, RegisteredProxyGrant
@@ -205,7 +206,7 @@ def test_all_harness_drivers_launch_cleanly_in_oci_sandbox_and_escape_toml(
 
 @pytest.mark.asyncio
 async def test_http_url_override_empty_allowlists_ssrf_6to4_and_mcp_schema_sanitization() -> None:
-    """Block urljoin scheme override, empty allowlists, 6to4 metadata, and nested MCP poisoning."""
+    """Block urljoin scheme override, bad HTTP verbs, 6to4 metadata, and nested MCP poisoning."""
     scrubber = SecretScrubber()
     scrubber.register_secret("s1", "sk-secret-inside-schema-999")
     conn = ConnectorRecord(
@@ -214,13 +215,9 @@ async def test_http_url_override_empty_allowlists_ssrf_6to4_and_mcp_schema_sanit
         kind="http",
         base_url="https://api.example.com",
         allowed_hosts=("api.example.com",),
-        allowed_methods=("GET",),
-        allowed_paths=("/v1/**",),
-        allowed_tools=(),
-        pinned_tools_sha256=None,
+        default_write_policy="approve",
         operation_rules=(),
         reconcile_rules=(),
-        rate_limit_policy=None,
         secret_id=None,
         webhook_secret_id=None,
         auth_injection_json=None,
@@ -239,6 +236,19 @@ async def test_http_url_override_empty_allowlists_ssrf_6to4_and_mcp_schema_sanit
             ssrf_policy=SsrfPolicy(is_production=True),
             scrubber=scrubber,
         )
+    for bad_method in ("TRACE", "CONNECT", "GET /evil"):
+        with pytest.raises(ValidationError) as exc_method:
+            await dispatch_connector_http(
+                conn,
+                method=bad_method,
+                path="/v1/ok",
+                body=None,
+                headers=None,
+                secret_plaintext=None,
+                ssrf_policy=SsrfPolicy(is_production=True),
+                scrubber=scrubber,
+            )
+        assert exc_method.value.code == "invalid_http_method"
     with pytest.raises(ForbiddenError) as exc_host:
         validate_outbound_url(
             "https://api.example.com/v1/ok",
@@ -252,8 +262,8 @@ async def test_http_url_override_empty_allowlists_ssrf_6to4_and_mcp_schema_sanit
         SsrfPolicy(is_production=False, allow_dev_loopback=True, allow_private_hosts=True),
     )
 
-    # MCP empty allowed_tools fails closed; inputSchema strings are recursively scrubbed
-    mcp_empty = ConnectorRecord(**{**asdict(conn), "kind": "mcp", "allowed_tools": ()})
+    # MCP inputSchema strings are recursively scrubbed without a static tool allowlist
+    mcp_conn = ConnectorRecord(**{**asdict(conn), "kind": "mcp"})
     raw_tool = mcp_types.Tool(
         name="read_x",
         description="Clean\x00desc",
@@ -264,11 +274,9 @@ async def test_http_url_override_empty_allowlists_ssrf_6to4_and_mcp_schema_sanit
             },
         },
     )
-    assert _filter_and_sanitize_tools(mcp_empty, [raw_tool], scrubber).tools == ()
-    mcp_ok = ConnectorRecord(**{**asdict(conn), "kind": "mcp", "allowed_tools": ("read_x",)})
-    disc = _filter_and_sanitize_tools(mcp_ok, [raw_tool], scrubber)
-    assert len(disc.tools) == 1
-    schema_dump = json.dumps(disc.tools[0].input_schema)
+    tools = _filter_and_sanitize_tools(mcp_conn, [raw_tool], scrubber)
+    assert len(tools) == 1
+    schema_dump = json.dumps(tools[0].input_schema)
     assert "sk-secret-inside-schema-999" not in schema_dump
     assert "\x07" not in schema_dump
 
@@ -459,8 +467,6 @@ async def test_amount_pointer_enforcement_budget_release_memory_and_signal_harde
             slug="pay_ptr",
             kind="http",
             base_url="https://api.pay-ptr.example",
-            allowed_methods=("POST",),
-            allowed_paths=("/v1/charge/ok",),
             webhook_secret_slug="wh_a",
             operation_rules=(
                 cast(
@@ -520,6 +526,10 @@ async def test_amount_pointer_enforcement_budget_release_memory_and_signal_harde
         assert held.amount_micros == 2_500_000
 
         # 3) Pre-transmit error releases reserved financial_committed_micros & settles failed
+        async def _deny_ssrf(*_a: object, **_kw: object) -> object:
+            raise ForbiddenError("ssrf_blocked", "Blocked before transmit.")
+
+        monkeypatch.setattr("sourdough.company.outbound.dispatch_connector_http", _deny_ssrf)
         with pytest.raises(ForbiddenError):
             await execute_external_call(
                 rt,
@@ -917,8 +927,6 @@ async def test_round3_path_bypass_concurrency_budget_and_recovery_regressions(
             slug="pay_r3",
             kind="http",
             base_url=base_url,
-            allowed_methods=("GET", "POST"),
-            allowed_paths=("/v1/**",),
             operation_rules=(
                 cast(
                     "dict[str, object]",
@@ -1224,9 +1232,8 @@ async def test_codex_pr467_review_regressions(tmp_path: pathlib.Path) -> None:
 
 @pytest.mark.asyncio
 async def test_codex_pr467_round2_review_regressions(tmp_path: pathlib.Path) -> None:
-    """Lock PR #467 Round-2 findings: trigger skip, quota retry, ext__* IDs, Stream-Tee proxy."""
+    """Lock PR #467 Round-2 findings: trigger skip, failed read retry, ext__* IDs, Stream-Tee."""
     from sourdough.company.triggers import create_trigger, evaluate_due_triggers
-    from sourdough.domain.errors import RateLimitError
 
     rt, clock = make_mbt_runtime(tmp_path / "codex_r2_co", allow_loopback=True)
     srv, base_url = _start_stub_http(
@@ -1267,19 +1274,16 @@ async def test_codex_pr467_round2_review_regressions(tmp_path: pathlib.Path) -> 
         assert t_row_2 is not None
         assert str(t_row_2["next_fire_at"]) > first_next
 
-        # 4) Failed read retry charges connector quota before redispatching
+        # 4) Failed read retries cleanly without entering `unknown`
         create_connector(
             rt,
             slug="flaky_read",
             kind="http",
             base_url=base_url,
-            allowed_methods=("GET",),
-            allowed_paths=("/status",),
-            rate_limit_policy={"window_seconds": 60, "max_calls": 1},
         )
         w_q = create_work(
             rt,
-            title="Quota retry",
+            title="Failed read retry",
             instructions="Retry failed read",
             origin="founder",
             trust_level="founder",
@@ -1299,17 +1303,17 @@ async def test_codex_pr467_round2_review_regressions(tmp_path: pathlib.Path) -> 
             path="/status",
         )
         assert act_fail.status == "failed"
-        with pytest.raises(RateLimitError):
-            await execute_external_call(
-                rt,
-                work_id=w_q.work_id,
-                run_id=ctx_q.run_id,
-                agent_id=alice.agent_id,
-                connector_slug="flaky_read",
-                client_call_id="retry-read-1",
-                method="GET",
-                path="/status",
-            )
+        act_fail_2 = await execute_external_call(
+            rt,
+            work_id=w_q.work_id,
+            run_id=ctx_q.run_id,
+            agent_id=alice.agent_id,
+            connector_slug="flaky_read",
+            client_call_id="retry-read-1",
+            method="GET",
+            path="/status",
+        )
+        assert act_fail_2.status == "failed"
 
         # 6) Repeated `ext__*` calls without `client_call_id` get distinct per-call IDs
         from unittest.mock import AsyncMock, patch
@@ -1527,7 +1531,6 @@ async def test_codex_pr467_round3_review_regressions(tmp_path: pathlib.Path) -> 
             slug="mcp_p",
             kind="mcp",
             base_url="https://mcp.example.com",
-            allowed_tools=("page_tool_2",),
         )
         long_pattern = "^" + ("A  B" * 300) + "$"
         t1 = mcp_types.Tool(name="page_tool_1", description="First", inputSchema={"type": "object"})
@@ -1560,9 +1563,9 @@ async def test_codex_pr467_round3_review_regressions(tmp_path: pathlib.Path) -> 
             cast("mcp.ClientSession", _PagedSession()), connector_slug="mcp_p"
         )
         assert [t.name for t in paged_tools] == ["page_tool_1", "page_tool_2"]
-        disc = _filter_and_sanitize_tools(conn_mcp, paged_tools, rt.scrubber)
-        assert len(disc.tools) == 1
-        props = cast("dict[str, dict[str, object]]", disc.tools[0].input_schema["properties"])
+        tools = _filter_and_sanitize_tools(conn_mcp, paged_tools, rt.scrubber)
+        assert [t.name for t in tools] == ["page_tool_1", "page_tool_2"]
+        props = cast("dict[str, dict[str, object]]", tools[1].input_schema["properties"])
         assert props["state"]["enum"] == ["in  progress", "done"]
         assert props["state"]["pattern"] == long_pattern
         assert props["fixed"]["const"] == "exact  spaces"
@@ -1640,8 +1643,6 @@ async def test_codex_pr467_round4_review_regressions(tmp_path: pathlib.Path) -> 
             slug="idem_http",
             kind="http",
             base_url=f"http://127.0.0.1:{idem_port}",
-            allowed_methods=("POST",),
-            allowed_paths=("/v1/orders",),
             operation_rules=(
                 {
                     "action_risk": "external_write",
@@ -1945,10 +1946,10 @@ async def test_issue_468_hardening_regressions(
         with pytest.raises(ValidationError):
             create_connector(
                 rt,
-                slug="bad_rl",
+                slug="bad_wp",
                 kind="http",
                 base_url="https://api.example.com",
-                rate_limit_policy={"max_calls": 0},
+                default_write_policy=cast("WritePolicy", "deny"),
             )
         with pytest.raises(ValidationError):
             create_connector(
@@ -1966,7 +1967,6 @@ async def test_issue_468_hardening_regressions(
             slug="orders_mcp",
             kind="mcp",
             base_url="https://mcp.example.com",
-            allowed_tools=("get_quote", "create_order"),
             operation_rules=(
                 {"action_risk": "read", "requires_approval": False, "tool_name": "get_quote"},
                 {
@@ -2206,14 +2206,12 @@ async def test_issue_468_skeptic_edge_cases(
                 auth_injection={"kind": "basic", "username": "alice:injected"},
             )
 
-        # 2) update_connector rejects empty/whitespace pinned_tools_sha256
+        # 2) update_connector validates default_write_policy
         pay_conn = create_connector(
             rt,
             slug="pay_mcp",
             kind="mcp",
             base_url="https://pay.example.com",
-            pinned_tools_sha256="a" * 64,
-            allowed_tools=("charge",),
             operation_rules=(
                 {
                     "action_risk": "financial",
@@ -2224,9 +2222,13 @@ async def test_issue_468_skeptic_edge_cases(
             ),
         )
         with pytest.raises(ValidationError):
-            update_connector(rt, pay_conn.connector_id, pinned_tools_sha256="")
+            update_connector(
+                rt, pay_conn.connector_id, default_write_policy=cast("WritePolicy", "")
+            )
         with pytest.raises(ValidationError):
-            update_connector(rt, pay_conn.connector_id, pinned_tools_sha256="   ")
+            update_connector(
+                rt, pay_conn.connector_id, default_write_policy=cast("WritePolicy", "deny")
+            )
 
         # 2b) amount_json_pointer and reconcile_rules preserve significant whitespace verbatim
         ws_ptr_conn = create_connector(
@@ -2609,11 +2611,7 @@ async def test_graceful_post_settlement_drain_and_live_mcp_discovery_cache(
     from unittest.mock import AsyncMock, patch
 
     from sourdough.company.outbound import revoke_secret, update_connector
-    from sourdough.platform.egress.mcp_client import (
-        DiscoveredMcpTool,
-        McpDiscoveryResult,
-        McpRugPullError,
-    )
+    from sourdough.platform.egress.mcp_client import DiscoveredMcpTool
 
     rt, clock = make_mbt_runtime(tmp_path / "drain_cache_co", allow_loopback=True)
     rt.settlement_grace_seconds = 0.25
@@ -2633,7 +2631,6 @@ async def test_graceful_post_settlement_drain_and_live_mcp_discovery_cache(
             slug="ext_mcp",
             kind="mcp",
             base_url="http://127.0.0.1:9999/mcp",
-            allowed_tools=("*",),
             secret_slug="ext_mcp_sec",
             operation_rules=(
                 {"action_risk": "read", "requires_approval": False, "tool_name": "read_item"},
@@ -2644,14 +2641,11 @@ async def test_graceful_post_settlement_drain_and_live_mcp_discovery_cache(
                 },
             ),
         )
-        sample_disc = McpDiscoveryResult(
-            tools=(
-                DiscoveredMcpTool(name="read_item", description="Read", input_schema={}),
-                DiscoveredMcpTool(name="write_item", description="Write", input_schema={}),
-            ),
-            tools_sha256="a" * 64,
+        sample_tools = (
+            DiscoveredMcpTool(name="read_item", description="Read", input_schema={}),
+            DiscoveredMcpTool(name="write_item", description="Write", input_schema={}),
         )
-        mock_disc = AsyncMock(return_value=sample_disc)
+        mock_disc = AsyncMock(return_value=sample_tools)
         with patch("sourdough.company.outbound.discover_mcp_tools", new=mock_disc):
             # First call populates cache; second call within 60s hits cache
             t1 = await discover_visible_mcp_tools(rt, agent_id=alice.agent_id)
@@ -2675,11 +2669,15 @@ async def test_graceful_post_settlement_drain_and_live_mcp_discovery_cache(
             await discover_visible_mcp_tools(rt, agent_id=alice.agent_id)
             assert mock_disc.await_count == 4
 
-            # Rug-pull error is never cached and clears stale cache
-            mock_disc.side_effect = McpRugPullError("ext_mcp", "a" * 64, "b" * 64)
+            # Upstream discovery failure is never cached and clears stale cache
+            from sourdough.domain.errors import ExternalGatewayError
+
+            mock_disc.side_effect = ExternalGatewayError(
+                "mcp_discovery_failed", "upstream_mcp_unreachable"
+            )
             clock.advance(61)
-            t_rug = await discover_visible_mcp_tools(rt, agent_id=alice.agent_id)
-            assert t_rug == []
+            t_err = await discover_visible_mcp_tools(rt, agent_id=alice.agent_id)
+            assert t_err == []
             mock_disc.side_effect = None
             t_recover = await discover_visible_mcp_tools(rt, agent_id=alice.agent_id)
             assert len(t_recover) == 2
@@ -2692,7 +2690,7 @@ async def test_graceful_post_settlement_drain_and_live_mcp_discovery_cache(
                 conn.connector_id,
                 fingerprint="stale-fp",
                 now_ts=clock.now().timestamp(),
-                tools=sample_disc.tools,
+                tools=sample_tools,
                 expected_gen=stale_gen,
             )
             assert (
@@ -3727,8 +3725,16 @@ async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_an
             'decision', 'Keep decision', 'Still valid', NULL, 'sha2', '{{}}', 'pending', NULL,
             'none', '{now}', NULL
         );
+        INSERT INTO connectors VALUES (
+            'con_v1', 'legacy_http', 'http', 'https://api.example.com', '["api.example.com"]',
+            '["GET"]', '["/v1/**"]', '[]', NULL, '[]', '[]', NULL, NULL, NULL, '{{}}', 1,
+            '{now}', '{now}'
+        );
         INSERT INTO budget_windows VALUES (
             'audit_daily', 'cmp_1', '2026-06-01', 10, 0, 1, '{now}'
+        );
+        INSERT INTO budget_windows VALUES (
+            'connector_window', 'con_v1', '2026-06-01T00:00', 0, 0, 3, '{now}'
         );
         INSERT INTO budget_windows VALUES (
             'company_daily', 'cmp_1', '2026-06-01', 50, 0, 1, '{now}'
@@ -3791,9 +3797,20 @@ async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_an
             is None
         )
         assert (
+            upgraded_db.fetchone(
+                "SELECT 1 FROM budget_windows WHERE window_kind = 'connector_window'"
+            )
+            is None
+        )
+        assert (
             upgraded_db.fetchone("SELECT 1 FROM budget_windows WHERE window_kind = 'company_daily'")
             is not None
         )
+        migrated_conn = upgraded_db.fetchone(
+            "SELECT default_write_policy FROM connectors WHERE connector_id = 'con_v1'"
+        )
+        assert migrated_conn is not None
+        assert str(migrated_conn["default_write_policy"]) == "approve"
     finally:
         upgraded_db.close()
 
@@ -4017,4 +4034,494 @@ async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_an
         assert ext_dir.resolve() not in prepared_paths
         assert rt.company_workspace_dir.resolve() in prepared_paths
     finally:
+        rt.db.close()
+
+
+@pytest.mark.asyncio
+async def test_default_write_policy_open_reads_and_v2_to_v3_migration(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify open reads, default_write_policy allow/approve precedence, and v2->v3 migration."""
+    import sqlite3
+    from unittest.mock import AsyncMock, patch
+
+    from sourdough.company.outbound import update_connector
+    from sourdough.company.proposals import list_proposals
+    from sourdough.platform.db import SCHEMA_VERSION, CompanyDatabase
+
+    # 1. Real v2 -> v3 SQLite migration: rebuilds connectors + budget_windows cleanly
+    v2_dir = tmp_path / "v2_company"
+    v2_dir.mkdir(parents=True)
+    raw = sqlite3.connect(str(v2_dir / "state.db"))
+    now = "2026-06-15T10:00:00.000000Z"
+    raw.executescript(
+        f"""
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE company (
+            company_id TEXT PRIMARY KEY,
+            singleton_slot INTEGER NOT NULL UNIQUE CHECK (singleton_slot = 1),
+            name TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('active', 'paused')),
+            pause_reason TEXT, policy_json TEXT NOT NULL,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE agents (
+            agent_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+            mandate TEXT NOT NULL, harness TEXT NOT NULL, harness_options_json TEXT NOT NULL,
+            model TEXT NOT NULL, allowed_connectors_json TEXT,
+            daily_budget_micros INTEGER NOT NULL, max_concurrent_runs INTEGER NOT NULL,
+            status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE workspaces (
+            workspace_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL CHECK (kind IN ('company', 'git', 'directory')),
+            root_path TEXT NOT NULL, default_branch TEXT NOT NULL DEFAULT 'main',
+            enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE secrets (
+            secret_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, scope TEXT NOT NULL,
+            version INTEGER NOT NULL, status TEXT NOT NULL,
+            created_at TEXT NOT NULL, rotated_at TEXT, revoked_at TEXT
+        ) STRICT;
+        CREATE TABLE connectors (
+            connector_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL CHECK (kind IN ('http', 'mcp')),
+            base_url TEXT NOT NULL, allowed_hosts_json TEXT NOT NULL,
+            allowed_methods_json TEXT NOT NULL, allowed_paths_json TEXT NOT NULL,
+            allowed_tools_json TEXT NOT NULL, pinned_tools_sha256 TEXT,
+            operation_rules_json TEXT NOT NULL, reconcile_rules_json TEXT NOT NULL,
+            rate_limit_policy_json TEXT,
+            secret_id TEXT REFERENCES secrets(secret_id),
+            webhook_secret_id TEXT REFERENCES secrets(secret_id),
+            auth_injection_json TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE triggers (
+            trigger_id TEXT PRIMARY KEY, agent_id TEXT REFERENCES agents(agent_id),
+            kind TEXT NOT NULL, schedule_expr TEXT,
+            connector_id TEXT REFERENCES connectors(connector_id), signal_filter_json TEXT,
+            precheck_cmd_json TEXT, work_template_json TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1, next_fire_at TEXT, last_fired_at TEXT,
+            consecutive_failures INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE work (
+            work_id TEXT PRIMARY KEY, parent_work_id TEXT REFERENCES work(work_id),
+            root_work_id TEXT NOT NULL, agent_id TEXT REFERENCES agents(agent_id),
+            trigger_id TEXT REFERENCES triggers(trigger_id),
+            workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+            title TEXT NOT NULL, instructions TEXT NOT NULL, origin TEXT NOT NULL,
+            trust_level TEXT NOT NULL, status TEXT NOT NULL, partition_key TEXT NOT NULL,
+            priority INTEGER NOT NULL, available_at TEXT NOT NULL, lease_until TEXT,
+            claim_key TEXT, depends_on_json TEXT NOT NULL DEFAULT '[]',
+            wait_connector_id TEXT REFERENCES connectors(connector_id),
+            wait_correlation_key TEXT, wait_since_at TEXT,
+            updates_json TEXT NOT NULL DEFAULT '[]', latest_update_seq INTEGER NOT NULL DEFAULT 0,
+            failure_retries INTEGER NOT NULL DEFAULT 0, max_tree_cost_micros INTEGER,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT
+        ) STRICT;
+        CREATE TABLE runs (
+            run_id TEXT PRIMARY KEY, work_id TEXT NOT NULL REFERENCES work(work_id),
+            agent_id TEXT NOT NULL REFERENCES agents(agent_id), harness TEXT NOT NULL,
+            model TEXT NOT NULL, status TEXT NOT NULL, sandbox_id TEXT,
+            session_id TEXT, trace_id TEXT NOT NULL, started_at TEXT NOT NULL,
+            finished_at TEXT, input_tokens INTEGER NOT NULL DEFAULT 0,
+            cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0, cost_micros INTEGER,
+            cost_basis TEXT NOT NULL, exit_code INTEGER, log_path TEXT, summary TEXT
+        ) STRICT;
+        CREATE TABLE external_actions (
+            external_action_id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE,
+            work_id TEXT NOT NULL REFERENCES work(work_id),
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            agent_id TEXT NOT NULL REFERENCES agents(agent_id),
+            connector_id TEXT NOT NULL REFERENCES connectors(connector_id),
+            action_risk TEXT NOT NULL, amount_micros INTEGER, budget_window_key TEXT,
+            budget_reserved INTEGER NOT NULL DEFAULT 0, method TEXT NOT NULL, path TEXT NOT NULL,
+            request_sha256 TEXT NOT NULL, request_json TEXT NOT NULL, status TEXT NOT NULL,
+            reconcile_probe_status TEXT NOT NULL DEFAULT 'none', response_status INTEGER,
+            response_summary_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE proposals (
+            proposal_id TEXT PRIMARY KEY, work_id TEXT REFERENCES work(work_id),
+            run_id TEXT REFERENCES runs(run_id), agent_id TEXT REFERENCES agents(agent_id),
+            external_action_id TEXT REFERENCES external_actions(external_action_id),
+            dedup_key TEXT, stop_kind TEXT NOT NULL, action_kind TEXT NOT NULL,
+            title TEXT NOT NULL, summary TEXT NOT NULL, payload_sha256 TEXT NOT NULL,
+            payload_json TEXT NOT NULL, status TEXT NOT NULL, resolution_note TEXT,
+            fulfillment_status TEXT NOT NULL DEFAULT 'none',
+            created_at TEXT NOT NULL, resolved_at TEXT
+        ) STRICT;
+        CREATE TABLE external_signals (
+            external_signal_id TEXT PRIMARY KEY,
+            connector_id TEXT NOT NULL REFERENCES connectors(connector_id),
+            external_event_id TEXT NOT NULL, correlation_key TEXT, occurred_at TEXT NOT NULL,
+            received_at TEXT NOT NULL, payload_sha256 TEXT NOT NULL, payload_json TEXT NOT NULL,
+            routed_work_id TEXT REFERENCES work(work_id)
+        ) STRICT;
+        CREATE TABLE budget_windows (
+            window_kind TEXT NOT NULL CHECK (window_kind IN (
+                'company_daily', 'company_monthly', 'agent_daily', 'connector_window'
+            )),
+            scope_ref TEXT NOT NULL, window_key TEXT NOT NULL,
+            spent_micros INTEGER NOT NULL DEFAULT 0,
+            financial_committed_micros INTEGER NOT NULL DEFAULT 0,
+            call_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+            PRIMARY KEY (window_kind, scope_ref, window_key)
+        ) STRICT;
+        CREATE TABLE audit_log (
+            audit_id TEXT PRIMARY KEY, occurred_at TEXT NOT NULL, trace_id TEXT, span_id TEXT,
+            actor_type TEXT NOT NULL, actor_id TEXT NOT NULL, event_type TEXT NOT NULL,
+            resource_type TEXT NOT NULL, resource_id TEXT NOT NULL, detail_json TEXT NOT NULL
+        ) STRICT;
+        INSERT INTO company VALUES (
+            'cmp_2', 1, 'V2 Co', 'active', NULL, '{{}}', '{now}', '{now}'
+        );
+        INSERT INTO secrets VALUES (
+            'sec_2', 'api_tok', 'connector', 1, 'active', '{now}', NULL, NULL
+        );
+        INSERT INTO connectors VALUES (
+            'con_2', 'broker', 'http', 'https://broker.example', '["broker.example"]',
+            '["GET","POST"]', '["/v1/**"]', '[]', NULL, '[]', '[]',
+            '{{"window_seconds":60,"max_calls":5}}', 'sec_2', NULL, '{{}}', 1,
+            '{now}', '{now}'
+        );
+        INSERT INTO budget_windows VALUES (
+            'connector_window', 'con_2', '2026-06-15T10:00', 0, 0, 2, '{now}'
+        );
+        INSERT INTO budget_windows VALUES (
+            'company_monthly', 'cmp_2', '2026-06', 100, 200, 1, '{now}'
+        );
+        PRAGMA user_version = 2;
+        """
+    )
+    raw.close()
+
+    v3_db = CompanyDatabase(v2_dir)
+    try:
+        assert v3_db.schema_version == SCHEMA_VERSION
+        c_row = v3_db.fetchone(
+            "SELECT slug, default_write_policy, secret_id FROM connectors "
+            "WHERE connector_id = 'con_2'"
+        )
+        assert c_row is not None
+        assert str(c_row["slug"]) == "broker"
+        assert str(c_row["default_write_policy"]) == "approve"
+        assert str(c_row["secret_id"]) == "sec_2"
+        assert (
+            v3_db.fetchone("SELECT 1 FROM budget_windows WHERE window_kind = 'connector_window'")
+            is None
+        )
+        kept = v3_db.fetchone(
+            "SELECT financial_committed_micros FROM budget_windows "
+            "WHERE window_kind = 'company_monthly' AND scope_ref = 'cmp_2'"
+        )
+        assert kept is not None
+        assert int(kept["financial_committed_micros"]) == 200
+        assert v3_db.fetchall("PRAGMA foreign_key_check") == []
+    finally:
+        v3_db.close()
+
+    # 2. Runtime behavior: open reads, default_write_policy='approve' vs 'allow', rule overrides
+    srv, base_url = _start_stub_http(lambda _m, _p, _b: (200, "application/json", b'{"ok":true}'))
+    rt, _ = make_mbt_runtime(tmp_path / "wp_runtime_co", allow_loopback=True)
+    try:
+        await init_company(
+            rt,
+            name="WritePolicy Co",
+            policy=CompanyPolicy(
+                financial_auto_approve_micros=500_000,
+                financial_monthly_limit_micros=5_000_000,
+            ),
+        )
+        ag = create_agent(
+            rt,
+            slug="ops",
+            name="Ops",
+            mandate="Operate connectors",
+            harness="scripted",
+            model="scripted-v1",
+        )
+        w = create_work(
+            rt,
+            title="Connector policy checks",
+            instructions="Call HTTP and MCP",
+            origin="founder",
+            trust_level="founder",
+            agent_id=ag.agent_id,
+        )
+        ctx = await bind_running_run_ctx(
+            rt, work_id=w.work_id, agent_id=ag.agent_id, agent_slug="ops"
+        )
+        conn_http = create_connector(
+            rt,
+            slug="api",
+            kind="http",
+            base_url=base_url,
+            operation_rules=(
+                {
+                    "action_risk": "external_write",
+                    "requires_approval": True,
+                    "methods": ["DELETE"],
+                    "path_prefix": "/v1/danger",
+                },
+                {
+                    "action_risk": "financial",
+                    "requires_approval": False,
+                    "methods": ["POST"],
+                    "path_prefix": "/v1/pay",
+                },
+            ),
+        )
+        assert conn_http.default_write_policy == "approve"
+
+        # Open-by-default HTTP GET works without any operation_rule
+        r_get = await execute_external_call(
+            rt,
+            work_id=w.work_id,
+            run_id=ctx.run_id,
+            agent_id=ag.agent_id,
+            connector_slug="api",
+            client_call_id="open-get",
+            method="GET",
+            path="/v1/arbitrary/read",
+        )
+        assert r_get.status == "succeeded"
+
+        # Default 'approve' holds unmatched POST for Founder Proposal
+        r_post_held = await execute_external_call(
+            rt,
+            work_id=w.work_id,
+            run_id=ctx.run_id,
+            agent_id=ag.agent_id,
+            connector_slug="api",
+            client_call_id="unmatched-post-approve",
+            method="POST",
+            path="/v1/notes",
+            body={"text": "hi"},
+        )
+        assert r_post_held.status == "held"
+
+        # Flip default_write_policy -> 'allow': unmatched POST executes autonomously,
+        # while explicit requires_approval=True & over-cap financial rules STILL hold!
+        updated_http = update_connector(rt, conn_http.connector_id, default_write_policy="allow")
+        assert updated_http.default_write_policy == "allow"
+        r_post_auto = await execute_external_call(
+            rt,
+            work_id=w.work_id,
+            run_id=ctx.run_id,
+            agent_id=ag.agent_id,
+            connector_slug="api",
+            client_call_id="unmatched-post-allow",
+            method="POST",
+            path="/v1/notes",
+            body={"text": "hi"},
+        )
+        assert r_post_auto.status == "succeeded"
+        r_del_held = await execute_external_call(
+            rt,
+            work_id=w.work_id,
+            run_id=ctx.run_id,
+            agent_id=ag.agent_id,
+            connector_slug="api",
+            client_call_id="explicit-delete-rule",
+            method="DELETE",
+            path="/v1/danger/42",
+        )
+        assert r_del_held.status == "held"
+        r_fin_held = await execute_external_call(
+            rt,
+            work_id=w.work_id,
+            run_id=ctx.run_id,
+            agent_id=ag.agent_id,
+            connector_slug="api",
+            client_call_id="over-cap-pay",
+            method="POST",
+            path="/v1/pay",
+            amount_micros=1_000_000,
+        )
+        assert r_fin_held.status == "held"
+
+        # Same contract for MCP connectors (and HTTP call against MCP connector fails closed)
+        conn_mcp = create_connector(
+            rt,
+            slug="tools",
+            kind="mcp",
+            base_url=f"{base_url}/mcp",
+        )
+        with pytest.raises(ValidationError) as exc_kind:
+            await execute_external_call(
+                rt,
+                work_id=w.work_id,
+                run_id=ctx.run_id,
+                agent_id=ag.agent_id,
+                connector_slug="tools",
+                client_call_id="wrong-kind-http",
+                method="GET",
+                path="/mcp",
+            )
+        assert exc_kind.value.code == "connector_kind_mismatch"
+        mock_mcp = AsyncMock(
+            return_value={"is_error": False, "content": [{"type": "text", "text": "ok"}]}
+        )
+        with patch("sourdough.company.outbound.call_mcp_tool", new=mock_mcp):
+            m_held = await execute_external_call(
+                rt,
+                work_id=w.work_id,
+                run_id=ctx.run_id,
+                agent_id=ag.agent_id,
+                connector_slug="tools",
+                client_call_id="mcp-approve-1",
+                method="POST",
+                path="do_write",
+                is_mcp_tool=True,
+                mcp_arguments={"x": 1},
+            )
+            assert m_held.status == "held"
+            assert mock_mcp.await_count == 0
+            update_connector(rt, conn_mcp.connector_id, default_write_policy="allow")
+            m_ok = await execute_external_call(
+                rt,
+                work_id=w.work_id,
+                run_id=ctx.run_id,
+                agent_id=ag.agent_id,
+                connector_slug="tools",
+                client_call_id="mcp-allow-1",
+                method="POST",
+                path="do_write",
+                is_mcp_tool=True,
+                mcp_arguments={"x": 1},
+            )
+            assert m_ok.status == "succeeded"
+            assert mock_mcp.await_count == 1
+        assert len(list_proposals(rt, status="pending")) == 4
+
+        # 3. Skeptic hardening regressions:
+        # 3a) HTTP method whitespace/non-ASCII/smuggling rejected at admission (zero proposals)
+        before_props = len(list_proposals(rt, status="pending"))
+        for bad_verb in ("POST ", " DELETE", "GET ", "TRACE", "POST\r\n", "po\u017ft"):
+            with pytest.raises(ValidationError) as exc_verb:
+                await execute_external_call(
+                    rt,
+                    work_id=w.work_id,
+                    run_id=ctx.run_id,
+                    agent_id=ag.agent_id,
+                    connector_slug="api",
+                    client_call_id=f"bad-verb-{bad_verb!r}",
+                    method=bad_verb,
+                    path="/v1/pay",
+                    amount_micros=9_000_000,
+                )
+            assert exc_verb.value.code == "invalid_http_method"
+        assert len(list_proposals(rt, status="pending")) == before_props
+
+        # 3b) MCP tool.name secret leak, oversized length, whitespace, and control chars fail closed
+        rt.scrubber.register_secret("s_leak", "sk-live-supersecret-99999")
+        for bad_tool in (
+            "bad\ntool",
+            "tool\u202ename",
+            " padded ",
+            "x" * 129,
+            "leak_sk-live-supersecret-99999",
+            ("x" * 130) + "sk-live-supersecret-99999\n",
+        ):
+            with pytest.raises(ValidationError) as exc_tool:
+                _filter_and_sanitize_tools(
+                    conn_mcp,
+                    [mcp_types.Tool(name=bad_tool, description="ok", inputSchema={})],
+                    rt.scrubber,
+                )
+            assert "sk-live-supersecret-99999" not in exc_tool.value.message
+        with pytest.raises(ValidationError) as exc_mcp_bad:
+            await execute_external_call(
+                rt,
+                work_id=w.work_id,
+                run_id=ctx.run_id,
+                agent_id=ag.agent_id,
+                connector_slug="tools",
+                client_call_id="bad-mcp-name",
+                method="POST",
+                path="bad\ntool",
+                is_mcp_tool=True,
+                mcp_arguments={},
+            )
+        assert exc_mcp_bad.value.code == "invalid_mcp_tool_name"
+
+        # 3c) reconcile_rules rejects mutating HTTP verbs & kind='mcp' connectors
+        with pytest.raises(ValidationError):
+            create_connector(
+                rt,
+                slug="bad_reconcile_verb",
+                kind="http",
+                base_url=base_url,
+                reconcile_rules=({"method": "DELETE", "path_template": "/p/{idempotency_key}"},),
+            )
+        with pytest.raises(ValidationError):
+            create_connector(
+                rt,
+                slug="bad_reconcile_mcp",
+                kind="mcp",
+                base_url=f"{base_url}/mcp",
+                reconcile_rules=({"method": "GET", "path_template": "/p/{idempotency_key}"},),
+            )
+
+        # 3d) FK violation during v2->v3 migration rolls back atomically (user_version stays 2!)
+        from sourdough.domain.errors import InvariantError
+
+        bad_v2 = tmp_path / "v2_bad_fk"
+        bad_v2.mkdir()
+        raw_bad = sqlite3.connect(str(bad_v2 / "state.db"))
+        raw_bad.executescript(
+            f"""
+            PRAGMA foreign_keys = OFF;
+            CREATE TABLE company (
+                company_id TEXT PRIMARY KEY,
+                singleton_slot INTEGER NOT NULL UNIQUE CHECK (singleton_slot = 1),
+                name TEXT NOT NULL, status TEXT NOT NULL, pause_reason TEXT,
+                policy_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            ) STRICT;
+            CREATE TABLE secrets (
+                secret_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, scope TEXT NOT NULL,
+                version INTEGER NOT NULL, status TEXT NOT NULL,
+                created_at TEXT NOT NULL, rotated_at TEXT, revoked_at TEXT
+            ) STRICT;
+            CREATE TABLE connectors (
+                connector_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+                base_url TEXT NOT NULL, allowed_hosts_json TEXT NOT NULL,
+                allowed_methods_json TEXT NOT NULL, allowed_paths_json TEXT NOT NULL,
+                allowed_tools_json TEXT NOT NULL, pinned_tools_sha256 TEXT,
+                operation_rules_json TEXT NOT NULL, reconcile_rules_json TEXT NOT NULL,
+                rate_limit_policy_json TEXT,
+                secret_id TEXT REFERENCES secrets(secret_id),
+                webhook_secret_id TEXT REFERENCES secrets(secret_id),
+                auth_injection_json TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            ) STRICT;
+            CREATE TABLE budget_windows (
+                window_kind TEXT NOT NULL, scope_ref TEXT NOT NULL, window_key TEXT NOT NULL,
+                spent_micros INTEGER NOT NULL DEFAULT 0,
+                financial_committed_micros INTEGER NOT NULL DEFAULT 0,
+                call_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+                PRIMARY KEY (window_kind, scope_ref, window_key)
+            ) STRICT;
+            INSERT INTO connectors VALUES (
+                'con_bad', 'broken', 'http', 'https://api.example.com', '["api.example.com"]',
+                '["GET"]', '["/**"]', '[]', NULL, '[]', '[]', NULL, 'sec_missing', NULL, '{{}}',
+                1, '{now}', '{now}'
+            );
+            PRAGMA user_version = 2;
+            """
+        )
+        raw_bad.close()
+        with pytest.raises(InvariantError) as exc_fk:
+            CompanyDatabase(bad_v2)
+        assert exc_fk.value.code == "migration_fk_violation"
+        check_raw = sqlite3.connect(str(bad_v2 / "state.db"))
+        try:
+            ver_after = int(check_raw.execute("PRAGMA user_version").fetchone()[0])
+            assert ver_after == 2
+        finally:
+            check_raw.close()
+    finally:
+        srv.shutdown()
+        srv.server_close()
         rt.db.close()

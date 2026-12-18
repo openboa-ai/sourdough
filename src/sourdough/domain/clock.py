@@ -81,12 +81,3 @@ def utc_month_key(value: dt.datetime) -> str:
 def utc_hour_key(value: dt.datetime) -> str:
     """Return canonical `YYYY-MM-DDTHH` UTC hour bucket."""
     return ensure_utc(value).strftime("%Y-%m-%dT%H")
-
-
-def utc_window_key(value: dt.datetime, window_seconds: int) -> str:
-    """Return deterministic epoch-aligned window bucket key for `window_seconds`."""
-    if window_seconds <= 0:
-        raise ValueError("window_seconds must be positive.")
-    epoch_sec = int(ensure_utc(value).timestamp())
-    bucket_start = (epoch_sec // window_seconds) * window_seconds
-    return f"w{window_seconds}:{bucket_start}"

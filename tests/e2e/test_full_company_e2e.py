@@ -133,8 +133,6 @@ async def test_full_company_live_e2e_dual_plane_mcp_wait_proposal_undo_and_resta
                         "slug": "crm",
                         "kind": "http",
                         "base_url": ext_url,
-                        "allowed_methods": ["GET"],
-                        "allowed_paths": ["/v1/**"],
                         "operation_rules": [
                             asdict(
                                 OperationRule(

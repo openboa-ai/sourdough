@@ -9,7 +9,7 @@ from hypothesis import settings
 from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
 
-from sourdough.domain.clock import FakeClock, format_utc, parse_utc, utc_window_key
+from sourdough.domain.clock import FakeClock, format_utc, parse_utc
 from sourdough.domain.errors import ForbiddenError, ValidationError
 from sourdough.domain.ids import (
     ENTITY_PREFIXES,
@@ -22,7 +22,6 @@ from sourdough.domain.ids import (
 from sourdough.domain.policy import (
     check_origin_trust_invariant,
     classify_external_operation,
-    compute_mcp_tools_sha256,
     compute_presence,
     evaluate_financial_stop,
     is_connector_allowed_for_agent,
@@ -109,13 +108,13 @@ def test_all_12_entity_ids_and_traces() -> None:
     assert len(new_span_id()) == 16
 
 
-def test_clock_roundtrip_and_window_keys() -> None:
+def test_clock_roundtrip() -> None:
     clock = FakeClock()
     t0 = format_utc(clock.now())
     assert len(t0) == 27
     assert parse_utc(t0) == clock.now()
     clock.advance(90)
-    assert utc_window_key(clock.now(), 60) != utc_window_key(parse_utc(t0), 60)
+    assert parse_utc(format_utc(clock.now())) > parse_utc(t0)
 
 
 def test_policy_invariants_and_mcp_security() -> None:
@@ -134,28 +133,42 @@ def test_policy_invariants_and_mcp_security() -> None:
     assert not is_connector_allowed_for_agent("mail", ())
     assert is_connector_allowed_for_agent("mail", ("mail",))
 
-    # MCP Tool Poisoning sanitization & Rug-Pull pinning
+    # MCP Tool Poisoning sanitization
     poisoned = "Read file\x00\u202e\x07   safely\n\tnow"
     assert sanitize_tool_description(poisoned) == "Read file safely now"
-    h1 = compute_mcp_tools_sha256(
-        [{"name": "t1", "description": "safe", "inputSchema": {"type": "object"}}]
-    )
-    h2 = compute_mcp_tools_sha256(
-        [{"name": "t1", "description": "mutated", "inputSchema": {"type": "object"}}]
-    )
-    assert h1 != h2
 
-    # Unclassified mutating calls fail closed to external_write + approval
+    # Unclassified HTTP reads are open-by-default; unclassified writes respect default_write_policy
+    assert classify_external_operation("GET", "/status", (), is_mcp=False) == ("read", False)
+    assert classify_external_operation("HEAD", "/status", (), is_mcp=False) == ("read", False)
+    assert classify_external_operation("OPTIONS", "/status", (), is_mcp=False) == ("read", False)
     assert classify_external_operation("POST", "/orders", (), is_mcp=False) == (
         "external_write",
         True,
     )
-    assert classify_external_operation("GET", "/status", (), is_mcp=False) == ("read", False)
-    rules = (OperationRule(action_risk="financial", methods=("POST",), path_prefix="/pay"),)
-    assert classify_external_operation("POST", "/pay/1", rules, is_mcp=False) == (
-        "financial",
-        False,
+    assert classify_external_operation(
+        "POST", "/orders", (), is_mcp=False, default_write_policy="allow"
+    ) == ("external_write", False)
+    assert classify_external_operation(
+        "POST", "create_order", (), is_mcp=True, default_write_policy="approve"
+    ) == ("external_write", True)
+    assert classify_external_operation(
+        "POST", "create_order", (), is_mcp=True, default_write_policy="allow"
+    ) == ("external_write", False)
+    rules = (
+        OperationRule(action_risk="financial", methods=("POST",), path_prefix="/pay"),
+        OperationRule(
+            action_risk="external_write",
+            requires_approval=True,
+            methods=("DELETE",),
+            path_prefix="/account",
+        ),
     )
+    assert classify_external_operation(
+        "POST", "/pay/1", rules, is_mcp=False, default_write_policy="approve"
+    ) == ("financial", False)
+    assert classify_external_operation(
+        "DELETE", "/account/1", rules, is_mcp=False, default_write_policy="allow"
+    ) == ("external_write", True)
     assert (
         evaluate_financial_stop(
             action_risk="financial",

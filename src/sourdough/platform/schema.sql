@@ -1,5 +1,5 @@
 -- Authoritative 13-table STRICT SQLite 3.45+ WAL schema for Sourdough Sovereign Node.
--- Schema version: PRAGMA user_version = 2.
+-- Schema version: PRAGMA user_version = 3.
 
 -- =============================================================================
 -- 1. Organization, Work & Workspaces (6 Tables)
@@ -178,13 +178,11 @@ CREATE TABLE IF NOT EXISTS connectors (
     kind TEXT NOT NULL CHECK (kind IN ('http', 'mcp')),
     base_url TEXT NOT NULL CHECK (length(trim(base_url)) > 0),
     allowed_hosts_json TEXT NOT NULL DEFAULT '[]',
-    allowed_methods_json TEXT NOT NULL DEFAULT '[]',
-    allowed_paths_json TEXT NOT NULL DEFAULT '[]',
-    allowed_tools_json TEXT NOT NULL DEFAULT '[]',
-    pinned_tools_sha256 TEXT,
+    default_write_policy TEXT NOT NULL DEFAULT 'approve' CHECK (
+        default_write_policy IN ('allow', 'approve')
+    ),
     operation_rules_json TEXT NOT NULL DEFAULT '[]',
     reconcile_rules_json TEXT NOT NULL DEFAULT '[]',
-    rate_limit_policy_json TEXT,
     secret_id TEXT REFERENCES secrets(secret_id),
     webhook_secret_id TEXT REFERENCES secrets(secret_id),
     auth_injection_json TEXT,
@@ -280,9 +278,7 @@ CREATE INDEX IF NOT EXISTS idx_external_signals_corr
 
 CREATE TABLE IF NOT EXISTS budget_windows (
     window_kind TEXT NOT NULL CHECK (
-        window_kind IN (
-            'company_daily', 'company_monthly', 'agent_daily', 'connector_window'
-        )
+        window_kind IN ('company_daily', 'company_monthly', 'agent_daily')
     ),
     scope_ref TEXT NOT NULL,
     window_key TEXT NOT NULL,

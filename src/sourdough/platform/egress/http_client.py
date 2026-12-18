@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Final
 import httpx
 
 from sourdough.domain.errors import ExternalGatewayError, ForbiddenError, ValidationError
-from sourdough.domain.policy import matches_path_glob, normalize_http_connector_path
+from sourdough.domain.policy import normalize_http_connector_path, normalize_http_method
 from sourdough.platform.egress.ssrf import SsrfPolicy, build_pinned_async_client
 
 if TYPE_CHECKING:
@@ -57,26 +57,9 @@ def build_auth_headers(
     raise ValidationError("invalid_auth_injection", f"Unsupported auth injection kind: {kind!r}")
 
 
-def _path_matches_pattern(path: str, pattern: str) -> bool:
-    if "*" in pattern or "?" in pattern:
-        return matches_path_glob(path.lstrip("/"), pattern.lstrip("/"))
-    if pattern == "/":
-        return path.startswith("/")
-    norm_pat = pattern.rstrip("/")
-    return path == norm_pat or path.startswith(norm_pat + "/")
-
-
-def _validate_method_and_path(
-    connector: ConnectorRecord, method: str, path: str
-) -> tuple[str, str, str]:
-    upper = method.upper()
-    if not connector.allowed_methods or upper not in {m.upper() for m in connector.allowed_methods}:
-        raise ForbiddenError("method_not_allowed", f"Method {upper} not allowed for connector.")
+def _validate_method_and_path(method: str, path: str) -> tuple[str, str, str]:
+    upper = normalize_http_method(method)
     norm_path, query = normalize_http_connector_path(path)
-    if not connector.allowed_paths or not any(
-        _path_matches_pattern(norm_path, pat) for pat in connector.allowed_paths
-    ):
-        raise ForbiddenError("path_not_allowed", f"Path {path!r} not in connector allowlist.")
     return upper, norm_path, query
 
 
@@ -113,7 +96,12 @@ async def dispatch_connector_http(
     timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
 ) -> HttpDispatchResult:
     """Execute one SSRF-pinned HTTP connector call with bounded response and secret scrubbing."""
-    upper_method, rel_path, query = _validate_method_and_path(connector, method, path)
+    if connector.kind != "http":
+        raise ValidationError(
+            "connector_kind_mismatch",
+            f"Connector {connector.slug!r} has kind={connector.kind!r}, expected 'http'.",
+        )
+    upper_method, rel_path, query = _validate_method_and_path(method, path)
     target_url = _build_pinned_target_url(connector.base_url, rel_path, query)
     req_headers: dict[str, str] = {}
     for k, v in (headers or {}).items():

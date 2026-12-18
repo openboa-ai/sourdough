@@ -11,7 +11,7 @@ Sourdough invests custom engineering **exclusively in the unique domain-independ
 | **1** | **Relational Storage & Migrations** | Python stdlib `sqlite3` (SQLite 3.45+ WAL, `STRICT`, `BEGIN IMMEDIATE`, `PRAGMA user_version`) | `platform/db.py` single-writer serialization + concurrent read-only WAL connection + declarative `schema.sql` (`13` tables) + append-only `audit_log` triggers | No ORM (avoids hidden queries, implicit caching, and SQLite batch-DDL friction); no external DB daemon required for single-node Sovereign Nodes. SQL stays confined to `platform/db.py` for clean future portability. |
 | **2** | **Async Queue, Triggers & Living Rhythm** | `cronsim` (cron expressions) + Python `asyncio.Event` (`< 0.01ms` wakeup) | Lane-free partitioned priority queue directly on `work` (`partition_key`, `priority`, `available_at`, `lease_until`), `$0` air-gapped `Trigger` prechecks, and atomic `Signal-Before-Wait` routing | No external workflow/job daemon or broker: `Runs` hibernate to `$0` rather than replaying Python coroutines, and external job tables would break single-ACID guarantees with `budget_windows`, `external_signals`, and `0ms` Pause. |
 | **3** | **Agent Harnesses & Sub-Agents** | Official `agent-client-protocol` Python SDK (`ACP`) + open `AGENTS.md` & `agentskills.io` standards + native CLI harnesses (`codex`, `claude`, `gemini`) | Open `HarnessRegistry` + thin `HarnessDriver` adapters (~100 LOC each) + `$0` `scripted` driver + lossless raw token tracking + declarative `harness_options` | No custom inner coding loop, no OS-level sub-agent orchestrator (`Sub-Agents` execute purely inside the `Run`'s `Sandbox`), and no rigid vendor enum in SQLite or `domain/`. |
-| **4** | **MCP Server & Mediating MCP Client** | Official `mcp` Python SDK (`mcp.types`, `streamable_http_client(http_client=...)`, `ClientSession`) | Worker-plane 6-tool `POST /mcp` surface (`0ms` token revocation), dynamic `ext__*` connector mediation, **cryptographic `pinned_tools_sha256` drift detection**, and tool-description sanitization | No hand-rolled MCP HTTP/SSE protocol parser; unpinned MCP tool drift fails closed and logs to `audit_log` rather than silently trusting upstream tool schema mutations. |
+| **4** | **MCP Server & Mediating MCP Client** | Official `mcp` Python SDK (`mcp.types`, `streamable_http_client(http_client=...)`, `ClientSession`) | Worker-plane 6-tool `POST /mcp` surface (`0ms` token revocation), dynamic `ext__*` connector mediation (`default_write_policy` + `operation_rules`), and tool-description sanitization | No hand-rolled MCP HTTP/SSE protocol parser; bounded schema/tool caps and secret scrubbing prevent payload exfiltration without static per-tool allowlists. |
 | **5** | **Sandbox & Compute Isolation** | OS/VM containment primitives: hardened OCI (`--read-only`, `--cap-drop=ALL`, `--internal`, `--network=none`), `sandbox-exec` / `bwrap` (non-prod) | Inverted `SandboxProvider` work-scoped lifecycle (`provision_sandbox` / `spawn_worker` / `hibernate_sandbox` / `destroy_sandbox`) + `resolve_guest_paths()` + fail-closed `ENV=production` policy + startup orphan reaping | No runtime-specific flags or `isinstance` checks in `company/` or `server.py`; no raw secret environment variables ever enter worker compute. |
 | **6** | **Outbound Egress, LLM Proxy & Secrets** | `httpx` (`AsyncBaseTransport`), `Pydantic v2` (connector configs), `genai-prices` (exact `Decimal` offline pricing snapshot), `cryptography` (AES-256-GCM), `gitleaks` (floor leak scan) | Shared DNS-pinned SSRF `httpx` transport, thin zero-mutation SSE Stream-Tee `LlmBudgetProxy` (`0ms` stream sever + integer `*_micros` budgeting + honest `unpriced_tokens` / `unknown_killed`), `OutboundGateway` (`read` retry vs write `unknown` + Query-First reconciliation), and drain-safe `SecretScrubber` | No hand-rolled model rate tables; no external multi-runtime LLM proxy daemon that would split ACID budget accounting or delay `0ms` Pause. |
 | **7** | **Workspaces & Physical Charter Separation** | Host `git` CLI (`shell=False`, explicit timeouts) + native host/external Git/CI workflows | Physical founder-only `charter/` separated from worker-writable `company/`, plus `git` (work-scoped standalone clone preserving upstream `origin`) and `directory` workspaces with natural `exit 0` completion | No custom Git Smart-HTTP server, no embedded C Git bindings, and no assumption that every `Work` produces a Git commit. |
@@ -29,7 +29,7 @@ Core maintains a flat, readable 4-layer acyclic layout where every module owns o
 sourdough/
 ├── specs/formal/                       # Layer A: 3 single-source Quint specs (zero static fixtures)
 │   ├── work_queue.qnt                  # Unified Work queue, Signal HMAC & 4-step routing, Pause
-│   ├── external_gateway.qnt            # Read vs Write, Query-First, MCP hash pin, Cross-month budget
+│   ├── external_gateway.qnt            # Read vs Write, Query-First, Cross-month budget, Pause/Crash
 │   └── runtime_containment.qnt         # Sandbox lifecycle, 0ms token revoke, Scrubber drain, Telemetry
 ├── src/sourdough/
 │   ├── domain/                         # L0: 100% pure, zero I/O, zero wall-clock, zero os.environ
@@ -63,7 +63,7 @@ sourdough/
 │   │   └── egress/                     # Outbound HTTP, MCP & LLM Proxy containment
 │   │       ├── ssrf.py                 # Shared DNS-pinned httpx.AsyncBaseTransport (no redirects)
 │   │       ├── http_client.py          # Connector HTTP dispatch + secret injection + response caps
-│   │       ├── mcp_client.py           # Official mcp streamable_http_client + pinned_tools_sha256 guard
+│   │       ├── mcp_client.py           # Official mcp streamable_http_client + bounded sanitization
 │   │       ├── llm_proxy.py            # LlmBudgetProxy (/llm-proxy/*, 0ms stream sever, token metering)
 │   │       └── pricing.py              # genai-prices adapter (Decimal -> int micros + unpriced_tokens)
 │   ├── company/                        # L2: Unique 0->1 Agent-Native Company OS
@@ -89,8 +89,8 @@ sourdough/
 ├── tests/                              # Layer B: $0 offline, zero-skip deterministic test suite
 │   ├── architecture/                   # AST DAG, sqlite3/subprocess confinement, purity, schema/doc parity
 │   ├── domain/                         # Pure unit tests + Hypothesis property & RuleBasedStateMachine fuzzing
-│   ├── platform/                       # Real SQLite WAL, git CLI, AES-GCM, SSRF, MCP pin, sandboxes
-│   ├── company/                        # Service invariants, recovery, pauses, rate limits, work lifecycle
+│   ├── platform/                       # Real SQLite WAL, git CLI, AES-GCM, SSRF, MCP sanitize, sandboxes
+│   ├── company/                        # Service invariants, recovery, pauses, write policy, work lifecycle
 │   ├── formal_mbt/                     # 3 live ephemeral ITF Model-Based Conformance suites (pytest -m formal_mbt)
 │   ├── api/                            # Split listener isolation, host.token, HMAC webhooks, SSE Last-Event-ID
 │   └── e2e/                            # Full-stack live HTTP + /mcp + /llm-proxy deterministic flows
@@ -105,7 +105,7 @@ sourdough/
 Each Quint model verifies one core state machine independently; the deterministic integration and E2E suites lock the three boundary seams connecting them:
 
 1. **Seam 1 (`WorkQueue` ↔ `ExternalGateway` — Symmetric External World):** An inbound webhook carrying an invalid HMAC signature or expired timestamp fails closed at `POST /api/v1/signals` without touching `external_signals` or `work`. Valid duplicate deliveries drop at `$0` via `UNIQUE(connector_id, external_event_id)`. Outbound `read` timeouts fail retryably without creating `unknown` deadlocks; outbound write/financial timeouts trigger Query-First reconciliation and wake `waiting` `Work` atomically without lost wakeups.
-2. **Seam 2 (`ExternalGateway` ↔ `RuntimeContainment` — Hard Custody Boundaries):** `connector` secrets never reach `LlmBudgetProxy` and `llm_provider` secrets never reach `OutboundGateway`. `agents.allowed_connectors` restricts per-agent external visibility and execution. Unpinned MCP tool-definition drift fails closed and logs to `audit_log` before execution, and connector `connector_window` rate limits never refund on failure/crash.
+2. **Seam 2 (`ExternalGateway` ↔ `RuntimeContainment` — Hard Custody Boundaries):** `connector` secrets never reach `LlmBudgetProxy` and `llm_provider` secrets never reach `OutboundGateway`. `agents.allowed_connectors` restricts per-agent external visibility and execution, and `default_write_policy` + server-owned `operation_rules` + exact integer financial limits hold irreversible or over-cap writes for founder `Proposal` before upstream dispatch.
 3. **Seam 3 (`RuntimeContainment` ↔ All Protocols — `0ms` Pause & `start == recover`):** `Company Pause` commits `paused`, revokes every `mcp_token` and `llm_proxy_token` in `0ms`, kills active `SandboxProcess` and check processes, marks killed runs `unknown_killed` (`cost_micros = NULL`), marks interrupted writes `unknown`, and requeues active `Work`. Restarting after any crash converges every in-flight state idempotently through the exact same `start == recover` routine.
 
 ---

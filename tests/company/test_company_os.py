@@ -68,14 +68,12 @@ from sourdough.domain.clock import FakeClock, format_utc
 from sourdough.domain.errors import (
     ConflictError,
     ForbiddenError,
-    RateLimitError,
     UnauthorizedError,
 )
 from sourdough.domain.ids import new_ephemeral_token, new_id
 from sourdough.domain.types import (
     CompanyPolicy,
     OperationRule,
-    RateLimitPolicy,
     ReconcileRule,
     WorkRecord,
 )
@@ -641,8 +639,6 @@ async def test_outbound_gateway_idempotency_quota_query_first_and_cross_month_re
             slug="pay",
             kind="http",
             base_url=base_url,
-            allowed_methods=("GET", "POST"),
-            allowed_paths=("/v1/**",),
             operation_rules=(
                 cast(
                     "dict[str, object]",
@@ -670,10 +666,6 @@ async def test_outbound_gateway_idempotency_quota_query_first_and_cross_month_re
                         )
                     ),
                 ),
-            ),
-            rate_limit_policy=cast(
-                "dict[str, object]",
-                asdict(RateLimitPolicy(window_seconds=3600, max_calls=3)),
             ),
         )
         w = create_work(
@@ -727,19 +719,6 @@ async def test_outbound_gateway_idempotency_quota_query_first_and_cross_month_re
         )
         assert ch.status == "succeeded"
         assert ch.budget_window_key == "2026-06"
-
-        with pytest.raises(RateLimitError):
-            await execute_external_call(
-                rt,
-                work_id=w.work_id,
-                run_id=ctx.run_id,
-                agent_id=agent.agent_id,
-                connector_slug="pay",
-                client_call_id="charge-over-quota",
-                method="POST",
-                path="/v1/charges",
-                amount_micros=100_000,
-            )
 
         held = await execute_external_call(
             rt,
@@ -882,8 +861,6 @@ async def test_lossless_ledger_sections_filter_and_untrusted_trigger_block(
             slug="erp",
             kind="http",
             base_url=base_url,
-            allowed_methods=("GET", "POST"),
-            allowed_paths=("/v1/**",),
             operation_rules=(
                 {"action_risk": "read", "methods": ["GET"], "path_prefix": "/v1/"},
                 {
@@ -893,7 +870,6 @@ async def test_lossless_ledger_sections_filter_and_untrusted_trigger_block(
                     "path_prefix": "/v1/apply",
                 },
             ),
-            rate_limit_policy={"window_seconds": 3600, "max_calls": 4},
         )
 
         w = create_work(
@@ -973,7 +949,7 @@ async def test_lossless_ledger_sections_filter_and_untrusted_trigger_block(
             )
         assert exc_trg.value.code == "untrusted_trigger_creation_forbidden"
 
-        # Founder override call still counts against connector rate-limit window
+        # Founder override executes an explicitly gated write directly
         ovr = await execute_external_call(
             rt,
             work_id=w.work_id,

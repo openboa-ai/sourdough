@@ -1,4 +1,4 @@
-"""Secrets/Connectors registry, `OutboundGateway`, MCP rug-pull guard, and Query-First reconcile."""
+"""Secrets/Connectors registry, `OutboundGateway`, and Query-First reconciliation."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import urllib.parse
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictStr, field_validator
 from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.company.runtime import (
@@ -27,18 +27,18 @@ from sourdough.company.runtime import (
     write_audit,
 )
 from sourdough.company.work import append_work_update_tx
-from sourdough.domain.clock import utc_month_key, utc_window_key
+from sourdough.domain.clock import utc_month_key
 from sourdough.domain.errors import (
     ConflictError,
     ExternalGatewayError,
     ForbiddenError,
     InvariantError,
     NotFoundError,
-    RateLimitError,
     ValidationError,
 )
 from sourdough.domain.ids import new_id
 from sourdough.domain.policy import (
+    SAFE_READ_HTTP_METHODS,
     canonical_json_sha256,
     classify_external_operation,
     evaluate_financial_stop,
@@ -46,14 +46,12 @@ from sourdough.domain.policy import (
     is_connector_allowed_for_agent,
     match_external_operation_rule,
     normalize_http_connector_path,
+    normalize_http_method,
+    validate_mcp_tool_name,
     validate_slug,
 )
 from sourdough.platform.egress.http_client import build_auth_headers, dispatch_connector_http
-from sourdough.platform.egress.mcp_client import (
-    McpRugPullError,
-    call_mcp_tool,
-    discover_mcp_tools,
-)
+from sourdough.platform.egress.mcp_client import call_mcp_tool, discover_mcp_tools
 
 if TYPE_CHECKING:
     from sourdough.domain.types import (
@@ -68,6 +66,7 @@ if TYPE_CHECKING:
         SecretRecord,
         SecretScope,
         WorkRecord,
+        WritePolicy,
     )
     from sourdough.platform.db import WriteTransaction
     from sourdough.platform.egress.mcp_client import DiscoveredMcpTool
@@ -212,7 +211,13 @@ class _OperationRuleConfig(BaseModel):
     @field_validator("methods")
     @classmethod
     def _val_methods(cls, v: list[str]) -> list[str]:
-        return [_non_empty_str(m, strip=True) for m in v]
+        out: list[str] = []
+        for m in v:
+            try:
+                out.append(normalize_http_method(m))
+            except ValidationError as exc:
+                raise ValueError(exc.message) from exc
+        return out
 
     @field_validator("path_prefix", "tool_name")
     @classmethod
@@ -240,7 +245,13 @@ class _ReconcileRuleConfig(BaseModel):
     @field_validator("method")
     @classmethod
     def _val_method(cls, v: str) -> str:
-        return _non_empty_str(v, strip=True)
+        try:
+            upper = normalize_http_method(v)
+        except ValidationError as exc:
+            raise ValueError(exc.message) from exc
+        if upper not in SAFE_READ_HTTP_METHODS:
+            raise ValueError("reconcile probe method must be read-only (GET, HEAD, or OPTIONS)")
+        return upper
 
     @field_validator("committed_field")
     @classmethod
@@ -256,13 +267,6 @@ class _ReconcileRuleConfig(BaseModel):
     @classmethod
     def _val_str_list(cls, v: list[str]) -> list[str]:
         return [_non_empty_str(x) for x in v]
-
-
-class _RateLimitPolicyConfig(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    window_seconds: StrictInt = Field(default=3600, ge=1)
-    max_calls: StrictInt = Field(default=100, ge=1)
 
 
 class _AuthInjectionConfig(BaseModel):
@@ -315,14 +319,6 @@ def _validate_str_seq(raw: object, *, label: str, strip: bool = False) -> list[s
     return out
 
 
-def _validate_optional_str(raw: object, *, label: str, strip: bool = False) -> str | None:
-    if raw is None:
-        return None
-    if not isinstance(raw, str) or not raw.strip():
-        raise ValidationError("invalid_connector_config", f"{label} must be a non-empty string.")
-    return raw.strip() if strip else raw
-
-
 def _validate_operation_rules(raw: object) -> list[dict[str, object]]:
     if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
         raise ValidationError("invalid_connector_config", "operation_rules must be a list.")
@@ -339,6 +335,11 @@ def _validate_operation_rules(raw: object) -> list[dict[str, object]]:
 def _validate_reconcile_rules(raw: object, *, kind: ConnectorKind) -> list[dict[str, object]]:
     if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
         raise ValidationError("invalid_connector_config", "reconcile_rules must be a list.")
+    if kind != "http" and len(raw) > 0:
+        raise ValidationError(
+            "invalid_connector_config",
+            "reconcile_rules are only supported on kind='http' connectors.",
+        )
     out: list[dict[str, object]] = []
     for idx, rule in enumerate(raw):
         try:
@@ -347,34 +348,14 @@ def _validate_reconcile_rules(raw: object, *, kind: ConnectorKind) -> list[dict[
             raise ValidationError(
                 "invalid_connector_config", f"Invalid reconcile_rules[{idx}]: {exc}"
             ) from exc
-        if kind == "http":
-            if not cfg.path_template.strip():
-                raise ValidationError(
-                    "invalid_connector_config",
-                    f"reconcile_rules[{idx}].path_template must be non-empty for HTTP connectors.",
-                )
-            normalize_http_connector_path(cfg.path_template.replace("{idempotency_key}", "probe"))
-        elif cfg.tool_name is None and not cfg.path_template.strip():
+        if not cfg.path_template.strip():
             raise ValidationError(
                 "invalid_connector_config",
-                f"reconcile_rules[{idx}] requires tool_name or path_template.",
+                f"reconcile_rules[{idx}].path_template must be non-empty for HTTP connectors.",
             )
+        normalize_http_connector_path(cfg.path_template.replace("{idempotency_key}", "probe"))
         out.append(cfg.model_dump(exclude_none=True))
     return out
-
-
-def _validate_rate_limit_policy(raw: object) -> dict[str, int] | None:
-    if raw is None:
-        return None
-    if not isinstance(raw, Mapping):
-        raise ValidationError("invalid_connector_config", "rate_limit_policy must be an object.")
-    try:
-        cfg = _RateLimitPolicyConfig.model_validate(raw)
-    except PydanticValidationError as exc:
-        raise ValidationError(
-            "invalid_connector_config", f"Invalid rate_limit_policy: {exc}"
-        ) from exc
-    return {"window_seconds": cfg.window_seconds, "max_calls": cfg.max_calls}
 
 
 def _validate_auth_injection(raw: object) -> dict[str, object] | None:
@@ -399,21 +380,21 @@ def create_connector(
     kind: ConnectorKind,
     base_url: str,
     allowed_hosts: Sequence[str] = (),
-    allowed_methods: Sequence[str] = (),
-    allowed_paths: Sequence[str] = (),
-    allowed_tools: Sequence[str] = (),
-    pinned_tools_sha256: str | None = None,
+    default_write_policy: WritePolicy = "approve",
     operation_rules: Sequence[Mapping[str, object]] = (),
     reconcile_rules: Sequence[Mapping[str, object]] = (),
-    rate_limit_policy: Mapping[str, object] | None = None,
     secret_slug: str | None = None,
     webhook_secret_slug: str | None = None,
     auth_injection: Mapping[str, object] | None = None,
 ) -> ConnectorRecord:
-    """Register an external HTTP or MCP connector with strict scope & allowlist validation."""
+    """Register an external HTTP or MCP connector with host pinning and write/financial rules."""
     clean_slug = validate_slug(slug, label="connector_slug")
     if kind not in {"http", "mcp"}:
         raise ValidationError("invalid_connector_config", f"Unsupported connector kind: {kind!r}")
+    if default_write_policy not in {"allow", "approve"}:
+        raise ValidationError(
+            "invalid_connector_config", f"Unsupported write policy: {default_write_policy!r}"
+        )
     try:
         parsed = urllib.parse.urlsplit(base_url)
         _ = parsed.port
@@ -428,13 +409,8 @@ def create_connector(
         if allowed_hosts
         else [parsed.hostname]
     )
-    methods = _validate_str_seq(allowed_methods, label="allowed_methods", strip=True)
-    paths = _validate_str_seq(allowed_paths, label="allowed_paths")
-    tools = _validate_str_seq(allowed_tools, label="allowed_tools")
-    clean_pin = _validate_optional_str(pinned_tools_sha256, label="pinned_tools_sha256", strip=True)
     valid_ops = _validate_operation_rules(operation_rules)
     valid_rec = _validate_reconcile_rules(reconcile_rules, kind=kind)
-    valid_rl = _validate_rate_limit_policy(rate_limit_policy)
     valid_auth = _validate_auth_injection(auth_injection)
     cid = new_id("connector")
     now = rt.now_iso()
@@ -457,11 +433,10 @@ def create_connector(
         tx.execute(
             """
             INSERT INTO connectors (
-              connector_id, slug, kind, base_url, allowed_hosts_json, allowed_methods_json,
-              allowed_paths_json, allowed_tools_json, pinned_tools_sha256, operation_rules_json,
-              reconcile_rules_json, rate_limit_policy_json, secret_id, webhook_secret_id,
+              connector_id, slug, kind, base_url, allowed_hosts_json, default_write_policy,
+              operation_rules_json, reconcile_rules_json, secret_id, webhook_secret_id,
               auth_injection_json, enabled, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
             """,
             (
                 cid,
@@ -469,13 +444,9 @@ def create_connector(
                 kind,
                 base_url,
                 json.dumps(hosts),
-                json.dumps(methods),
-                json.dumps(paths),
-                json.dumps(tools),
-                clean_pin,
+                default_write_policy,
                 json.dumps(valid_ops),
                 json.dumps(valid_rec),
-                json.dumps(valid_rl) if valid_rl is not None else None,
                 sec_id,
                 wh_sec_id,
                 json.dumps(valid_auth) if valid_auth is not None else None,
@@ -491,7 +462,7 @@ def create_connector(
             event_type="connector.created",
             resource_type="connector",
             resource_id=cid,
-            detail={"slug": clean_slug, "kind": kind, "pinned": bool(clean_pin)},
+            detail={"slug": clean_slug, "kind": kind, "default_write_policy": default_write_policy},
         )
         row = tx.fetchone("SELECT * FROM connectors WHERE connector_id = ?", (cid,))
         if row is None:
@@ -504,14 +475,13 @@ def update_connector(
     connector_id: str,
     *,
     enabled: bool | None = None,
-    pinned_tools_sha256: str | None = None,
+    default_write_policy: WritePolicy | None = None,
 ) -> ConnectorRecord:
-    """Enable/disable a connector or re-pin its `pinned_tools_sha256` after founder audit."""
-    clean_pin = (
-        _validate_optional_str(pinned_tools_sha256, label="pinned_tools_sha256", strip=True)
-        if pinned_tools_sha256 is not None
-        else None
-    )
+    """Enable/disable a connector or update its `default_write_policy`."""
+    if default_write_policy is not None and default_write_policy not in {"allow", "approve"}:
+        raise ValidationError(
+            "invalid_connector_config", f"Unsupported write policy: {default_write_policy!r}"
+        )
     now = rt.now_iso()
     with rt.db.write_tx() as tx:
         row = tx.fetchone("SELECT * FROM connectors WHERE connector_id = ?", (connector_id,))
@@ -519,14 +489,14 @@ def update_connector(
             raise NotFoundError("connector_not_found", f"Connector {connector_id!r} not found.")
         cur = row_to_connector(dict(row))
         new_en = cur.enabled if enabled is None else enabled
-        new_pin = cur.pinned_tools_sha256 if clean_pin is None else clean_pin
+        new_pol = cur.default_write_policy if default_write_policy is None else default_write_policy
         tx.execute(
             """
             UPDATE connectors
-            SET enabled = ?, pinned_tools_sha256 = ?, updated_at = ?
+            SET enabled = ?, default_write_policy = ?, updated_at = ?
             WHERE connector_id = ?
             """,
-            (1 if new_en else 0, new_pin, now, connector_id),
+            (1 if new_en else 0, new_pol, now, connector_id),
         )
         write_audit(
             rt,
@@ -536,7 +506,7 @@ def update_connector(
             event_type="connector.updated",
             resource_type="connector",
             resource_id=connector_id,
-            detail={"enabled": new_en, "pinned_tools_sha256": new_pin},
+            detail={"enabled": new_en, "default_write_policy": new_pol},
         )
         updated = tx.fetchone("SELECT * FROM connectors WHERE connector_id = ?", (connector_id,))
     rt.invalidate_mcp_tool_cache(connector_id)
@@ -580,8 +550,6 @@ def _connector_discovery_fingerprint(conn: ConnectorRecord, secret_ver: int) -> 
         {
             "updated_at": conn.updated_at,
             "base_url": conn.base_url,
-            "allowed_tools": conn.allowed_tools,
-            "pinned_tools_sha256": conn.pinned_tools_sha256,
             "secret_id": conn.secret_id,
             "secret_ver": secret_ver,
         },
@@ -625,36 +593,23 @@ async def _discover_connector_tools_cached(
         return cached
     cache_gen = rt.mcp_tool_cache_generation()
     try:
-        disc = await discover_mcp_tools(
+        tools = await discover_mcp_tools(
             conn,
             secret_plaintext=secret,
             ssrf_policy=rt.ssrf_policy,
             scrubber=rt.scrubber,
         )
-    except McpRugPullError as exc:
-        rt.invalidate_mcp_tool_cache(conn.connector_id)
-        with rt.db.write_tx() as tx:
-            write_audit(
-                rt,
-                tx,
-                actor_type="system",
-                actor_id="outbound_gateway",
-                event_type="connector.mcp_rug_pull_blocked",
-                resource_type="connector",
-                resource_id=conn.connector_id,
-                detail={"slug": conn.slug, "message": exc.message, **dict(exc.detail)},
-            )
-        return None
     except ExternalGatewayError, ForbiddenError, ValidationError:
+        rt.invalidate_mcp_tool_cache(conn.connector_id)
         return None
     rt.set_cached_mcp_tools(
         conn.connector_id,
         fingerprint=cache_fp,
         now_ts=now_ts,
-        tools=disc.tools,
+        tools=tools,
         expected_gen=cache_gen,
     )
-    return disc.tools
+    return tools
 
 
 async def discover_visible_mcp_tools(
@@ -758,11 +713,22 @@ def _load_call_context_tx(
             "connector_not_permitted_for_agent",
             f"Agent {agent.slug!r} is not allowed to call connector {connector.slug!r}.",
         )
+    expected_kind = "mcp" if is_mcp_tool else "http"
+    if connector.kind != expected_kind:
+        raise ValidationError(
+            "connector_kind_mismatch",
+            f"Connector {connector.slug!r} has kind={connector.kind!r}, "
+            f"expected {expected_kind!r}.",
+        )
     matched_rule = match_external_operation_rule(
         method, path, connector.operation_rules, is_mcp=is_mcp_tool
     )
     action_risk, req_approval = classify_external_operation(
-        method, path, connector.operation_rules, is_mcp=is_mcp_tool
+        method,
+        path,
+        connector.operation_rules,
+        is_mcp=is_mcp_tool,
+        default_write_policy=connector.default_write_policy,
     )
     return company, work, agent, connector, action_risk, req_approval, matched_rule
 
@@ -858,40 +824,6 @@ def _hold_external_action_tx(
     return held_action
 
 
-def _charge_connector_rate_limit_tx(
-    rt: CompanyRuntime,
-    tx: WriteTransaction,
-    *,
-    connector: ConnectorRecord,
-    founder_override: bool,
-) -> None:
-    if connector.rate_limit_policy is None:
-        return
-    rl = connector.rate_limit_policy
-    w_key = utc_window_key(rt.clock.now(), rl.window_seconds)
-    if not founder_override:
-        _, _, conn_calls = read_budget_window(
-            tx,
-            window_kind="connector_window",
-            scope_ref=connector.connector_id,
-            window_key=w_key,
-        )
-        if conn_calls >= rl.max_calls:
-            raise RateLimitError(
-                "connector_rate_limit_exceeded",
-                f"Connector {connector.slug!r} rate limit "
-                f"({rl.max_calls}/{rl.window_seconds}s) hit.",
-            )
-    add_budget_window(
-        rt,
-        tx,
-        window_kind="connector_window",
-        scope_ref=connector.connector_id,
-        window_key=w_key,
-        call_delta=1,
-    )
-
-
 def _admit_new_action_tx(
     rt: CompanyRuntime,
     tx: WriteTransaction,
@@ -965,12 +897,6 @@ def _admit_new_action_tx(
         )
         return held, False
 
-    _charge_connector_rate_limit_tx(
-        rt,
-        tx,
-        connector=connector,
-        founder_override=founder_override,
-    )
     budget_win = month_key if action_risk == "financial" else None
     budget_res = 1 if (action_risk == "financial" and (amount_micros or 0) > 0) else 0
     if budget_res and budget_win is not None and amount_micros is not None:
@@ -1029,14 +955,16 @@ async def execute_external_call(
     mcp_arguments: Mapping[str, object] | None = None,
     founder_override: bool = False,
 ) -> ExternalActionRecord:
-    """Single-chokepoint `OutboundGateway` enforcing scope, risk, rate limits, and Query-First."""
+    """Single-chokepoint `OutboundGateway` enforcing scope, risk, write policy, and Query-First."""
     now = rt.now_iso()
     if amount_micros is not None and (
         not isinstance(amount_micros, int) or isinstance(amount_micros, bool)
     ):
         raise ValidationError("invalid_amount_micros", "amount_micros must be an integer.")
+    effective_method = method.upper() if is_mcp_tool else normalize_http_method(method)
+    effective_path = validate_mcp_tool_name(path) if is_mcp_tool else path
 
-    # Step 1: Atomic SQLite admission, server-side amount extraction, idempotency, rate limit/hold
+    # Step 1: Atomic SQLite admission, server-side amount extraction, idempotency, budget/hold
     with rt.db.write_tx() as tx:
         company, work, _, connector, action_risk, req_approval, matched_rule = (
             _load_call_context_tx(
@@ -1045,8 +973,8 @@ async def execute_external_call(
                 work_id=work_id,
                 agent_id=agent_id,
                 connector_slug=connector_slug,
-                method=method,
-                path=path,
+                method=effective_method,
+                path=effective_path,
                 is_mcp_tool=is_mcp_tool,
             )
         )
@@ -1064,8 +992,8 @@ async def execute_external_call(
                 )
             effective_amount = extracted
         req_payload = {
-            "method": method.upper(),
-            "path": path,
+            "method": effective_method,
+            "path": effective_path,
             "body": body,
             "mcp_arguments": dict(mcp_arguments) if mcp_arguments is not None else None,
             "amount_micros": effective_amount,
@@ -1086,12 +1014,6 @@ async def execute_external_call(
                 )
             if not (existing.action_risk == "read" and existing.status == "failed"):
                 return existing
-            _charge_connector_rate_limit_tx(
-                rt,
-                tx,
-                connector=connector,
-                founder_override=founder_override,
-            )
             tx.execute(
                 """
                 UPDATE external_actions SET status = 'executing', updated_at = ?
@@ -1113,8 +1035,8 @@ async def execute_external_call(
                 idem_key=idem_key,
                 action_risk=action_risk,
                 req_approval=req_approval,
-                method=method,
-                path=path,
+                method=effective_method,
+                path=effective_path,
                 amount_micros=effective_amount,
                 request_sha=request_sha,
                 request_json=request_json,
@@ -1185,24 +1107,6 @@ async def _dispatch_and_settle_action(
                 },
                 sort_keys=True,
             )
-    except McpRugPullError as exc:
-        with rt.db.write_tx() as tx:
-            write_audit(
-                rt,
-                tx,
-                actor_type="system",
-                actor_id="outbound_gateway",
-                event_type="connector.mcp_rug_pull_blocked",
-                resource_type="connector",
-                resource_id=connector.connector_id,
-                detail={
-                    "slug": connector.slug,
-                    "work_id": action.work_id,
-                    "message": exc.message,
-                    **dict(exc.detail),
-                },
-            )
-        return _mark_action_terminal_failed(rt, action, reason=exc.message)
     except (ForbiddenError, ValidationError, NotFoundError) as exc:
         _mark_action_terminal_failed(rt, action, reason=exc.message)
         raise
@@ -1412,13 +1316,18 @@ async def _run_query_first_probe(
     connector: ConnectorRecord,
     action: ExternalActionRecord,
 ) -> ReconcileProbeStatus:
+    if connector.kind != "http":
+        return "inconclusive"
     rule = connector.reconcile_rules[0]
-    probe_path = rule.path_template.replace("{idempotency_key}", action.idempotency_key)
     try:
+        probe_method = normalize_http_method(rule.method)
+        if probe_method not in SAFE_READ_HTTP_METHODS:
+            return "inconclusive"
+        probe_path = rule.path_template.replace("{idempotency_key}", action.idempotency_key)
         secret = _load_connector_secret(rt, connector)
         res = await dispatch_connector_http(
             connector,
-            method=rule.method,
+            method=probe_method,
             path=probe_path,
             body=None,
             headers=None,
