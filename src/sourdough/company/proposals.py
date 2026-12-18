@@ -4,45 +4,68 @@ from __future__ import annotations
 
 import hashlib
 import json
-import pathlib
 from typing import TYPE_CHECKING, Literal
 
-from sourdough.company.memory import mirror_founder_resolution_note
 from sourdough.company.outbound import execute_external_call
 from sourdough.company.runtime import (
     CompanyRuntime,
     assert_company_active,
     get_company_required,
     release_financial_window,
-    row_to_changeset,
     row_to_connector,
     row_to_external_action,
     row_to_proposal,
     write_audit,
 )
-from sourdough.company.verification_gate import (
-    land_changeset_three_step,
-    run_standing_checks_on_commit,
-)
 from sourdough.company.work import append_work_update_tx, cancel_work_cascade
-from sourdough.company.workspaces import get_workspace_by_id
 from sourdough.domain.errors import (
     ConflictError,
-    ForbiddenError,
     InvariantError,
     NotFoundError,
-    PausedError,
     SourdoughError,
     ValidationError,
 )
-from sourdough.platform.git_cli import resolve_ref_sha
+from sourdough.platform.host_files import read_relpath_nofollow, write_relpath_nofollow
 
 if TYPE_CHECKING:
-    from sourdough.domain.types import ExternalActionRecord, ProposalRecord, WorkspaceRecord
+    from sourdough.domain.types import ExternalActionRecord, ProposalRecord
     from sourdough.platform.db import WriteTransaction
 
 ResolutionAction = Literal["approve", "steer", "reject", "reconcile"]
 ReconcileOutcome = Literal["succeeded", "failed"]
+
+
+def _mirror_founder_resolution_note(
+    rt: CompanyRuntime,
+    *,
+    proposal_id: str,
+    title: str,
+    action: str,
+    resolution_note: str,
+) -> None:
+    clean = rt.scrubber.scrub_text(resolution_note.strip())
+    if not clean:
+        return
+    rt.charter_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        existing = read_relpath_nofollow(rt.charter_dir, "founder-decisions.md").decode("utf-8")
+    except NotFoundError:
+        existing = "# Founder Taste Anchors & Sovereign Decisions\n\n"
+    entry = f"- [{rt.now_iso()}] `{proposal_id}` ({action}) **{title}**: {clean}\n"
+    write_relpath_nofollow(
+        rt.charter_dir, "founder-decisions.md", (existing + entry).encode("utf-8"), mode=0o600
+    )
+    with rt.db.write_tx() as tx:
+        write_audit(
+            rt,
+            tx,
+            actor_type="system",
+            actor_id="proposals",
+            event_type="memory.taste_anchor_mirrored",
+            resource_type="proposal",
+            resource_id=proposal_id,
+            detail={"path": "charter/founder-decisions.md"},
+        )
 
 
 def list_proposals(
@@ -125,10 +148,7 @@ async def resolve_proposal(
             "reject": "rejected",
             "reconcile": "reconciled",
         }
-        needs_fulfill = action == "approve" and prop.action_kind in {
-            "gated_changeset",
-            "external_action",
-        }
+        needs_fulfill = action == "approve" and prop.action_kind == "external_action"
         fulfill_state = "pending" if needs_fulfill else "completed"
         cur = tx.execute(
             """
@@ -156,14 +176,14 @@ async def resolve_proposal(
         raise InvariantError("proposal_missing", f"Proposal {proposal_id!r} missing.")
     resolved = row_to_proposal(dict(resolved_row))
 
-    # Phase 2: Execute deterministic fulfillment FIRST (so company.git base_main_sha matches)
+    # Execute deterministic fulfillment FIRST, then mirror founder Taste Anchor note
     final = await _apply_resolution_effect(
         rt, resolved, action=action, note=clean_note, reconcile_outcome=reconcile_outcome
     )
 
-    # Mirror non-empty founder judgment into Company Memory Taste Anchors AFTER fulfillment
+    # Mirror non-empty founder judgment into Charter Taste Anchors AFTER fulfillment
     if clean_note:
-        await mirror_founder_resolution_note(
+        _mirror_founder_resolution_note(
             rt,
             proposal_id=proposal_id,
             title=resolved.title,
@@ -187,8 +207,6 @@ async def _apply_resolution_effect(
 ) -> ProposalRecord:
     if prop.action_kind == "decision":
         await _settle_decision(rt, prop, action=action, note=note)
-    elif prop.action_kind == "gated_changeset":
-        await _settle_gated_changeset(rt, prop, action=action, note=note)
     elif prop.action_kind == "external_action":
         await _settle_external_action_proposal(
             rt, prop, action=action, note=note, reconcile_outcome=reconcile_outcome
@@ -217,192 +235,6 @@ async def _settle_decision(
             kind=f"decision_{action}",
             note=note or f"Founder {action}d decision.",
             requeue_if_waiting_or_blocked=True,
-        )
-
-
-def _complete_gated_changeset_proposal(
-    rt: CompanyRuntime,
-    prop: ProposalRecord,
-    changeset_id: str,
-    *,
-    close_work_done: bool,
-) -> None:
-    with rt.db.write_tx() as tx:
-        tx.execute(
-            "UPDATE proposals SET fulfillment_status = 'completed' WHERE proposal_id = ?",
-            (prop.proposal_id,),
-        )
-        if not close_work_done and prop.work_id:
-            append_work_update_tx(
-                rt,
-                tx,
-                work_id=prop.work_id,
-                actor_type="founder",
-                actor_id="founder",
-                kind="checkpoint_merged",
-                note=f"Approved checkpoint {changeset_id} merged; resume remaining work.",
-                requeue_if_waiting_or_blocked=True,
-            )
-    if not close_work_done:
-        rt.signal_wakeup()
-
-
-def _preserve_changeset_wip_tx(
-    tx: WriteTransaction, *, work_id: str, changeset_id: str, now: str
-) -> None:
-    """Restore rejected gated candidate into `wip_ref` or `company_wip_ref` before rework."""
-    c_row = tx.fetchone(
-        "SELECT workspace_id FROM changesets WHERE changeset_id = ?", (changeset_id,)
-    )
-    if c_row is None:
-        return
-    w_row = tx.fetchone("SELECT workspace_id FROM work WHERE work_id = ?", (work_id,))
-    wip_col = (
-        "wip_ref"
-        if (w_row is not None and str(w_row["workspace_id"]) == str(c_row["workspace_id"]))
-        else "company_wip_ref"
-    )
-    tx.execute(
-        f"UPDATE work SET {wip_col} = ?, updated_at = ? WHERE work_id = ?",
-        (f"refs/changesets/{changeset_id}", now, work_id),
-    )
-
-
-def _mark_gated_proposal_failed(
-    rt: CompanyRuntime,
-    prop: ProposalRecord,
-    changeset_id: str,
-    *,
-    kind: str,
-    reason: str,
-) -> None:
-    now = rt.now_iso()
-    with rt.db.write_tx() as tx:
-        tx.execute(
-            "UPDATE proposals SET fulfillment_status = 'failed' WHERE proposal_id = ?",
-            (prop.proposal_id,),
-        )
-        tx.execute(
-            "UPDATE changesets SET status = 'rejected', updated_at = ? WHERE changeset_id = ?",
-            (now, changeset_id),
-        )
-        if prop.work_id:
-            _preserve_changeset_wip_tx(tx, work_id=prop.work_id, changeset_id=changeset_id, now=now)
-            append_work_update_tx(
-                rt,
-                tx,
-                work_id=prop.work_id,
-                actor_type="system",
-                actor_id="proposals",
-                kind=kind,
-                note=reason,
-                requeue_if_waiting_or_blocked=True,
-            )
-    rt.signal_wakeup()
-
-
-async def _check_and_land_proposal_changeset(
-    rt: CompanyRuntime,
-    prop: ProposalRecord,
-    *,
-    ws: WorkspaceRecord,
-    chg_id: str,
-    checked_sha: str,
-    current_head: str,
-    close_work_done: bool,
-) -> None:
-    checks_ok, _ = await run_standing_checks_on_commit(
-        rt, ws, commit_sha=checked_sha, target_branch_sha=current_head
-    )
-    if not checks_ok:
-        raise ConflictError(
-            "standing_checks_failed", "Standing checks failed during proposal fulfillment."
-        )
-    await land_changeset_three_step(
-        rt,
-        changeset_id=chg_id,
-        expected_branch_sha=prop.base_main_sha,
-        audited_by="founder_approved",
-        close_work_done=close_work_done,
-    )
-    _complete_gated_changeset_proposal(rt, prop, chg_id, close_work_done=close_work_done)
-
-
-async def _settle_gated_changeset(
-    rt: CompanyRuntime, prop: ProposalRecord, *, action: ResolutionAction, note: str
-) -> None:
-    now = rt.now_iso()
-    if prop.changeset_id is None:
-        return
-    if action == "reject":
-        with rt.db.write_tx() as tx:
-            tx.execute(
-                "UPDATE changesets SET status = 'rejected', updated_at = ? WHERE changeset_id = ?",
-                (now, prop.changeset_id),
-            )
-        if prop.work_id:
-            await cancel_work_cascade(
-                rt, work_id=prop.work_id, reason=note or "Changeset rejected."
-            )
-        return
-    if action == "steer":
-        with rt.db.write_tx() as tx:
-            tx.execute(
-                "UPDATE changesets SET status = 'rejected', updated_at = ? WHERE changeset_id = ?",
-                (now, prop.changeset_id),
-            )
-            if prop.work_id:
-                _preserve_changeset_wip_tx(
-                    tx, work_id=prop.work_id, changeset_id=prop.changeset_id, now=now
-                )
-                append_work_update_tx(
-                    rt,
-                    tx,
-                    work_id=prop.work_id,
-                    actor_type="founder",
-                    actor_id="founder",
-                    kind="proposal_steered",
-                    note=note or "Founder steered changeset.",
-                    requeue_if_waiting_or_blocked=True,
-                )
-        rt.signal_wakeup()
-        return
-
-    c_row = rt.db.fetchone("SELECT * FROM changesets WHERE changeset_id = ?", (prop.changeset_id,))
-    if c_row is None:
-        raise NotFoundError("changeset_not_found", f"Changeset {prop.changeset_id!r} missing.")
-    chg = row_to_changeset(dict(c_row))
-    ws = get_workspace_by_id(rt, chg.workspace_id)
-    current_head = await resolve_ref_sha(
-        pathlib.Path(ws.root_path), f"refs/heads/{ws.default_branch}"
-    )
-    payload = json.loads(prop.payload_json or "{}")
-    if prop.base_main_sha is not None and current_head != prop.base_main_sha:
-        _mark_gated_proposal_failed(
-            rt,
-            prop,
-            chg.changeset_id,
-            kind="proposal_fulfillment_failed",
-            reason="Base main advanced since proposal creation; rebase and resubmit.",
-        )
-        return
-
-    close_work_done = payload.get("action", "complete") == "complete"
-    try:
-        await _check_and_land_proposal_changeset(
-            rt,
-            prop,
-            ws=ws,
-            chg_id=chg.changeset_id,
-            checked_sha=chg.checked_sha,
-            current_head=current_head,
-            close_work_done=close_work_done,
-        )
-    except PausedError:
-        raise
-    except (ConflictError, ForbiddenError, ValidationError) as exc:
-        _mark_gated_proposal_failed(
-            rt, prop, chg.changeset_id, kind="proposal_merge_conflict", reason=exc.message
         )
 
 
@@ -578,13 +410,6 @@ async def _settle_external_action_proposal(
 def _inspect_pending_fulfillment_tx(
     tx: WriteTransaction, prop: ProposalRecord
 ) -> Literal["completed", "awaiting_reconcile", "failed"]:
-    if prop.action_kind == "gated_changeset" and prop.changeset_id:
-        c_row = tx.fetchone(
-            "SELECT status FROM changesets WHERE changeset_id = ?", (prop.changeset_id,)
-        )
-        if c_row is not None and str(c_row["status"]) == "merged":
-            return "completed"
-        return "failed"
     if prop.action_kind == "external_action" and prop.external_action_id:
         ea_row = tx.fetchone(
             "SELECT work_id, connector_id FROM external_actions WHERE external_action_id = ?",
@@ -624,24 +449,28 @@ async def settle_pending_fulfillments(rt: CompanyRuntime) -> int:
                     "UPDATE proposals SET fulfillment_status = 'completed' WHERE proposal_id = ?",
                     (prop.proposal_id,),
                 )
+                if prop.work_id:
+                    w_row = tx.fetchone(
+                        "SELECT status FROM work WHERE work_id = ?", (prop.work_id,)
+                    )
+                    if w_row is not None and str(w_row["status"]) == "blocked":
+                        append_work_update_tx(
+                            rt,
+                            tx,
+                            work_id=prop.work_id,
+                            actor_type="system",
+                            actor_id="recovery",
+                            kind="action_approved_dispatched",
+                            note=(
+                                f"Approved proposal {prop.proposal_id} completed before restart."
+                            ),
+                            requeue_if_waiting_or_blocked=True,
+                        )
             else:
                 tx.execute(
                     "UPDATE proposals SET fulfillment_status = 'failed' WHERE proposal_id = ?",
                     (prop.proposal_id,),
                 )
-                now = rt.now_iso()
-                if prop.action_kind == "gated_changeset" and prop.changeset_id:
-                    tx.execute(
-                        """
-                        UPDATE changesets SET status = 'rejected', updated_at = ?
-                        WHERE changeset_id = ? AND status != 'merged'
-                        """,
-                        (now, prop.changeset_id),
-                    )
-                    if prop.work_id:
-                        _preserve_changeset_wip_tx(
-                            tx, work_id=prop.work_id, changeset_id=prop.changeset_id, now=now
-                        )
                 if prop.work_id:
                     rec_note = (
                         f"Proposal {prop.proposal_id} interrupted during fulfillment; "
@@ -658,4 +487,6 @@ async def settle_pending_fulfillments(rt: CompanyRuntime) -> int:
                         requeue_if_waiting_or_blocked=True,
                     )
         settled += 1
+    if settled > 0:
+        rt.signal_wakeup()
     return settled

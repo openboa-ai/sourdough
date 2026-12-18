@@ -7,7 +7,6 @@ import datetime as dt
 import http.server
 import json
 import subprocess
-import sys
 import threading
 from dataclasses import asdict
 from typing import TYPE_CHECKING
@@ -37,19 +36,6 @@ def _init_git_repo(repo_dir: pathlib.Path) -> None:
     )
     (repo_dir / "src").mkdir(parents=True, exist_ok=True)
     (repo_dir / "src" / "app.py").write_text("ANSWER = 0\n", encoding="utf-8")
-    checks = {
-        "checks": [
-            {
-                "name": "syntax_ok",
-                "command": [sys.executable, "-m", "py_compile", "src/app.py"],
-                "timeout_seconds": 15,
-            }
-        ]
-    }
-    (repo_dir / ".sourdough").mkdir(parents=True, exist_ok=True)
-    (repo_dir / ".sourdough" / "checks.json").write_text(
-        json.dumps(checks, indent=2), encoding="utf-8"
-    )
     subprocess.run(["git", "-C", str(repo_dir), "add", "-A"], check=True, capture_output=True)
     subprocess.run(
         ["git", "-C", str(repo_dir), "commit", "-m", "initial"], check=True, capture_output=True
@@ -124,7 +110,7 @@ async def test_full_company_live_e2e_dual_plane_mcp_wait_proposal_undo_and_resta
     headers = {"Authorization": f"Bearer {srv.host_token}"}
     try:
         async with httpx.AsyncClient(base_url=srv.control_url, timeout=30.0) as client:
-            # 1) Init company, attach external Git repo, add scripted agent & HTTP connector
+            # 1) Init company, attach external Git repo & directory workspace, add agent & connector
             assert (
                 await client.post(
                     "/api/v1/company/init", headers=headers, json={"name": "E2E Bakehouse"}
@@ -134,10 +120,10 @@ async def test_full_company_live_e2e_dual_plane_mcp_wait_proposal_undo_and_resta
                 await client.post(
                     "/api/v1/workspaces",
                     headers=headers,
-                    json={"slug": "product", "root_path": str(product_repo)},
+                    json={"slug": "product", "kind": "directory", "root_path": str(product_repo)},
                 )
             ).json()
-            assert ws["kind"] == "attached_git"
+            assert ws["kind"] == "directory"
 
             assert (
                 await client.post(
@@ -170,18 +156,16 @@ async def test_full_company_live_e2e_dual_plane_mcp_wait_proposal_undo_and_resta
                         "mandate": "Ship code",
                         "harness": "scripted",
                         "model": "scripted-v1",
-                        "writable_paths": ["product:**", "company:memory/agents/builder/**"],
                         "allowed_connectors": ["crm"],
                     },
                 )
             ).json()
 
-            # 2) Scripted worker calls live /mcp external_call + real `git push` -> merge -> exit 0
+            # 2) Scripted worker calls live /mcp external_call + edits workspace -> exit 0 settles
             script_deliver = json.dumps(
                 {
                     "scripted": True,
                     "edits": {"src/app.py": "ANSWER = 42\n"},
-                    "git_push": {"message": "Set ANSWER=42"},
                     "mcp_calls": [
                         {
                             "tool": "sourdough_external_call",
@@ -208,10 +192,9 @@ async def test_full_company_live_e2e_dual_plane_mcp_wait_proposal_undo_and_resta
                 )
             ).json()
             detail1 = await _wait_work_status(client, headers, w1["work_id"], {"done"})
-            changesets1 = detail1["changesets"]
-            assert isinstance(changesets1, list)
-            assert len(changesets1) == 1
-            chg1_id = str(changesets1[0]["changeset_id"])
+            w1_obj = detail1["work"]
+            assert isinstance(w1_obj, dict)
+            assert w1_obj["status"] == "done"
 
             f_res = await client.get(
                 "/api/v1/workspaces/product/file", headers=headers, params={"path": "src/app.py"}
@@ -219,24 +202,12 @@ async def test_full_company_live_e2e_dual_plane_mcp_wait_proposal_undo_and_resta
             assert f_res.status_code == 200
             assert f_res.json()["content"] == "ANSWER = 42\n"
 
-            # Verify external action recorded + 1-click [Undo] reverts attached_git cleanly
+            # Verify external action recorded cleanly
             ext_actions = (await client.get("/api/v1/external-actions", headers=headers)).json()[
                 "items"
             ]
             assert len(ext_actions) == 1
             assert ext_actions[0]["status"] == "succeeded"
-
-            undo_res = await client.post(
-                f"/api/v1/changesets/{chg1_id}/undo",
-                headers=headers,
-                json={"reason": "E2E rollback check"},
-            )
-            assert undo_res.status_code == 200
-            assert undo_res.json()["already_reverted"] is False
-            f_after = await client.get(
-                "/api/v1/workspaces/product/file", headers=headers, params={"path": "src/app.py"}
-            )
-            assert f_after.json()["content"] == "ANSWER = 0\n"
 
             # 3) Scripted worker calls live /mcp sourdough_wait -> signal wakes it cleanly
             future_wake = (dt.datetime.now(dt.UTC) + dt.timedelta(hours=2)).strftime(
@@ -354,8 +325,6 @@ async def test_full_company_live_e2e_dual_plane_mcp_wait_proposal_undo_and_resta
             co = (await client2.get("/api/v1/company", headers=h2)).json()
             assert co["name"] == "E2E Bakehouse"
             assert co["status"] == "active"
-            changesets = (await client2.get("/api/v1/changesets", headers=h2)).json()["items"]
-            assert any(c["status"] == "reverted" for c in changesets)
             audit = (await client2.get("/api/v1/audit", headers=h2)).json()["items"]
             assert len(audit) >= 8
     finally:

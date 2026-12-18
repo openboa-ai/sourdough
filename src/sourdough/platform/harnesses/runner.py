@@ -21,7 +21,6 @@ from sourdough.domain.types import (
     WorkerRunSpec,
 )
 from sourdough.platform.egress.pricing import calculate_cost_micros
-from sourdough.platform.git_http import build_worker_git_env
 from sourdough.platform.harnesses.acp import AcpHarnessDriver, run_acp_session
 from sourdough.platform.harnesses.claude import ClaudeHarnessDriver
 from sourdough.platform.harnesses.codex import CodexHarnessDriver
@@ -334,14 +333,13 @@ class HarnessWorker:
             extra_rw: tuple[tuple[pathlib.Path, str], ...] = (
                 mount_pair if inv.writable_config_dir else ()
             )
-            merged_env = (*inv.env, *build_worker_git_env(spec.worker_plane_url, spec.mcp_token))
             proc = await self._sandbox.spawn_worker(
                 SandboxLaunchSpec(
                     run_id=spec.run_id,
                     work_id=spec.work_id,
                     work_dir=spec.work_dir,
                     command=inv.command,
-                    env=merged_env,
+                    env=inv.env,
                     writable=spec.writable,
                     internal_network=spec.internal_network,
                     company_clone_dir=spec.company_clone_dir,

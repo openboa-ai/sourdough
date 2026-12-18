@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import os
 import posixpath
 import re
@@ -428,7 +429,12 @@ def parse_numeric_uid_gid(user_spec: str) -> tuple[int, int] | None:
 def _chmod_file_nofollow(
     dir_fd: int, name: str, *, owner_uid: int, gid: int, writable: bool
 ) -> None:
-    f_fd = os.open(name, FILE_NOFOLLOW_FLAGS, dir_fd=dir_fd)
+    try:
+        f_fd = os.open(name, FILE_NOFOLLOW_FLAGS, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+            return
+        raise
     try:
         f_st = os.fstat(f_fd)
         if not stat.S_ISREG(f_st.st_mode):
@@ -439,6 +445,21 @@ def _chmod_file_nofollow(
         os.fchmod(f_fd, f_mode)
     finally:
         os.close(f_fd)
+
+
+def _open_prepare_subdir_nofollow(cur_fd: int, name: str) -> tuple[int, list[str]] | None:
+    try:
+        child_fd = os.open(name, DIR_NOFOLLOW_FLAGS, dir_fd=cur_fd)
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP}:
+            return None
+        raise
+    try:
+        with os.scandir(child_fd) as child_entries:
+            return child_fd, [entry.name for entry in child_entries]
+    except BaseException:
+        os.close(child_fd)
+        raise
 
 
 def prepare_tree_nofollow(
@@ -474,18 +495,14 @@ def prepare_tree_nofollow(
                 continue
             stack[-1] = (cur_fd, names, idx + 1)
             name = names[idx]
-            st_res = os.lstat(name, dir_fd=cur_fd)
-            if stat.S_ISLNK(st_res.st_mode):
+            try:
+                st_res = os.lstat(name, dir_fd=cur_fd)
+            except FileNotFoundError:
                 continue
             if stat.S_ISDIR(st_res.st_mode):
-                child_fd = os.open(name, DIR_NOFOLLOW_FLAGS, dir_fd=cur_fd)
-                try:
-                    with os.scandir(child_fd) as child_entries:
-                        child_names = [entry.name for entry in child_entries]
-                except BaseException:
-                    os.close(child_fd)
-                    raise
-                stack.append((child_fd, child_names, 0))
+                opened = _open_prepare_subdir_nofollow(cur_fd, name)
+                if opened is not None:
+                    stack.append((opened[0], opened[1], 0))
             elif stat.S_ISREG(st_res.st_mode):
                 _chmod_file_nofollow(cur_fd, name, owner_uid=owner_uid, gid=gid, writable=writable)
     finally:

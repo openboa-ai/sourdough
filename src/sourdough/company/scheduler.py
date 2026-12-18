@@ -1,4 +1,4 @@
-"""Partitioned priority scheduler, `$0` deadline wakes, lease recovery, and dual-clone execution."""
+"""Partitioned priority scheduler, `$0` deadline wakes, lease recovery, and work sandboxes."""
 
 from __future__ import annotations
 
@@ -6,10 +6,8 @@ import asyncio
 import contextlib
 import datetime as dt
 import logging
-import os
 import pathlib
-import stat
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING
 
 from sourdough.company.runtime import (
     TERMINAL_WORK_STATUSES,
@@ -26,33 +24,28 @@ from sourdough.company.runtime import (
     write_audit,
 )
 from sourdough.company.triggers import evaluate_due_triggers
-from sourdough.company.verification_gate import settle_natural_exit_tx
 from sourdough.company.work import append_work_update_tx, wake_dependent_works_tx
-from sourdough.company.workspaces import get_workspace_by_id, get_workspace_by_slug
+from sourdough.company.workspaces import get_workspace_by_id
 from sourdough.domain.clock import format_utc, utc_day_key, utc_month_key
-from sourdough.domain.errors import (
-    ForbiddenError,
-    InvariantError,
-    NotFoundError,
-    ValidationError,
-)
+from sourdough.domain.errors import NotFoundError
 from sourdough.domain.ids import new_ephemeral_token, new_id, new_trace_id
-from sourdough.domain.policy import resolve_run_capabilities
 from sourdough.domain.scheduling import select_next_dispatchable
 from sourdough.domain.types import (
     AgentRecord,
     CompanyRecord,
     CostBasis,
-    RunCapabilities,
     TokenUsage,
     WorkerRunResult,
     WorkerRunSpec,
     WorkRecord,
 )
 from sourdough.platform.egress.llm_proxy import RegisteredProxyGrant
-from sourdough.platform.git_cli import clone_standalone, resolve_ref_sha
+from sourdough.platform.git_cli import clone_work_repo
 from sourdough.platform.harnesses.registry import try_parse_session_id
-from sourdough.platform.host_files import rmtree_nofollow_force, write_relpath_nofollow
+from sourdough.platform.host_files import (
+    assert_safe_external_workspace_root,
+    read_relpath_nofollow,
+)
 
 if TYPE_CHECKING:
     from sourdough.domain.types import WorkspaceRecord
@@ -62,26 +55,14 @@ logger = logging.getLogger("sourdough.scheduler")
 
 
 def wake_due_waiting_work(rt: CompanyRuntime) -> int:
-    """Transition `waiting` works whose `available_at <= now` (not awaiting audit) to `queued`."""
+    """Transition `waiting` works whose `available_at <= now` to `queued`."""
     now = rt.now_iso()
     woken = 0
     with rt.db.write_tx() as tx:
         rows = tx.fetchall(
             """
             SELECT work_id FROM work
-            WHERE status = 'waiting'
-              AND available_at <= ?
-              AND NOT EXISTS (
-                SELECT 1 FROM changesets c
-                WHERE c.work_id = work.work_id
-                  AND c.status IN ('staged', 'pending_audit', 'pending_proposal', 'merging')
-              )
-              AND NOT EXISTS (
-                SELECT 1 FROM work aw
-                WHERE aw.parent_work_id = work.work_id
-                  AND aw.mode = 'audit'
-                  AND aw.status IN ('open', 'queued', 'running', 'waiting', 'blocked')
-              )
+            WHERE status = 'waiting' AND available_at <= ?
             LIMIT 100
             """,
             (now,),
@@ -356,10 +337,10 @@ def _claim_next_work_for_run(
         tx.execute(
             """
             INSERT INTO runs (
-              run_id, work_id, agent_id, harness, model, mode, status, trace_id,
-              submit_attempts, started_at, input_tokens, cached_input_tokens,
+              run_id, work_id, agent_id, harness, model, status, trace_id,
+              started_at, input_tokens, cached_input_tokens,
               output_tokens, cost_micros, cost_basis, log_path
-            ) VALUES (?, ?, ?, ?, ?, ?, 'running', ?, 0, ?, 0, 0, 0, NULL, 'unpriced_tokens', ?)
+            ) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, 0, 0, 0, NULL, 'unpriced_tokens', ?)
             """,
             (
                 run_id,
@@ -367,7 +348,6 @@ def _claim_next_work_for_run(
                 agent.agent_id,
                 agent.harness,
                 agent.model,
-                picked.mode,
                 trace_id,
                 now_iso,
                 str(rt.logs_dir / f"{run_id}.jsonl"),
@@ -381,7 +361,7 @@ def _claim_next_work_for_run(
             event_type="run.started",
             resource_type="run",
             resource_id=run_id,
-            detail={"work_id": picked.work_id, "agent_slug": agent.slug, "mode": picked.mode},
+            detail={"work_id": picked.work_id, "agent_slug": agent.slug},
             trace_id=trace_id,
         )
         w_updated = tx.fetchone("SELECT * FROM work WHERE work_id = ?", (picked.work_id,))
@@ -411,51 +391,37 @@ def _build_exception_run_result(
     )
 
 
-def _record_wip_conflict_tx(
-    rt: CompanyRuntime,
-    *,
-    work_id: str,
-    base_sha: str,
-    company_workspace: bool = False,
-) -> WorkRecord | None:
-    col = "company_wip_ref" if company_workspace else "wip_ref"
-    ws_label = "company workspace" if company_workspace else "workspace"
-    with rt.db.write_tx() as tx:
-        tx.execute(
-            f"UPDATE work SET {col} = NULL, updated_at = ? WHERE work_id = ?",
-            (rt.now_iso(), work_id),
+def _read_charter_context(charter_dir: pathlib.Path | None) -> str:
+    if charter_dir is None or not charter_dir.is_dir():
+        return ""
+    max_prompt_chars = 32_768
+    sections: list[str] = []
+    for rel, heading, keep_tail in (
+        ("COMPANY.md", "# Company Charter (Read-Only)", False),
+        ("founder-decisions.md", "# Founder Taste Anchors (Read-Only)", True),
+    ):
+        try:
+            raw = read_relpath_nofollow(
+                charter_dir,
+                rel,
+                max_bytes=max_prompt_chars + 1,
+                truncate=True,
+                from_tail=keep_tail,
+            )
+        except NotFoundError:
+            continue
+        truncated = len(raw) > max_prompt_chars
+        text = (
+            (raw[-max_prompt_chars:] if keep_tail else raw[:max_prompt_chars])
+            .decode("utf-8", errors="replace")
+            .strip()
         )
-        append_work_update_tx(
-            rt,
-            tx,
-            work_id=work_id,
-            actor_type="system",
-            actor_id="scheduler",
-            kind="wip_replay_conflict",
-            note=(
-                f"Saved {ws_label} WIP edits conflicted with newer main; resumed cleanly on "
-                f"fresh base {base_sha[:8]}."
-            ),
-        )
-        w_fresh = tx.fetchone("SELECT * FROM work WHERE work_id = ?", (work_id,))
-        return row_to_work(dict(w_fresh)) if w_fresh is not None else None
-
-
-_EXECUTE_DISCIPLINE_BLOCK: Final[str] = (
-    "# Runtime Environment\n"
-    "- Git `origin` is authenticated and live: commit and `git push` repository changes to "
-    "publish them through verification; exit cleanly when your work is complete.\n"
-)
-_AUDIT_DISCIPLINE_BLOCK: Final[str] = (
-    "# Clean-Room Audit Mode (`mode=audit`)\n"
-    "- Independently verify the target changeset against all requirements and record your "
-    "verdict via `sourdough_record_finding`.\n"
-)
-_ISOLATED_RESEARCH_DISCIPLINE_BLOCK: Final[str] = (
-    "# Isolated Research Mode (`mode=isolated_research`)\n"
-    "- Read-only sandbox (zero workspace mounts; mutating external calls forbidden). "
-    "Record verified observations via `sourdough_record_finding`.\n"
-)
+        if not text:
+            continue
+        if truncated:
+            text = f"...[truncated]\n{text}" if keep_tail else f"{text}\n...[truncated]"
+        sections.append(f"{heading}\n{text}\n")
+    return "\n".join(sections) + ("\n" if sections else "")
 
 
 def _build_run_prompt(
@@ -463,6 +429,7 @@ def _build_run_prompt(
     work: WorkRecord,
     agent: AgentRecord,
     resume_session_id: str | None = None,
+    charter_dir: pathlib.Path | None = None,
 ) -> str:
     if agent.harness == "scripted":
         return work.instructions
@@ -477,16 +444,11 @@ def _build_run_prompt(
         return (
             f"# Resumed Work `{work.work_id}` (latest_update_seq={work.latest_update_seq})\n{body}"
         )
-    if work.mode == "audit":
-        discipline = _AUDIT_DISCIPLINE_BLOCK
-    elif work.mode == "isolated_research":
-        discipline = _ISOLATED_RESEARCH_DISCIPLINE_BLOCK
-    else:
-        discipline = _EXECUTE_DISCIPLINE_BLOCK
+    charter_block = _read_charter_context(charter_dir)
     updates_block = "\n".join(f"- [seq={u.seq}] ({u.kind}) {u.note}" for u in work.updates[-10:])
     return (
+        f"{charter_block}"
         f"# Mandate ({agent.slug})\n{agent.mandate}\n\n"
-        f"{discipline}\n"
         f"# Work `{work.work_id}` (latest_update_seq={work.latest_update_seq})\n"
         f"## {work.title}\n{work.instructions}\n\n"
         + (f"## Updates\n{updates_block}\n" if updates_block else "")
@@ -516,254 +478,40 @@ def _has_any_llm_secret_row(rt: CompanyRuntime, provider: str | None) -> bool:
     return row is not None
 
 
-async def _prepare_run_clones(
+async def _prepare_work_sandbox(
     rt: CompanyRuntime,
     *,
     work: WorkRecord,
     agent: AgentRecord,
     ws: WorkspaceRecord,
-    company_ws: WorkspaceRecord,
-    run_clone_root: pathlib.Path,
-    capabilities: RunCapabilities,
-) -> tuple[WorkRecord, str, pathlib.Path, pathlib.Path | None, str | None]:
-    work_clone = run_clone_root / "repo"
-    company_clone: pathlib.Path | None = None
-    company_base_sha: str | None = None
-    repo_path = pathlib.Path(ws.root_path)
-    extra_fetch_refs: tuple[str, ...] = ()
-    if work.mode == "audit" and work.target_changeset_id:
-        c_row = rt.db.fetchone(
-            "SELECT checked_sha FROM changesets WHERE changeset_id = ?",
-            (work.target_changeset_id,),
-        )
-        if c_row is not None:
-            base_sha = str(c_row["checked_sha"])
-            extra_fetch_refs = (f"refs/changesets/{work.target_changeset_id}",)
-        else:
-            base_sha = await resolve_ref_sha(repo_path, f"refs/heads/{ws.default_branch}")
-    else:
-        base_sha = await resolve_ref_sha(repo_path, f"refs/heads/{ws.default_branch}")
-
-    if not capabilities.can_use_git_workspace:
-        work_clone.mkdir(parents=True, exist_ok=True)
-        return work, base_sha, work_clone, None, None
-
-    author_email = f"{agent.slug}@sourdough.local"
-    wip_conflicted = await clone_standalone(
-        repo_path,
-        work_clone,
-        commit_sha=base_sha,
-        remote_url=f"http://sourdough.local/git/{ws.slug}.git",
-        default_branch=ws.default_branch,
-        checkout_branch=(work.mode == "execute"),
-        author_name=agent.name,
-        author_email=author_email,
-        wip_ref=work.wip_ref,
-        extra_fetch_refs=extra_fetch_refs,
-    )
-    if wip_conflicted:
-        refreshed = _record_wip_conflict_tx(rt, work_id=work.work_id, base_sha=base_sha)
-        if refreshed is not None:
-            work = refreshed
-    if ws.kind == "attached_git" and work.mode == "execute":
-        company_clone = run_clone_root / "company"
-        company_base_sha = await resolve_ref_sha(
-            pathlib.Path(company_ws.root_path), f"refs/heads/{company_ws.default_branch}"
-        )
-        co_wip_conflicted = await clone_standalone(
-            pathlib.Path(company_ws.root_path),
-            company_clone,
-            commit_sha=company_base_sha,
-            remote_url="http://sourdough.local/git/company.git",
-            default_branch=company_ws.default_branch,
-            checkout_branch=True,
-            author_name=agent.name,
-            author_email=author_email,
-            wip_ref=work.company_wip_ref,
-        )
-        if co_wip_conflicted:
-            refreshed_co = _record_wip_conflict_tx(
-                rt,
-                work_id=work.work_id,
-                base_sha=company_base_sha,
-                company_workspace=True,
-            )
-            if refreshed_co is not None:
-                work = refreshed_co
-    return work, base_sha, work_clone, company_clone, company_base_sha
-
-
-async def _can_reuse_persistent_clone(
-    repo_path: pathlib.Path, clone_dir: pathlib.Path, saved_base_sha: str | None
-) -> str | None:
-    if (
-        not saved_base_sha
-        or clone_dir.is_symlink()
-        or not (clone_dir / ".git").is_dir()
-        or (clone_dir / ".git").is_symlink()
-    ):
-        return None
-    try:
-        return await resolve_ref_sha(repo_path, saved_base_sha)
-    except NotFoundError, ValidationError, InvariantError:
-        return None
-
-
-def _persist_sandbox_bases_tx(
-    rt: CompanyRuntime, work_id: str, base_sha: str, company_base_sha: str | None
-) -> None:
-    with rt.db.write_tx() as tx:
-        tx.execute(
-            "UPDATE work SET sandbox_base_sha = ?, sandbox_company_base_sha = ? WHERE work_id = ?",
-            (base_sha, company_base_sha, work_id),
-        )
-
-
-def _read_text_nofollow(path: pathlib.Path) -> str | None:
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NOFOLLOW", 0)
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-    )
-    try:
-        fd = os.open(str(path), flags)
-    except OSError:
-        return None
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            os.close(fd)
-            return None
-        with os.fdopen(fd, "rb") as fh:
-            fd = -1
-            return fh.read(256 * 1024).decode("utf-8")
-    except OSError, UnicodeDecodeError:
-        if fd >= 0:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        return None
-
-
-def _ensure_reused_clone_git_remote(
-    clone_dir: pathlib.Path, *, remote_url: str, default_branch: str, base_sha: str
-) -> bool:
-    """Migrate pre-upgrade reused sandboxes (missing `origin`/branch) strictly via `O_NOFOLLOW`."""
-    git_dir = clone_dir / ".git"
-    if clone_dir.is_symlink() or git_dir.is_symlink() or not git_dir.is_dir():
-        return False
-    cfg_text = _read_text_nofollow(git_dir / "config")
-    if cfg_text is None:
-        return False
-    if f"url = {remote_url}" in cfg_text:
-        return True
-    if '[remote "origin"]' in cfg_text:
-        return False
-    block = (
-        f'\n[remote "origin"]\n\turl = {remote_url}\n'
-        f"\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
-        f'[branch "{default_branch}"]\n\tremote = origin\n'
-        f"\tmerge = refs/heads/{default_branch}\n"
-    )
-    try:
-        write_relpath_nofollow(git_dir, "config", (cfg_text + block).encode("utf-8"))
-        write_relpath_nofollow(
-            git_dir, f"refs/remotes/origin/{default_branch}", f"{base_sha}\n".encode("ascii")
-        )
-        head_text = (_read_text_nofollow(git_dir / "HEAD") or "").strip()
-        if len(head_text) == 40 and all(c in "0123456789abcdef" for c in head_text.lower()):
-            write_relpath_nofollow(
-                git_dir, f"refs/heads/{default_branch}", f"{head_text}\n".encode("ascii")
-            )
-            write_relpath_nofollow(
-                git_dir, "HEAD", f"ref: refs/heads/{default_branch}\n".encode("ascii")
-            )
-    except OSError, ForbiddenError:
-        return False
-    return True
-
-
-async def _prepare_persistent_work_sandbox(
-    rt: CompanyRuntime,
-    *,
-    work: WorkRecord,
-    agent: AgentRecord,
-    ws: WorkspaceRecord,
-    company_ws: WorkspaceRecord,
-    capabilities: RunCapabilities,
-) -> tuple[WorkRecord, str, pathlib.Path, pathlib.Path | None, str | None, pathlib.Path, bool]:
+) -> tuple[pathlib.Path, pathlib.Path | None, pathlib.Path, bool]:
+    """Provision work sandbox dir, returning `(work_dir, company_dir, harness_home, resumed)`."""
     sandbox_root = rt.sandboxes_dir / work.work_id
-    work_clone, harness_home = sandbox_root / "repo", sandbox_root / "harness-home"
+    harness_home = sandbox_root / "harness-home"
+    resumed = harness_home.is_dir() and not harness_home.is_symlink()
     await rt.sandbox.provision_sandbox(work.work_id)
-
-    reused_sha = await _can_reuse_persistent_clone(
-        pathlib.Path(ws.root_path), work_clone, work.sandbox_base_sha
-    )
-    if reused_sha is not None and _ensure_reused_clone_git_remote(
-        work_clone,
-        remote_url=f"http://sourdough.local/git/{ws.slug}.git",
-        default_branch=ws.default_branch,
-        base_sha=reused_sha,
-    ):
-        harness_home.mkdir(mode=0o700, parents=True, exist_ok=True)
-        company_clone: pathlib.Path | None = None
-        company_base_sha: str | None = None
-        if ws.kind == "attached_git":
-            company_clone = sandbox_root / "company"
-            company_repo = pathlib.Path(company_ws.root_path)
-            company_base_sha = await _can_reuse_persistent_clone(
-                company_repo, company_clone, work.sandbox_company_base_sha
-            )
-            if company_base_sha is not None and not _ensure_reused_clone_git_remote(
-                company_clone,
-                remote_url="http://sourdough.local/git/company.git",
-                default_branch=company_ws.default_branch,
-                base_sha=company_base_sha,
-            ):
-                company_base_sha = None
-            if company_base_sha is None:
-                rmtree_nofollow_force(company_clone)
-                company_base_sha = await resolve_ref_sha(
-                    company_repo, f"refs/heads/{company_ws.default_branch}"
-                )
-                await clone_standalone(
-                    company_repo,
-                    company_clone,
-                    commit_sha=company_base_sha,
-                    remote_url="http://sourdough.local/git/company.git",
-                    default_branch=company_ws.default_branch,
-                    checkout_branch=True,
-                    author_name=agent.name,
-                    author_email=f"{agent.slug}@sourdough.local",
-                )
-                _persist_sandbox_bases_tx(rt, work.work_id, reused_sha, company_base_sha)
-        return work, reused_sha, work_clone, company_clone, company_base_sha, harness_home, True
-
-    rmtree_nofollow_force(sandbox_root)
-    sandbox_root.mkdir(parents=True, exist_ok=True)
-    harness_home.mkdir(mode=0o700, exist_ok=True)
-    work, base_sha, work_clone, company_clone, company_base_sha = await _prepare_run_clones(
-        rt,
-        work=work,
-        agent=agent,
-        ws=ws,
-        company_ws=company_ws,
-        run_clone_root=sandbox_root,
-        capabilities=capabilities,
-    )
-    _persist_sandbox_bases_tx(rt, work.work_id, base_sha, company_base_sha)
-    return work, base_sha, work_clone, company_clone, company_base_sha, harness_home, False
+    harness_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if ws.kind == "company":
+        rt.company_workspace_dir.mkdir(parents=True, exist_ok=True)
+        return rt.company_workspace_dir, None, harness_home, resumed
+    if ws.kind == "directory":
+        safe_root = assert_safe_external_workspace_root(rt.company_dir, pathlib.Path(ws.root_path))
+        return safe_root, rt.company_workspace_dir, harness_home, resumed
+    safe_repo_root = assert_safe_external_workspace_root(rt.company_dir, pathlib.Path(ws.root_path))
+    work_repo = sandbox_root / "repo"
+    if not ((work_repo / ".git").exists() and not work_repo.is_symlink()):
+        resumed = False
+        await clone_work_repo(
+            safe_repo_root,
+            work_repo,
+            default_branch=ws.default_branch,
+            author_name=agent.name,
+            author_email=f"{agent.slug}@sourdough.local",
+        )
+    return work_repo, rt.company_workspace_dir, harness_home, resumed
 
 
-async def _settle_run_sandbox(
-    rt: CompanyRuntime,
-    *,
-    is_persistent: bool,
-    work_id: str,
-    ephemeral_root: pathlib.Path,
-) -> None:
-    if not is_persistent:
-        rmtree_nofollow_force(ephemeral_root)
-        return
+async def _settle_run_sandbox(rt: CompanyRuntime, *, work_id: str) -> None:
     w_row = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (work_id,))
     if w_row is None or str(w_row["status"]) in TERMINAL_WORK_STATUSES:
         await destroy_work_sandbox(rt, work_id)
@@ -779,15 +527,7 @@ async def execute_claimed_run(
     run_id: str,
     trace_id: str,
 ) -> None:
-    """Prepare work-scoped or clean-room sandbox, register `0ms` tokens, run, and settle."""
-    capabilities = resolve_run_capabilities(
-        work.mode,
-        trust_level=work.trust_level,
-        agent_allowed_connectors=agent.allowed_connectors,
-        overrides=work.capabilities,
-    )
-    is_persistent = work.mode == "execute" and capabilities.can_use_git_workspace
-    run_clone_root = rt.clones_dir / run_id
+    """Prepare work-scoped sandbox, register `0ms` tokens, run harness, and settle."""
     mcp_token = new_ephemeral_token()
     llm_token: str | None = None
     finalized = False
@@ -797,7 +537,6 @@ async def execute_claimed_run(
         with rt.db.write_tx() as tx:
             company = get_company_required(rt, tx=tx)
             ws = get_workspace_by_id(rt, work.workspace_id, tx=tx)
-            company_ws = get_workspace_by_slug(rt, "company", tx=tx)
             shared_scopes = _build_shared_budget_scopes(
                 rt, tx, company=company, agent=agent, work=work
             )
@@ -808,35 +547,9 @@ async def execute_claimed_run(
                     for scope_key, cap, db_settled in shared_scopes
                 ),
             )
-        harness_home: pathlib.Path | None = None
-        resumed_sandbox = False
-        if is_persistent:
-            (
-                work,
-                base_sha,
-                work_clone,
-                company_clone,
-                company_base_sha,
-                harness_home,
-                resumed_sandbox,
-            ) = await _prepare_persistent_work_sandbox(
-                rt,
-                work=work,
-                agent=agent,
-                ws=ws,
-                company_ws=company_ws,
-                capabilities=capabilities,
-            )
-        else:
-            work, base_sha, work_clone, company_clone, company_base_sha = await _prepare_run_clones(
-                rt,
-                work=work,
-                agent=agent,
-                ws=ws,
-                company_ws=company_ws,
-                run_clone_root=run_clone_root,
-                capabilities=capabilities,
-            )
+        work_dir, company_dir, harness_home, resumed_sandbox = await _prepare_work_sandbox(
+            rt, work=work, agent=agent, ws=ws
+        )
 
         run_live = rt.db.fetchone(
             """
@@ -865,14 +578,10 @@ async def execute_claimed_run(
             agent_slug=agent.slug,
             workspace_id=ws.workspace_id,
             workspace_slug=ws.slug,
-            mode=work.mode,
-            base_sha=base_sha,
-            work_clone_dir=work_clone,
-            company_clone_dir=company_clone,
+            work_clone_dir=work_dir,
+            company_clone_dir=company_dir,
             trace_id=trace_id,
-            company_base_sha=company_base_sha,
             observed_update_seq=work.latest_update_seq,
-            capabilities=capabilities,
         )
         rt.mcp_tokens.register(ctx)
 
@@ -896,17 +605,20 @@ async def execute_claimed_run(
             )
 
         can_resume = (
-            is_persistent
-            and resumed_sandbox
+            resumed_sandbox
             and work.harness_session_id is not None
             and work.harness_session_harness == agent.harness
             and work.harness_session_agent_id == agent.agent_id
-            and harness_home is not None
             and harness_home.is_dir()
         )
         resume_session_id = work.harness_session_id if can_resume else None
         used_resume = resume_session_id is not None
-        prompt = _build_run_prompt(work=work, agent=agent, resume_session_id=resume_session_id)
+        prompt = _build_run_prompt(
+            work=work,
+            agent=agent,
+            resume_session_id=resume_session_id,
+            charter_dir=rt.charter_dir,
+        )
 
         spec = WorkerRunSpec(
             run_id=run_id,
@@ -916,10 +628,9 @@ async def execute_claimed_run(
             harness=agent.harness,
             harness_options=agent.harness_options,
             model=agent.model,
-            mode=work.mode,
             prompt=prompt,
-            work_dir=work_clone,
-            company_clone_dir=company_clone,
+            work_dir=work_dir,
+            company_clone_dir=company_dir,
             worker_plane_url=rt.worker_plane_url,
             mcp_token=mcp_token,
             llm_proxy_token=llm_token,
@@ -927,13 +638,13 @@ async def execute_claimed_run(
             log_path=rt.logs_dir / f"{run_id}.jsonl",
             timeout_seconds=company.policy.default_lease_seconds,
             trace_id=trace_id,
-            writable=capabilities.can_use_git_workspace,
+            writable=True,
             internal_network=rt.internal_network,
             is_production=rt.is_production,
             allow_host_auth=(not rt.is_production and not has_vault_provider),
             harness_home_dir=harness_home,
             resume_session_id=resume_session_id,
-            persistent_home=is_persistent,
+            persistent_home=True,
         )
         res = await rt.worker.run(spec)
         live_ctx = rt.mcp_tokens.get_by_run(run_id)
@@ -969,17 +680,52 @@ async def execute_claimed_run(
         rt.llm_proxy.revoke_run(run_id)
         rt.llm_proxy.mark_run_settled(run_id)
         try:
-            await _settle_run_sandbox(
-                rt,
-                is_persistent=is_persistent,
-                work_id=work.work_id,
-                ephemeral_root=run_clone_root,
-            )
+            await _settle_run_sandbox(rt, work_id=work.work_id)
         except Exception:
             logger.exception("Failed to settle sandbox for work_id=%s", work.work_id)
         finally:
             rt.unmark_work_active(work.work_id)
             rt.signal_wakeup()
+
+
+def _settle_natural_exit_tx(
+    rt: CompanyRuntime,
+    tx: WriteTransaction,
+    *,
+    work: WorkRecord,
+    agent: AgentRecord,
+    trace_id: str,
+    now: str,
+    observed_update_seq: int,
+) -> str:
+    """Settle a clean `exit 0` run: requeue on unseen founder steer, else mark `done`."""
+    live = tx.fetchone("SELECT latest_update_seq FROM work WHERE work_id = ?", (work.work_id,))
+    live_seq = int(live["latest_update_seq"]) if live is not None else work.latest_update_seq
+    if observed_update_seq < live_seq:
+        tx.execute(
+            "UPDATE work SET status = 'queued', lease_until = NULL, updated_at = ? "
+            "WHERE work_id = ? AND status = 'running'",
+            (now, work.work_id),
+        )
+        return "queued"
+    tx.execute(
+        "UPDATE work SET status = 'done', lease_until = NULL, completed_at = ?, updated_at = ? "
+        "WHERE work_id = ? AND status = 'running'",
+        (now, now, work.work_id),
+    )
+    wake_dependent_works_tx(rt, tx, finished_work_ids=(work.work_id,), terminal_status="done")
+    write_audit(
+        rt,
+        tx,
+        actor_type="agent",
+        actor_id=agent.agent_id,
+        event_type="work.completed",
+        resource_type="work",
+        resource_id=work.work_id,
+        detail={"agent_slug": agent.slug},
+        trace_id=trace_id,
+    )
+    return "done"
 
 
 def _update_work_session_tx(
@@ -992,7 +738,7 @@ def _update_work_session_tx(
     run_owned: bool,
     persisted_status: str,
 ) -> None:
-    if work.mode != "execute" or (not run_owned and persisted_status != "completed"):
+    if not run_owned and persisted_status != "completed":
         return
     if used_resume_session and persisted_status != "completed" and not res.killed:
         tx.execute(
@@ -1144,14 +890,13 @@ def _finalize_run(
                         """,
                         (now_iso, work.work_id),
                     )
-                elif res.exit_code == 0 and work.mode == "execute":
-                    settled_natural_status = settle_natural_exit_tx(
+                elif res.exit_code == 0:
+                    settled_natural_status = _settle_natural_exit_tx(
                         rt,
                         tx,
                         work=work,
                         agent=agent,
                         trace_id=trace_id,
-                        summary=res.summary or "",
                         now=now_iso,
                         observed_update_seq=(
                             observed_update_seq

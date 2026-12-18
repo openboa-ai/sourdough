@@ -7,13 +7,12 @@ import json
 import logging
 import secrets
 import threading
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
 
 from sourdough.domain.clock import format_utc
 from sourdough.domain.errors import NotFoundError, PausedError, UnauthorizedError, ValidationError
 from sourdough.domain.ids import new_id
-from sourdough.domain.policy import resolve_run_capabilities
 from sourdough.domain.types import (
     ActionRisk,
     ActionStatus,
@@ -22,8 +21,6 @@ from sourdough.domain.types import (
     AgentStatus,
     AuditEntryRecord,
     BudgetWindowKind,
-    ChangesetRecord,
-    ChangesetStatus,
     CompanyPolicy,
     CompanyRecord,
     CompanyStatus,
@@ -32,10 +29,6 @@ from sourdough.domain.types import (
     CostBasis,
     ExternalActionRecord,
     ExternalSignalRecord,
-    FindingOutcome,
-    FindingRecord,
-    FindingSeverity,
-    FindingStatus,
     FulfillmentStatus,
     OperationRule,
     ProposalActionKind,
@@ -44,7 +37,6 @@ from sourdough.domain.types import (
     RateLimitPolicy,
     ReconcileProbeStatus,
     ReconcileRule,
-    RunCapabilities,
     RunRecord,
     RunStatus,
     SecretRecord,
@@ -54,7 +46,6 @@ from sourdough.domain.types import (
     TriggerKind,
     TriggerRecord,
     TrustLevel,
-    WorkMode,
     WorkOrigin,
     WorkPriority,
     WorkRecord,
@@ -90,33 +81,10 @@ class ActiveRunContext:
     agent_slug: str
     workspace_id: str
     workspace_slug: str
-    mode: WorkMode
-    base_sha: str
     work_clone_dir: pathlib.Path
     company_clone_dir: pathlib.Path | None
     trace_id: str
-    company_base_sha: str | None = None
     observed_update_seq: int = 0
-    capabilities: RunCapabilities = field(default_factory=RunCapabilities)
-
-    def __post_init__(self) -> None:
-        """Clamp `capabilities` to never exceed the preset ceiling for `mode`."""
-        preset = resolve_run_capabilities(self.mode)
-        clamped = RunCapabilities(
-            can_push_main=preset.can_push_main and self.capabilities.can_push_main,
-            can_write_external=preset.can_write_external and self.capabilities.can_write_external,
-            can_read_external=preset.can_read_external and self.capabilities.can_read_external,
-            can_post_work=preset.can_post_work and self.capabilities.can_post_work,
-            can_manage_triggers=(
-                preset.can_manage_triggers and self.capabilities.can_manage_triggers
-            ),
-            can_record_verdict=preset.can_record_verdict,
-            can_use_git_workspace=(
-                preset.can_use_git_workspace and self.capabilities.can_use_git_workspace
-            ),
-            allowed_connectors=self.capabilities.allowed_connectors,
-        )
-        object.__setattr__(self, "capabilities", clamped)
 
 
 class McpTokenRegistry:
@@ -311,18 +279,23 @@ class CompanyRuntime:
         task.add_done_callback(self._bg_kill_tasks.discard)
 
     @property
-    def staging_dir(self) -> pathlib.Path:
-        """Return host-only ephemeral staging directory."""
-        return self.company_dir / "staging"
+    def charter_dir(self) -> pathlib.Path:
+        """Return founder-owned read-only charter and taste-anchor directory."""
+        return self.company_dir / "charter"
+
+    @property
+    def company_workspace_dir(self) -> pathlib.Path:
+        """Return built-in writable company workspace directory (`memory/`, `skills/`)."""
+        return self.company_dir / "company"
 
     @property
     def checks_dir(self) -> pathlib.Path:
-        """Return ephemeral air-gapped check/precheck directory (separate from `staging/`)."""
+        """Return ephemeral air-gapped precheck directory."""
         return self.company_dir / "checks"
 
     @property
     def clones_dir(self) -> pathlib.Path:
-        """Return untrusted ephemeral per-run clones directory (audits & isolated research)."""
+        """Return ephemeral run scratch directory."""
         return self.company_dir / "clones"
 
     @property
@@ -397,15 +370,6 @@ def _policy_int(data: Mapping[str, object], key: str, default: int) -> int:
     return raw
 
 
-def _policy_str_tuple(data: Mapping[str, object], key: str) -> tuple[str, ...]:
-    raw = data.get(key, ())
-    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)):
-        raise ValidationError("invalid_policy", f"Policy field {key!r} must be a list of strings.")
-    if not all(isinstance(x, str) for x in raw):
-        raise ValidationError("invalid_policy", f"Policy field {key!r} items must be strings.")
-    return tuple(raw)
-
-
 def parse_policy_json(raw: str) -> CompanyPolicy:
     """Decode `company.policy_json` into `CompanyPolicy`, ignoring removed legacy keys."""
     data = json.loads(raw) if raw else {}
@@ -428,8 +392,6 @@ def parse_policy_json(raw: str) -> CompanyPolicy:
         max_concurrent_runs=_policy_int(data, "max_concurrent_runs", d.max_concurrent_runs),
         default_lease_seconds=_policy_int(data, "default_lease_seconds", d.default_lease_seconds),
         max_tree_cost_micros=_policy_int(data, "max_tree_cost_micros", d.max_tree_cost_micros),
-        require_owner_approval_paths=_policy_str_tuple(data, "require_owner_approval_paths"),
-        audit_required_paths=_policy_str_tuple(data, "audit_required_paths"),
     )
 
 
@@ -450,7 +412,6 @@ def row_to_agent(row: Mapping[str, object]) -> AgentRecord:
     """Hydrate an `agents` SQLite row into `AgentRecord`."""
     opts_raw = json.loads(str(row["harness_options_json"] or "{}"))
     opts = tuple(sorted(opts_raw.items())) if isinstance(opts_raw, dict) else ()
-    writable = tuple(str(x) for x in json.loads(str(row["writable_paths_json"] or "[]")))
     raw_conn = row["allowed_connectors_json"]
     allowed_conn = (
         tuple(str(x) for x in json.loads(str(raw_conn))) if raw_conn is not None else None
@@ -463,7 +424,6 @@ def row_to_agent(row: Mapping[str, object]) -> AgentRecord:
         harness=str(row["harness"]),
         harness_options=opts,
         model=str(row["model"]),
-        writable_paths=writable,
         allowed_connectors=allowed_conn,
         daily_budget_micros=int(cast("int", row["daily_budget_micros"])),
         max_concurrent_runs=int(cast("int", row["max_concurrent_runs"])),
@@ -481,7 +441,6 @@ def row_to_workspace(row: Mapping[str, object]) -> WorkspaceRecord:
         kind=cast("WorkspaceKind", str(row["kind"])),
         root_path=str(row["root_path"]),
         default_branch=str(row["default_branch"]),
-        check_policy_json=str(row["check_policy_json"]),
         enabled=bool(row["enabled"]),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
@@ -538,7 +497,6 @@ def row_to_work(row: Mapping[str, object]) -> WorkRecord:
         instructions=str(row["instructions"]),
         origin=cast("WorkOrigin", str(row["origin"])),
         trust_level=cast("TrustLevel", str(row["trust_level"])),
-        mode=cast("WorkMode", str(row["mode"])),
         status=cast("WorkStatus", str(row["status"])),
         partition_key=str(row["partition_key"]),
         priority=cast("WorkPriority", int(cast("int", row["priority"]))),
@@ -553,26 +511,13 @@ def row_to_work(row: Mapping[str, object]) -> WorkRecord:
             str(row["wait_correlation_key"]) if row["wait_correlation_key"] is not None else None
         ),
         wait_since_at=str(row["wait_since_at"]) if row["wait_since_at"] is not None else None,
-        target_changeset_id=(
-            str(row["target_changeset_id"]) if row["target_changeset_id"] is not None else None
-        ),
         updates=updates,
         latest_update_seq=int(cast("int", row["latest_update_seq"])),
         failure_retries=int(cast("int", row["failure_retries"])),
-        audit_rounds=int(cast("int", row["audit_rounds"])),
         max_tree_cost_micros=(
             int(cast("int", row["max_tree_cost_micros"]))
             if row["max_tree_cost_micros"] is not None
             else None
-        ),
-        wip_ref=str(row["wip_ref"]) if row["wip_ref"] is not None else None,
-        company_wip_ref=(
-            str(row["company_wip_ref"]) if row.get("company_wip_ref") is not None else None
-        ),
-        capabilities=(
-            tuple(sorted(json.loads(str(row["capabilities_json"])).items()))
-            if row.get("capabilities_json")
-            else ()
         ),
         harness_session_id=(
             str(row["harness_session_id"]) if row.get("harness_session_id") is not None else None
@@ -588,14 +533,6 @@ def row_to_work(row: Mapping[str, object]) -> WorkRecord:
             else None
         ),
         harness_session_update_seq=int(cast("int", row.get("harness_session_update_seq") or 0)),
-        sandbox_base_sha=(
-            str(row["sandbox_base_sha"]) if row.get("sandbox_base_sha") is not None else None
-        ),
-        sandbox_company_base_sha=(
-            str(row["sandbox_company_base_sha"])
-            if row.get("sandbox_company_base_sha") is not None
-            else None
-        ),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),
         completed_at=str(row["completed_at"]) if row["completed_at"] is not None else None,
@@ -610,11 +547,9 @@ def row_to_run(row: Mapping[str, object]) -> RunRecord:
         agent_id=str(row["agent_id"]),
         harness=str(row["harness"]),
         model=str(row["model"]),
-        mode=cast("WorkMode", str(row["mode"])),
         status=cast("RunStatus", str(row["status"])),
         sandbox_id=str(row["sandbox_id"]) if row["sandbox_id"] is not None else None,
         trace_id=str(row["trace_id"]),
-        submit_attempts=int(cast("int", row["submit_attempts"])),
         started_at=str(row["started_at"]),
         finished_at=str(row["finished_at"]) if row["finished_at"] is not None else None,
         input_tokens=int(cast("int", row["input_tokens"])),
@@ -630,56 +565,6 @@ def row_to_run(row: Mapping[str, object]) -> RunRecord:
     )
 
 
-def row_to_changeset(row: Mapping[str, object]) -> ChangesetRecord:
-    """Hydrate a `changesets` SQLite row into `ChangesetRecord`."""
-    return ChangesetRecord(
-        changeset_id=str(row["changeset_id"]),
-        work_id=str(row["work_id"]),
-        run_id=str(row["run_id"]),
-        workspace_id=str(row["workspace_id"]),
-        agent_id=str(row["agent_id"]),
-        base_sha=str(row["base_sha"]),
-        checked_sha=str(row["checked_sha"]),
-        status=cast("ChangesetStatus", str(row["status"])),
-        pending_merge_id=(
-            str(row["pending_merge_id"]) if row["pending_merge_id"] is not None else None
-        ),
-        merge_sha=str(row["merge_sha"]) if row["merge_sha"] is not None else None,
-        reverted_sha=str(row["reverted_sha"]) if row["reverted_sha"] is not None else None,
-        undone_at=str(row["undone_at"]) if row["undone_at"] is not None else None,
-        check_receipt_json=(
-            str(row["check_receipt_json"]) if row["check_receipt_json"] is not None else None
-        ),
-        created_at=str(row["created_at"]),
-        updated_at=str(row["updated_at"]),
-    )
-
-
-def row_to_finding(row: Mapping[str, object]) -> FindingRecord:
-    """Hydrate a `findings` SQLite row into `FindingRecord`."""
-    return FindingRecord(
-        finding_id=str(row["finding_id"]),
-        work_id=str(row["work_id"]) if row["work_id"] is not None else None,
-        run_id=str(row["run_id"]) if row["run_id"] is not None else None,
-        agent_id=str(row["agent_id"]) if row["agent_id"] is not None else None,
-        audited_changeset_id=(
-            str(row["audited_changeset_id"]) if row["audited_changeset_id"] is not None else None
-        ),
-        supersedes_finding_id=(
-            str(row["supersedes_finding_id"]) if row["supersedes_finding_id"] is not None else None
-        ),
-        dedup_key=str(row["dedup_key"]) if row["dedup_key"] is not None else None,
-        severity=cast("FindingSeverity", str(row["severity"])),
-        title=str(row["title"]),
-        summary=str(row["summary"]),
-        evidence_json=str(row["evidence_json"]),
-        outcome=cast("FindingOutcome", str(row["outcome"])) if row["outcome"] is not None else None,
-        status=cast("FindingStatus", str(row["status"])),
-        created_at=str(row["created_at"]),
-        updated_at=str(row["updated_at"]),
-    )
-
-
 def row_to_proposal(row: Mapping[str, object]) -> ProposalRecord:
     """Hydrate a `proposals` SQLite row into `ProposalRecord`."""
     return ProposalRecord(
@@ -687,7 +572,6 @@ def row_to_proposal(row: Mapping[str, object]) -> ProposalRecord:
         work_id=str(row["work_id"]) if row["work_id"] is not None else None,
         run_id=str(row["run_id"]) if row["run_id"] is not None else None,
         agent_id=str(row["agent_id"]) if row["agent_id"] is not None else None,
-        changeset_id=str(row["changeset_id"]) if row["changeset_id"] is not None else None,
         external_action_id=(
             str(row["external_action_id"]) if row["external_action_id"] is not None else None
         ),
@@ -696,7 +580,6 @@ def row_to_proposal(row: Mapping[str, object]) -> ProposalRecord:
         action_kind=cast("ProposalActionKind", str(row["action_kind"])),
         title=str(row["title"]),
         summary=str(row["summary"]),
-        base_main_sha=str(row["base_main_sha"]) if row["base_main_sha"] is not None else None,
         payload_sha256=str(row["payload_sha256"]),
         payload_json=str(row["payload_json"]),
         status=cast("ProposalStatus", str(row["status"])),

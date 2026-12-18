@@ -9,10 +9,8 @@ from pydantic import BaseModel, ConfigDict, Field
 from sourdough.domain.types import (
     AgentStatus,
     ConnectorKind,
-    FindingStatus,
     SecretScope,
     TriggerKind,
-    WorkMode,
     WorkPriority,
 )
 
@@ -28,7 +26,6 @@ class InitCompanyRequest(StrictModel):
 
     name: str = Field(min_length=1, max_length=120)
     charter_md: str = "# Company Charter\n"
-    checks_json: str | None = None
 
 
 class UpdatePolicyRequest(StrictModel):
@@ -48,8 +45,8 @@ class AttachWorkspaceRequest(StrictModel):
 
     slug: str
     root_path: str
+    kind: Literal["git", "directory"] = "git"
     default_branch: str = "main"
-    check_policy_json: str = "{}"
 
 
 class UpdateWorkspaceRequest(StrictModel):
@@ -57,7 +54,6 @@ class UpdateWorkspaceRequest(StrictModel):
 
     enabled: bool | None = None
     default_branch: str | None = None
-    check_policy_json: str | None = None
 
 
 class WriteProtectedFileRequest(StrictModel):
@@ -77,7 +73,6 @@ class CreateAgentRequest(StrictModel):
     harness: str
     model: str
     harness_options: dict[str, object] = Field(default_factory=dict)
-    writable_paths: list[str] = Field(default_factory=list)
     allowed_connectors: list[str] | None = None
     daily_budget_micros: int = 10_000_000
     max_concurrent_runs: int = 2
@@ -119,12 +114,10 @@ class CreateWorkRequest(StrictModel):
     agent_slug: str | None = None
     workspace_id: str | None = None
     workspace_slug: str | None = None
-    mode: WorkMode = "execute"
     partition_key: str | None = None
     priority: WorkPriority = 2
     available_at: str | None = None
     claim_key: str | None = None
-    capabilities: dict[str, object] | None = None
     depends_on: list[str] = Field(default_factory=list)
     max_tree_cost_micros: int | None = None
 
@@ -141,12 +134,6 @@ class CancelWorkRequest(StrictModel):
     reason: str = "Cancelled by founder"
 
 
-class UndoChangesetRequest(StrictModel):
-    """`POST /api/v1/changesets/{changeset_id}/undo` payload."""
-
-    reason: str = "Founder 1-click undo"
-
-
 class ResolveProposalRequest(StrictModel):
     """`POST /api/v1/proposals/{proposal_id}/resolve` payload."""
 
@@ -154,12 +141,6 @@ class ResolveProposalRequest(StrictModel):
     expected_payload_sha256: str
     resolution_note: str = ""
     reconcile_outcome: Literal["succeeded", "failed"] | None = None
-
-
-class UpdateFindingRequest(StrictModel):
-    """`PATCH /api/v1/findings/{finding_id}` payload."""
-
-    status: FindingStatus
 
 
 class UpsertSecretRequest(StrictModel):

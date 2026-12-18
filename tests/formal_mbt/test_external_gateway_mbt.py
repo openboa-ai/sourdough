@@ -34,7 +34,7 @@ from sourdough.company.runtime import (
     row_to_connector,
     row_to_external_action,
 )
-from sourdough.company.work import create_work, record_finding
+from sourdough.company.work import create_work
 from sourdough.domain.policy import compute_mcp_tools_sha256
 from sourdough.domain.types import CompanyPolicy, OperationRule, ReconcileRule
 from sourdough.platform.egress.mcp_client import McpRugPullError, _filter_and_sanitize_tools
@@ -165,7 +165,6 @@ class _GatewayHarness:
         self.write_ids: dict[str, str] = {}
         self.write_idem: dict[str, str] = {}
         self.eagerly_probed: set[str] = set()
-        self.rug_finding_id = ""
 
     async def setup(self) -> None:
         co = await init_company(
@@ -477,17 +476,8 @@ class _GatewayHarness:
         mcp_conn = row_to_connector(dict(row))
         if kind == "mcp_rug_pull_block":
             # Drive REAL production pin verification (`_filter_and_sanitize_tools`)
-            with pytest.raises(McpRugPullError) as exc_rp:
+            with pytest.raises(McpRugPullError):
                 _filter_and_sanitize_tools(mcp_conn, _mcp_tool_objects(target), self.rt.scrubber)
-            f = record_finding(
-                self.rt,
-                severity="critical",
-                title="MCP rug-pull blocked",
-                summary=exc_rp.value.message,
-                evidence=dict(exc_rp.value.detail),
-                dedup_key=f"mcp_rug_pull:{self.mcp_connector_id}",
-            )
-            self.rug_finding_id = f.finding_id
         elif kind == "mcp_repin":
             updated = update_connector(
                 self.rt, self.mcp_connector_id, pinned_tools_sha256=_HASH_MAP[target]
@@ -495,13 +485,6 @@ class _GatewayHarness:
             # Verify production pin verification now accepts the re-pinned tool definitions
             disc = _filter_and_sanitize_tools(updated, _mcp_tool_objects(target), self.rt.scrubber)
             assert disc.tools_sha256 == _HASH_MAP[target]
-            if self.rug_finding_id:
-                with self.rt.db.write_tx() as tx:
-                    tx.execute(
-                        "UPDATE findings SET status = 'dismissed', updated_at = ? "
-                        "WHERE finding_id = ?",
-                        (self.rt.now_iso(), self.rug_finding_id),
-                    )
 
     def assert_parity(self, st: dict[str, object]) -> None:
         assert get_company(self.rt).status == str(st["companyStatus"])

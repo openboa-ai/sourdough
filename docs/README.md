@@ -14,10 +14,10 @@ Sourdough owns strictly the **agent-native Company OS seam** and its **external 
 | Domain | Owning Layer | Authoritative Specification |
 |---|---|---|
 | **Architecture & Vocabulary** | `domain/` (L0) | [System Architecture](architecture/system.md) · [Glossary & Naming Canon](architecture/glossary.md) · [Borrow-vs-Build & Module Blueprint](architecture/borrow-vs-build.md) |
-| **Storage & Dual-Plane Workspaces** | `platform/` (L1) | [Sovereign Node, SQLite WAL Schema & Workspaces](platform/storage.md) |
+| **Storage & Workspaces** | `platform/` (L1) | [Sovereign Node, SQLite WAL Schema & Workspaces](platform/storage.md) |
 | **Runtime, Harnesses, Sandbox & MCP** | `platform/` · `company/` | [Portable Harnesses, Sandbox Containment, LLM Proxy & MCP Tools](runtime/workers-and-mcp.md) |
 | **Security, External World & Policy** | `platform/` · `company/` | [Trust Boundaries, Secrets, External Gateway & Policy](security/boundaries-and-gateway.md) |
-| **Company OS** *(Unique 0->1)* | `company/` (L2) | [Operating Model, Verification Gate, Memory & Autonomy](company-os/operating-model.md) |
+| **Company OS** *(Unique 0->1)* | `company/` (L2) | [Operating Model, Memory & Autonomy](company-os/operating-model.md) |
 | **Interface & Verification** | `api/` (L3) · CI | [Headless API, CLI & Deployment Profiles](reference/api-and-cli.md) · [Verification, Measurement & Engineering Workflow](reference/verification.md) |
 | **Formal Protocol Specs** | `specs/formal/` | [Formal Protocol Specifications](../specs/formal/README.md) |
 | **Active RFCs** | Pre-merge only | [Proposed RFCs](rfcs/README.md) |

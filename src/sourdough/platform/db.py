@@ -129,7 +129,6 @@ class CompanyDatabase:
             str(r[1]) for r in self._writer.execute("PRAGMA table_info(work)").fetchall()
         }
         for col_name, col_def in (
-            ("capabilities_json", "TEXT"),
             ("harness_session_id", "TEXT"),
             ("harness_session_harness", "TEXT"),
             ("harness_session_agent_id", "TEXT"),
@@ -137,8 +136,6 @@ class CompanyDatabase:
                 "harness_session_update_seq",
                 "INTEGER NOT NULL DEFAULT 0 CHECK (harness_session_update_seq >= 0)",
             ),
-            ("sandbox_base_sha", "TEXT"),
-            ("sandbox_company_base_sha", "TEXT"),
         ):
             if col_name not in existing_cols:
                 self._writer.execute(f"ALTER TABLE work ADD COLUMN {col_name} {col_def}")

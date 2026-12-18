@@ -32,18 +32,12 @@ def _scenario_dev_security_and_init() -> dict[str, object]:
                 ).status_code
                 == 403
             )
-            checks = {
-                "checks": [
-                    {"name": "ok", "command": [sys.executable, "-c", "pass"], "timeout_seconds": 15}
-                ]
-            }
             init_res = node.api_json(
                 "POST",
                 "/api/v1/company/init",
                 json_body={
                     "name": "Eval Co",
                     "charter_md": "# Eval Co Charter\n",
-                    "checks_json": json.dumps(checks),
                 },
                 expected_status=201,
             )
@@ -80,7 +74,6 @@ def _scenario_dev_lifecycle_secrets_pause_and_restart() -> dict[str, object]:
                     "mandate": "Own shipping",
                     "harness": "scripted",
                     "model": "test-model",
-                    "writable_paths": ["company:src/**"],
                 },
                 expected_status=201,
             )
@@ -181,28 +174,11 @@ def _poll_work_terminal(
     raise TimeoutError(f"Work {work_id} did not reach terminal status within {timeout_seconds}s")
 
 
-def _scenario_live_standing_check_and_undo(
+def _scenario_live_artifact_delivery(
     *, harness: str, model: str, timeout_seconds: float
 ) -> dict[str, object]:
     with tempfile.TemporaryDirectory(prefix="sd-eval-live-") as tmp:
         cdir = pathlib.Path(tmp)
-        checks = {
-            "checks": [
-                {
-                    "name": "verify_artifact",
-                    "command": [
-                        sys.executable,
-                        "-c",
-                        (
-                            "import json; "
-                            "d = json.load(open('src/result.json')); "
-                            "assert d.get('status') == 'ready' and d.get('count') == 42"
-                        ),
-                    ],
-                    "timeout_seconds": 30,
-                }
-            ]
-        }
         with BlackBoxNode(cdir, sandbox="host") as node:
             node.api_json(
                 "POST",
@@ -210,7 +186,6 @@ def _scenario_live_standing_check_and_undo(
                 json_body={
                     "name": "Live Eval Co",
                     "charter_md": "# Live Eval Co\nDeliver verified JSON artifacts.\n",
-                    "checks_json": json.dumps(checks),
                 },
                 expected_status=201,
             )
@@ -223,7 +198,6 @@ def _scenario_live_standing_check_and_undo(
                     "mandate": "Deliver verified artifacts",
                     "harness": harness,
                     "model": model,
-                    "writable_paths": ["company:src/**"],
                 },
                 expected_status=201,
             )
@@ -232,11 +206,10 @@ def _scenario_live_standing_check_and_undo(
                 "/api/v1/work",
                 json_body={
                     "agent_slug": "builder",
-                    "title": "Publish verified src/result.json",
+                    "title": "Publish src/result.json",
                     "instructions": (
                         "Create `src/result.json` containing valid JSON with "
-                        '`{"status": "ready", "count": 42}`, commit it, run `git push`, '
-                        "and exit cleanly when complete."
+                        '`{"status": "ready", "count": 42}` and exit cleanly when complete.'
                     ),
                 },
                 expected_status=201,
@@ -244,17 +217,9 @@ def _scenario_live_standing_check_and_undo(
             wid = str(work["work_id"])
             detail = _poll_work_terminal(node, wid, timeout_seconds=timeout_seconds)
             work_obj = detail["work"]
-            changesets = detail.get("changesets", [])
             assert isinstance(work_obj, dict)
-            passed = (
-                work_obj.get("status") == "done"
-                and isinstance(changesets, list)
-                and len(changesets) >= 1
-                and isinstance(changesets[0], dict)
-                and bool(changesets[0].get("merge_sha"))
-            )
-            if passed and isinstance(changesets, list) and isinstance(changesets[0], dict):
-                chg_id = str(changesets[0]["changeset_id"])
+            passed = work_obj.get("status") == "done"
+            if passed:
                 f_res = node.api_json(
                     "GET",
                     "/api/v1/workspaces/company/file",
@@ -263,22 +228,9 @@ def _scenario_live_standing_check_and_undo(
                 )
                 parsed = json.loads(str(f_res["content"]))
                 passed = parsed == {"status": "ready", "count": 42}
-                undo = node.api_json(
-                    "POST",
-                    f"/api/v1/changesets/{chg_id}/undo",
-                    json_body={"reason": "Live eval undo check"},
-                    expected_status=200,
-                )
-                chg_after = undo.get("changeset")
-                passed = (
-                    passed
-                    and undo.get("already_reverted") is False
-                    and isinstance(chg_after, dict)
-                    and bool(chg_after.get("reverted_sha"))
-                )
             runs = detail.get("runs", [])
             return {
-                "name": "live_standing_check_and_undo",
+                "name": "live_artifact_delivery",
                 "passed": passed,
                 "harness": harness,
                 "model": model,
@@ -304,7 +256,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ]
     else:
         results = [
-            _scenario_live_standing_check_and_undo(
+            _scenario_live_artifact_delivery(
                 harness=ns.harness, model=ns.model, timeout_seconds=ns.timeout
             )
         ]

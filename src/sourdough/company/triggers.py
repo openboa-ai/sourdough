@@ -6,7 +6,6 @@ import datetime as dt
 import json
 import logging
 import pathlib
-import shutil
 import tempfile
 from typing import TYPE_CHECKING, Final
 
@@ -19,7 +18,7 @@ from sourdough.company.runtime import (
     row_to_trigger,
     write_audit,
 )
-from sourdough.company.work import create_work, record_finding
+from sourdough.company.work import create_work
 from sourdough.company.workspaces import get_workspace_by_slug
 from sourdough.domain.clock import format_utc
 from sourdough.domain.errors import (
@@ -30,9 +29,8 @@ from sourdough.domain.errors import (
     ValidationError,
 )
 from sourdough.domain.ids import new_id
-from sourdough.domain.policy import validate_capability_overrides
 from sourdough.domain.types import MIN_TRIGGER_INTERVAL_SECONDS
-from sourdough.platform.git_cli import clone_standalone, resolve_ref_sha
+from sourdough.platform.host_files import copy_tree_nofollow, rmtree_nofollow_force
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -104,14 +102,6 @@ def _validate_work_template(raw: Mapping[str, object] | None) -> dict[str, objec
                     "invalid_work_template",
                     f"work_template.{key} must be a non-empty string.",
                 )
-    if "capabilities" in tpl and tpl["capabilities"] is not None:
-        raw_caps = tpl["capabilities"]
-        if not isinstance(raw_caps, dict):
-            raise ValidationError(
-                "invalid_work_template",
-                "work_template.capabilities must be an object.",
-            )
-        tpl["capabilities"] = validate_capability_overrides(raw_caps)
     return tpl
 
 
@@ -294,18 +284,16 @@ async def _fire_single_trigger(
         rt.checks_dir.mkdir(parents=True, exist_ok=True)
         pre_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-pre-", dir=str(rt.checks_dir)))
         try:
-            repo_path = pathlib.Path(ws.root_path)
-            head_sha = await resolve_ref_sha(repo_path, f"refs/heads/{ws.default_branch}")
-            await clone_standalone(
-                repo_path, pre_dir, commit_sha=head_sha, default_branch=ws.default_branch
-            )
+            src_dir = pathlib.Path(ws.root_path)
+            if src_dir.is_dir():
+                copy_tree_nofollow(src_dir, pre_dir)
             res = await rt.sandbox.run_airgapped_command(
                 work_dir=pre_dir,
                 command=trg.precheck_cmd,
                 timeout_seconds=30,
             )
         finally:
-            shutil.rmtree(pre_dir, ignore_errors=True)
+            rmtree_nofollow_force(pre_dir)
         if res.exit_code == 1 and not res.timed_out:
             # Exit 1 = quiet `$0` skip (zero failure counter increment!)
             with rt.db.write_tx() as tx:
@@ -328,8 +316,6 @@ async def _fire_single_trigger(
     claim_key = str(tpl.get("claim_key") or f"trg:{trg.trigger_id}")
     prio_raw = int(tpl.get("priority", 2))
     prio: WorkPriority = 1 if prio_raw == 1 else (3 if prio_raw == 3 else 2)
-    raw_caps = tpl.get("capabilities")
-    tpl_caps = raw_caps if isinstance(raw_caps, dict) else None
     try:
         with rt.db.write_tx() as tx:
             assert_company_active(rt, tx=tx)
@@ -352,7 +338,6 @@ async def _fire_single_trigger(
                 partition_key=str(tpl.get("partition_key") or f"trg:{trg.trigger_id}"),
                 priority=prio,
                 claim_key=claim_key,
-                capabilities=tpl_caps,
                 trigger_id=trg.trigger_id,
                 actor_type="system",
                 actor_id="trigger_engine",
@@ -394,12 +379,13 @@ def _record_trigger_precheck_failure(
             (next_fails, 1 if tripped else 0, next_fire, now, trg.trigger_id),
         )
         if tripped:
-            record_finding(
+            write_audit(
                 rt,
-                severity="warning",
-                title=f"Trigger circuit breaker tripped: {trg.trigger_id}",
-                summary=f"Precheck failed {next_fails} consecutive times: {detail[:300]}",
-                evidence={"trigger_id": trg.trigger_id, "consecutive_failures": next_fails},
-                dedup_key=f"trigger_circuit:{trg.trigger_id}",
-                tx=tx,
+                tx,
+                actor_type="system",
+                actor_id="trigger_engine",
+                event_type="trigger.circuit_breaker_tripped",
+                resource_type="trigger",
+                resource_id=trg.trigger_id,
+                detail={"consecutive_failures": next_fails, "error": detail[:300]},
             )

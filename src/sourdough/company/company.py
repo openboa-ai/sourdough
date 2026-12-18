@@ -18,12 +18,10 @@ from sourdough.company.runtime import (
     sweep_terminal_sandboxes,
     write_audit,
 )
-from sourdough.company.verification_gate import converge_merging_changesets
 from sourdough.company.work import wake_dependent_works_tx
-from sourdough.company.workspaces import parse_standing_checks_json
 from sourdough.domain.errors import ConflictError, InvariantError, NotFoundError, ValidationError
 from sourdough.domain.ids import new_id
-from sourdough.domain.policy import normalize_scoped_glob, validate_harness_slug, validate_slug
+from sourdough.domain.policy import validate_harness_slug, validate_slug
 from sourdough.domain.types import (
     AgentRecord,
     AgentStatus,
@@ -31,9 +29,8 @@ from sourdough.domain.types import (
     CompanyPolicy,
     CompanyRecord,
 )
-from sourdough.platform.git_cli import init_bare_company_repo
 from sourdough.platform.harnesses.runner import scrub_harness_home_ephemeral_files
-from sourdough.platform.host_files import rmtree_nofollow_force
+from sourdough.platform.host_files import rmtree_nofollow_force, write_relpath_nofollow
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -46,25 +43,24 @@ async def init_company(
     *,
     name: str,
     charter_md: str = "# Company Charter\n",
-    checks_json: str | None = None,
     policy: CompanyPolicy | None = None,
 ) -> CompanyRecord:
-    """Initialize singleton Sovereign Node (`409` once initialized), seeding `company.git`."""
+    """Initialize singleton Sovereign Node (`409` once initialized) with `charter/` + `company/`."""
     if not name.strip():
         raise ValidationError("invalid_company_name", "Company name cannot be blank.")
-    checks_str = checks_json if checks_json is not None else json.dumps({"checks": []}, indent=2)
-    parse_standing_checks_json(checks_str)
-
     if rt.db.fetchone("SELECT 1 FROM company WHERE singleton_slot = 1") is not None:
         raise ConflictError("company_already_initialized", "Company is already initialized.")
 
-    company_git = rt.company_dir / "company.git"
-    initial_files = {
-        "COMPANY.md": charter_md,
-        ".sourdough/checks.json": checks_str,
-        "memory/company/founder-decisions.md": "# Founder Taste Anchors & Sovereign Decisions\n\n",
-    }
-    await init_bare_company_repo(company_git, initial_files=initial_files, default_branch="main")
+    rt.charter_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_relpath_nofollow(rt.charter_dir, "COMPANY.md", charter_md.encode("utf-8"), mode=0o600)
+    write_relpath_nofollow(
+        rt.charter_dir,
+        "founder-decisions.md",
+        b"# Founder Taste Anchors & Sovereign Decisions\n\n",
+        mode=0o600,
+    )
+    for subdir in ("memory/company", "memory/agents", "skills"):
+        (rt.company_workspace_dir / subdir).mkdir(parents=True, exist_ok=True)
 
     cid = new_id("company")
     wid = new_id("workspace")
@@ -85,11 +81,10 @@ async def init_company(
         tx.execute(
             """
             INSERT INTO workspaces
-              (workspace_id, slug, kind, root_path, default_branch, check_policy_json,
-               enabled, created_at, updated_at)
-            VALUES (?, 'company', 'company', ?, 'main', '{}', 1, ?, ?)
+              (workspace_id, slug, kind, root_path, default_branch, enabled, created_at, updated_at)
+            VALUES (?, 'company', 'company', ?, 'main', 1, ?, ?)
             """,
-            (wid, str(company_git), now, now),
+            (wid, str(rt.company_workspace_dir), now, now),
         )
         write_audit(
             rt,
@@ -132,8 +127,6 @@ def update_company_policy(rt: CompanyRuntime, policy_patch: Mapping[str, object]
             or parsed.max_tree_cost_micros < 0
         ):
             raise ValidationError("invalid_policy", "Policy ceilings and limits must be valid.")
-        for glob_spec in (*parsed.require_owner_approval_paths, *parsed.audit_required_paths):
-            normalize_scoped_glob(glob_spec)
         tx.execute(
             "UPDATE company SET policy_json = ?, updated_at = ? WHERE singleton_slot = 1",
             (json.dumps(parsed.to_dict(), sort_keys=True), now),
@@ -163,7 +156,6 @@ def create_agent(
     harness: str,
     model: str,
     harness_options: Mapping[str, object] | None = None,
-    writable_paths: Sequence[str] = (),
     allowed_connectors: Sequence[str] | None = None,
     daily_budget_micros: int = 10_000_000,
     max_concurrent_runs: int = 2,
@@ -177,9 +169,6 @@ def create_agent(
         raise ValidationError(
             "invalid_agent_bounds", "Budget >= 0 and max_concurrent_runs >= 1 required."
         )
-    norm_writable = [
-        f"{ws_s}:{g_s}" for ws_s, g_s in (normalize_scoped_glob(p) for p in writable_paths)
-    ]
     aid = new_id("agent")
     now = rt.now_iso()
     with rt.db.write_tx() as tx:
@@ -188,9 +177,9 @@ def create_agent(
             """
             INSERT INTO agents (
               agent_id, slug, name, mandate, harness, harness_options_json, model,
-              writable_paths_json, allowed_connectors_json, daily_budget_micros,
+              allowed_connectors_json, daily_budget_micros,
               max_concurrent_runs, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
             """,
             (
                 aid,
@@ -200,7 +189,6 @@ def create_agent(
                 clean_harness,
                 json.dumps(dict(harness_options or {}), sort_keys=True),
                 model.strip(),
-                json.dumps(norm_writable),
                 json.dumps(list(allowed_connectors)) if allowed_connectors is not None else None,
                 daily_budget_micros,
                 max_concurrent_runs,
@@ -398,7 +386,7 @@ async def pause_company(rt: CompanyRuntime, *, reason: str = "Founder pause") ->
     """Serialized `0ms` Pause: immediate revoke/kill -> lock -> DB paused -> re-revoke."""
     now = rt.now_iso()
     clean_reason = rt.scrubber.scrub_text(reason.strip() or "Paused by founder")
-    # 0ms revocation & immediate kill BEFORE waiting for any in-flight Git operation
+    # 0ms revocation & immediate kill BEFORE waiting for any in-flight pause-serialized work
     rt.mcp_tokens.revoke_all()
     rt.llm_proxy.revoke_all()
     await rt.worker.kill_all()
@@ -529,7 +517,7 @@ def _scrub_all_persistent_harness_homes(rt: CompanyRuntime) -> None:
 async def start_recover(rt: CompanyRuntime) -> dict[str, int]:
     """Unified crash convergence (`start == recover`) executed unconditionally on every startup."""
     reaped_sandboxes = await rt.sandbox.reap_orphans()
-    for ephemeral_dir in (rt.clones_dir, rt.staging_dir, rt.checks_dir):
+    for ephemeral_dir in (rt.clones_dir, rt.checks_dir):
         if ephemeral_dir.is_dir():
             for child in list(ephemeral_dir.iterdir()):
                 rmtree_nofollow_force(child)
@@ -544,8 +532,6 @@ async def start_recover(rt: CompanyRuntime) -> dict[str, int]:
 
     if rt.db.fetchone("SELECT 1 FROM company WHERE singleton_slot = 1") is None:
         return {"reaped_sandboxes": reaped_sandboxes}
-
-    converged_changesets = await converge_merging_changesets(rt)
 
     now = rt.now_iso()
     unknown_writes: list[str] = []
@@ -606,7 +592,6 @@ async def start_recover(rt: CompanyRuntime) -> dict[str, int]:
 
     return {
         "reaped_sandboxes": reaped_sandboxes + swept_sandboxes,
-        "converged_changesets": converged_changesets,
         "settled_proposals": settled_proposals,
         "interrupted_runs": interrupted_runs,
         "recovered_unknown_writes": len(unknown_writes),

@@ -86,7 +86,10 @@ def build_sandbox_provider(cfg: ServerConfig, *, company_tag: str) -> SandboxPro
     """Select and construct fail-closed `SandboxProvider` respecting `ENV=production`."""
     if cfg.sandbox == "oci":
         return OciSandboxProvider(
-            company_id=company_tag, image=cfg.oci_image, runtime=cfg.oci_runtime
+            company_id=company_tag,
+            company_dir=cfg.company_dir,
+            image=cfg.oci_image,
+            runtime=cfg.oci_runtime,
         )
     if cfg.sandbox == "host":
         return HostOsSandboxProvider(company_dir=cfg.company_dir, is_production=cfg.is_production)
@@ -103,11 +106,17 @@ def build_sandbox_provider(cfg: ServerConfig, *, company_tag: str) -> SandboxPro
     # auto selection: production strictly requires hardened OCI/MicroVM; dev falls back to host OS
     if cfg.is_production:
         return OciSandboxProvider(
-            company_id=company_tag, image=cfg.oci_image, runtime=cfg.oci_runtime
+            company_id=company_tag,
+            company_dir=cfg.company_dir,
+            image=cfg.oci_image,
+            runtime=cfg.oci_runtime,
         )
     for builder in (
         lambda: OciSandboxProvider(
-            company_id=company_tag, image=cfg.oci_image, runtime=cfg.oci_runtime
+            company_id=company_tag,
+            company_dir=cfg.company_dir,
+            image=cfg.oci_image,
+            runtime=cfg.oci_runtime,
         ),
         lambda: HostOsSandboxProvider(company_dir=cfg.company_dir, is_production=False),
     ):

@@ -16,9 +16,7 @@ from sourdough.api.schemas import (
     IngestSignalRequest,
     ResolveProposalRequest,
     SteerWorkRequest,
-    UndoChangesetRequest,
     UpdateConnectorRequest,
-    UpdateFindingRequest,
     UpsertSecretRequest,
 )
 from sourdough.company.company import list_audit_entries
@@ -37,16 +35,13 @@ from sourdough.company.signals import (
     list_signals,
     verify_raw_signal_signature,
 )
-from sourdough.company.verification_gate import list_changesets, undo_changeset
 from sourdough.company.work import (
     cancel_work_cascade,
     create_work,
     get_work_detail,
-    list_findings,
     list_work,
     read_run_logs,
     steer_work,
-    update_finding_status,
 )
 from sourdough.domain.errors import ValidationError
 
@@ -78,7 +73,6 @@ def _register_work_routes(router: APIRouter, rt: CompanyRuntime) -> None:
             instructions=body.instructions,
             origin="founder",
             trust_level="founder",
-            mode=body.mode,
             agent_id=body.agent_id,
             agent_slug=body.agent_slug,
             workspace_id=body.workspace_id,
@@ -87,7 +81,6 @@ def _register_work_routes(router: APIRouter, rt: CompanyRuntime) -> None:
             priority=body.priority,
             available_at=body.available_at,
             claim_key=body.claim_key,
-            capabilities=body.capabilities,
             depends_on=tuple(body.depends_on),
             max_tree_cost_micros=body.max_tree_cost_micros,
         )
@@ -110,15 +103,6 @@ def _register_work_routes(router: APIRouter, rt: CompanyRuntime) -> None:
     def _run_logs(run_id: str) -> dict[str, object]:
         return read_run_logs(rt, run_id)
 
-    @router.get("/changesets")
-    def _list_changesets(limit: int = 100) -> dict[str, object]:
-        return {"items": to_json_dict(list_changesets(rt, limit=limit))}
-
-    @router.post("/changesets/{changeset_id}/undo")
-    async def _undo_changeset(changeset_id: str, body: UndoChangesetRequest) -> dict[str, object]:
-        rec, already = await undo_changeset(rt, changeset_id=changeset_id, reason=body.reason)
-        return {"changeset": to_json_dict(rec), "already_reverted": already}
-
 
 def _register_governance_routes(router: APIRouter, rt: CompanyRuntime) -> None:
     @router.get("/proposals")
@@ -136,14 +120,6 @@ def _register_governance_routes(router: APIRouter, rt: CompanyRuntime) -> None:
             reconcile_outcome=body.reconcile_outcome,
         )
         return to_json_dict(rec)
-
-    @router.get("/findings")
-    def _list_findings(status: str | None = None, limit: int = 100) -> dict[str, object]:
-        return {"items": to_json_dict(list_findings(rt, status=status, limit=limit))}
-
-    @router.patch("/findings/{finding_id}")
-    def _update_finding(finding_id: str, body: UpdateFindingRequest) -> object:
-        return to_json_dict(update_finding_status(rt, finding_id, status=body.status))
 
     @router.get("/audit")
     def _list_audit(limit: int = 100) -> dict[str, object]:

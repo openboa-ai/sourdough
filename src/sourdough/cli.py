@@ -86,6 +86,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ws_att = ws_sub.add_parser("attach")
     p_ws_att.add_argument("--slug", required=True)
     p_ws_att.add_argument("--path", required=True)
+    p_ws_att.add_argument("--kind", choices=("git", "directory"), default="git")
     p_ws_att.add_argument("--branch", default="main")
 
     p_ag = sub.add_parser("agent", help="Agent commands.")
@@ -97,7 +98,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ag_add.add_argument("--harness", required=True)
     p_ag_add.add_argument("--model", required=True)
     p_ag_add.add_argument("--harness-option", action="append", default=[])
-    p_ag_add.add_argument("--writable-path", action="append", default=[])
     p_ag_add.add_argument("--allow-connector", action="append", default=None)
     p_ag_add.add_argument("--daily-budget-micros", type=int, default=10_000_000)
     p_ag_add.add_argument("--max-concurrent-runs", type=int, default=2)
@@ -117,12 +117,6 @@ def _build_parser() -> argparse.ArgumentParser:
     p_wk_cn = wk_sub.add_parser("cancel")
     p_wk_cn.add_argument("work_id")
     p_wk_cn.add_argument("--reason", default="Cancelled by founder")
-
-    p_cs = sub.add_parser("changeset", help="Changeset commands.")
-    cs_sub = p_cs.add_subparsers(dest="subcommand", required=True)
-    p_cs_un = cs_sub.add_parser("undo")
-    p_cs_un.add_argument("changeset_id")
-    p_cs_un.add_argument("--reason", default="Founder 1-click undo")
 
     p_sg = sub.add_parser("signal", help="Signal commands.")
     sg_sub = p_sg.add_subparsers(dest="subcommand", required=True)
@@ -201,7 +195,12 @@ def _dispatch_core(ns: argparse.Namespace, base_url: str, token: str) -> object:
             token=token,
             method="POST",
             path="/api/v1/workspaces",
-            body={"slug": ns.slug, "root_path": ns.path, "default_branch": ns.branch},
+            body={
+                "slug": ns.slug,
+                "root_path": ns.path,
+                "kind": ns.kind,
+                "default_branch": ns.branch,
+            },
         )
     if cmd == "briefing":
         return _api_request(base_url=base_url, token=token, method="GET", path="/api/v1/briefing")
@@ -233,7 +232,6 @@ def _dispatch_ops(ns: argparse.Namespace, base_url: str, token: str) -> object:
                 "harness": ns.harness,
                 "model": ns.model,
                 "harness_options": _parse_kv_options(ns.harness_option),
-                "writable_paths": ns.writable_path,
                 "allowed_connectors": ns.allow_connector,
                 "daily_budget_micros": ns.daily_budget_micros,
                 "max_concurrent_runs": ns.max_concurrent_runs,
@@ -268,14 +266,6 @@ def _dispatch_ops(ns: argparse.Namespace, base_url: str, token: str) -> object:
             token=token,
             method="POST",
             path=f"/api/v1/work/{ns.work_id}/cancel",
-            body={"reason": ns.reason},
-        )
-    if cmd == "changeset":
-        return _api_request(
-            base_url=base_url,
-            token=token,
-            method="POST",
-            path=f"/api/v1/changesets/{ns.changeset_id}/undo",
             body={"reason": ns.reason},
         )
     if cmd == "proposal":

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Final
 
 from sourdough.domain.errors import ForbiddenError, InvariantError, ValidationError
 from sourdough.domain.types import GuestPaths, SandboxCommandResult, SandboxLaunchSpec
+from sourdough.platform.host_files import assert_safe_sandbox_path
 from sourdough.platform.sandbox.env_policy import (
     SubprocessSandboxProcess,
     build_clean_host_env,
@@ -117,11 +118,7 @@ def _build_macos_sbpl(
 
 
 def _validate_non_company_root(company_dir: pathlib.Path, path: pathlib.Path) -> pathlib.Path:
-    res = path.resolve()
-    c_res = company_dir.resolve()
-    if res == c_res or c_res.is_relative_to(res):
-        raise ForbiddenError("unsafe_sandbox_path", f"Path overlaps company_dir root: {res}")
-    return res
+    return assert_safe_sandbox_path(company_dir, path)
 
 
 class HostOsSandboxProvider:
@@ -259,7 +256,7 @@ class HostOsSandboxProvider:
         timeout_seconds: int,
         env: Mapping[str, str] | None = None,
     ) -> SandboxCommandResult:
-        """Execute one standing check or precheck with zero network egress."""
+        """Execute one trigger precheck with zero network egress."""
         argv = self._wrap_command(
             work_dir=work_dir,
             command=command,

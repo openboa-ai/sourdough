@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Final
 
 from sourdough.domain.errors import ForbiddenError, InvariantError, ValidationError
 from sourdough.domain.types import GuestPaths, SandboxCommandResult, SandboxLaunchSpec
+from sourdough.platform.host_files import assert_safe_sandbox_path
 from sourdough.platform.sandbox.env_policy import (
     SubprocessSandboxProcess,
     build_docker_client_env,
@@ -53,6 +54,7 @@ class OciSandboxProvider:
         self,
         *,
         company_id: str,
+        company_dir: pathlib.Path | None = None,
         image: str = DEFAULT_OCI_IMAGE,
         docker_bin: str = "docker",
         runtime: str | None = None,
@@ -68,6 +70,7 @@ class OciSandboxProvider:
         if not (1 <= pids_limit <= 4096):
             raise ValidationError("invalid_oci_arg", "pids_limit must be in 1..4096.")
         self._company_id = validate_oci_token(company_id, "company_id")
+        self._company_dir = company_dir.resolve() if company_dir is not None else None
         self._image = validate_oci_flag(image, "image")
         self._runtime = validate_oci_token(runtime, "runtime") if runtime else None
         self._user = validate_oci_user(user if user is not None else _default_oci_user())
@@ -111,6 +114,18 @@ class OciSandboxProvider:
         cmd = clean_argv(command)
         cname = validate_oci_token(container_name, "container_name")
         net = validate_oci_network(network)
+        if self._company_dir is not None:
+            work_dir = assert_safe_sandbox_path(self._company_dir, work_dir)
+            if company_clone_dir is not None:
+                company_clone_dir = assert_safe_sandbox_path(self._company_dir, company_clone_dir)
+            extra_ro_mounts = tuple(
+                (assert_safe_sandbox_path(self._company_dir, src), dst)
+                for src, dst in extra_ro_mounts
+            )
+            extra_rw_mounts = tuple(
+                (assert_safe_sandbox_path(self._company_dir, src), dst)
+                for src, dst in extra_rw_mounts
+            )
         argv = [
             self._docker_bin,
             "run",
@@ -165,34 +180,61 @@ class OciSandboxProvider:
 
     async def spawn_worker(self, spec: SandboxLaunchSpec) -> SandboxProcess:
         """Spawn a hardened OCI container running the worker harness."""
+        work_dir = (
+            assert_safe_sandbox_path(self._company_dir, spec.work_dir)
+            if self._company_dir is not None
+            else spec.work_dir.resolve()
+        )
+        company_dir_mount = (
+            assert_safe_sandbox_path(self._company_dir, spec.company_clone_dir)
+            if (self._company_dir is not None and spec.company_clone_dir is not None)
+            else (spec.company_clone_dir.resolve() if spec.company_clone_dir is not None else None)
+        )
+        extra_ro = tuple(
+            (
+                assert_safe_sandbox_path(self._company_dir, src)
+                if self._company_dir is not None
+                else src.resolve(),
+                dst,
+            )
+            for src, dst in spec.extra_ro_mounts
+        )
+        extra_rw = tuple(
+            (
+                assert_safe_sandbox_path(self._company_dir, src)
+                if self._company_dir is not None
+                else src.resolve(),
+                dst,
+            )
+            for src, dst in spec.extra_rw_mounts
+        )
         if os.geteuid() == 0 and (uid_gid := parse_numeric_uid_gid(self._user)) is not None:
             uid, gid = uid_gid
-            prepare_tree_nofollow(spec.work_dir.resolve(), uid=uid, gid=gid, writable=spec.writable)
-            if spec.company_clone_dir is not None:
+            prepare_tree_nofollow(work_dir, uid=uid, gid=gid, writable=spec.writable)
+            if company_dir_mount is not None:
                 prepare_tree_nofollow(
-                    spec.company_clone_dir.resolve(),
+                    company_dir_mount,
                     uid=uid,
                     gid=gid,
                     writable=spec.company_clone_writable,
                 )
-            for mounts, is_rw in ((spec.extra_ro_mounts, False), (spec.extra_rw_mounts, True)):
-                for host_path, _ in mounts:
-                    hp = host_path.resolve()
+            for mounts, is_rw in ((extra_ro, False), (extra_rw, True)):
+                for hp, _ in mounts:
                     if hp.is_dir():
                         prepare_tree_nofollow(hp, uid=uid, gid=gid, writable=is_rw)
         cname = f"sd-wrk-{spec.run_id[-12:]}"
         env_map = dict(spec.env)
         argv = self.build_run_argv(
             container_name=cname,
-            work_dir=spec.work_dir,
+            work_dir=work_dir,
             command=spec.command,
             writable=spec.writable,
             network=spec.internal_network,
             env=env_map,
-            company_clone_dir=spec.company_clone_dir,
+            company_clone_dir=company_dir_mount,
             company_clone_writable=spec.company_clone_writable,
-            extra_ro_mounts=spec.extra_ro_mounts,
-            extra_rw_mounts=spec.extra_rw_mounts,
+            extra_ro_mounts=extra_ro,
+            extra_rw_mounts=extra_rw,
             work_id=spec.work_id,
         )
         client_env = build_docker_client_env(env_map)
@@ -219,14 +261,19 @@ class OciSandboxProvider:
         timeout_seconds: int,
         env: Mapping[str, str] | None = None,
     ) -> SandboxCommandResult:
-        """Execute a standing check inside an unconditionally `--network=none` container."""
+        """Execute a trigger precheck inside an unconditionally `--network=none` container."""
+        safe_work_dir = (
+            assert_safe_sandbox_path(self._company_dir, work_dir)
+            if self._company_dir is not None
+            else work_dir.resolve()
+        )
         if os.geteuid() == 0 and (uid_gid := parse_numeric_uid_gid(self._user)) is not None:
             uid, gid = uid_gid
-            prepare_tree_nofollow(work_dir.resolve(), uid=uid, gid=gid, writable=True)
+            prepare_tree_nofollow(safe_work_dir, uid=uid, gid=gid, writable=True)
         cname = f"sd-chk-{uuid.uuid4().hex[:12]}"
         argv = self.build_run_argv(
             container_name=cname,
-            work_dir=work_dir,
+            work_dir=safe_work_dir,
             command=command,
             writable=True,
             network="none",
@@ -234,7 +281,7 @@ class OciSandboxProvider:
         )
         return await exec_bounded_command(
             argv,
-            cwd=work_dir.resolve(),
+            cwd=safe_work_dir,
             env=build_docker_client_env(env),
             timeout_seconds=timeout_seconds,
             on_timeout_kill=(self._docker_bin, "kill", "--", cname),

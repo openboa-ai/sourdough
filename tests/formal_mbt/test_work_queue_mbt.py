@@ -395,9 +395,9 @@ class _WorkQueueHarness:
                 tx.execute(
                     """
                     INSERT INTO runs
-                      (run_id, work_id, agent_id, mode, harness, model, status,
+                      (run_id, work_id, agent_id, harness, model, status,
                        trace_id, cost_micros, cost_basis, started_at, finished_at)
-                    VALUES (?, ?, ?, 'execute', 'scripted', 'scripted-v1', 'completed', ?,
+                    VALUES (?, ?, ?, 'scripted', 'scripted-v1', 'completed', ?,
                             1000000, 'exact_proxy', ?, ?)
                     """,
                     (
