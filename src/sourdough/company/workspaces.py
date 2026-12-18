@@ -16,7 +16,7 @@ from sourdough.company.runtime import (
 from sourdough.domain.errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from sourdough.domain.ids import new_id
 from sourdough.domain.policy import normalize_repo_path, validate_slug
-from sourdough.platform.git_cli import read_file_at_ref, resolve_ref_sha
+from sourdough.platform.git_cli import get_safe_origin_url, read_file_at_ref, resolve_ref_sha
 from sourdough.platform.host_files import (
     assert_safe_external_workspace_root,
     read_relpath_nofollow,
@@ -87,6 +87,7 @@ async def attach_workspace(
         raise ValidationError("invalid_workspace_path", f"Workspace path not found: {repo_path}")
     if kind == "git":
         await resolve_ref_sha(repo_path, f"refs/heads/{default_branch}")
+        await get_safe_origin_url(repo_path)
     wid = new_id("workspace")
     now = rt.now_iso()
     with rt.db.write_tx() as tx:
@@ -158,26 +159,17 @@ def update_workspace(
     return row_to_workspace(dict(row))
 
 
-def _read_dir_file_safe(base_dir: pathlib.Path, rel_path: str) -> str:
-    return read_relpath_nofollow(base_dir, rel_path).decode("utf-8")
-
-
 async def read_workspace_file(rt: CompanyRuntime, workspace_slug: str, rel_path: str) -> str:
     """Read UTF-8 content of `rel_path` in `workspace_slug`."""
     ws = get_workspace_by_slug(rt, workspace_slug)
     norm = normalize_repo_path(rel_path)
-    if ws.kind == "company":
-        charter_name = _CHARTER_PATH_MAP.get(norm.lower())
-        if charter_name is not None:
-            return _read_dir_file_safe(rt.charter_dir, charter_name)
-        return _read_dir_file_safe(pathlib.Path(ws.root_path), norm)
+    if ws.kind == "company" and (cname := _CHARTER_PATH_MAP.get(norm.lower())) is not None:
+        return read_relpath_nofollow(rt.charter_dir, cname).decode("utf-8")
     if ws.kind == "git":
         return await read_file_at_ref(
-            pathlib.Path(ws.root_path),
-            norm,
-            ref=f"refs/heads/{ws.default_branch}",
+            pathlib.Path(ws.root_path), norm, ref=f"refs/heads/{ws.default_branch}"
         )
-    return _read_dir_file_safe(pathlib.Path(ws.root_path), norm)
+    return read_relpath_nofollow(pathlib.Path(ws.root_path), norm).decode("utf-8")
 
 
 async def write_protected_file(
@@ -191,17 +183,10 @@ async def write_protected_file(
     """Founder-only atomic update to `COMPANY.md` or `founder-decisions.md` in `charter/`."""
     ws = get_workspace_by_slug(rt, workspace_slug)
     if ws.kind != "company":
-        raise ForbiddenError(
-            "protected_file_company_only",
-            "Protected founder files live only in the built-in company workspace.",
-        )
+        raise ForbiddenError("protected_file_company_only", "Protected files live only in company.")
     norm = normalize_repo_path(rel_path)
-    charter_name = _CHARTER_PATH_MAP.get(norm.lower())
-    if charter_name is None:
-        raise ForbiddenError(
-            "unprotected_path",
-            f"Path {norm!r} is not a founder-protected charter file.",
-        )
+    if (charter_name := _CHARTER_PATH_MAP.get(norm.lower())) is None:
+        raise ForbiddenError("unprotected_path", f"Path {norm!r} is not founder-protected.")
     rt.charter_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     raw_bytes = content.encode("utf-8")
     write_relpath_nofollow(rt.charter_dir, charter_name, raw_bytes, mode=0o600)

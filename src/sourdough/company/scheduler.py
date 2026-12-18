@@ -423,6 +423,7 @@ def _build_run_prompt(
 ) -> str:
     if agent.harness == "scripted":
         return work.instructions
+    charter_block = _read_charter_context(charter_dir)
     if resume_session_id is not None:
         new_updates = [u for u in work.updates if u.seq > work.harness_session_update_seq]
         updates_block = "\n".join(f"- [seq={u.seq}] ({u.kind}) {u.note}" for u in new_updates[-20:])
@@ -432,9 +433,9 @@ def _build_run_prompt(
             else "Continue from your preserved workspace and conversation state.\n"
         )
         return (
+            f"{charter_block}"
             f"# Resumed Work `{work.work_id}` (latest_update_seq={work.latest_update_seq})\n{body}"
         )
-    charter_block = _read_charter_context(charter_dir)
     updates_block = "\n".join(f"- [seq={u.seq}] ({u.kind}) {u.note}" for u in work.updates[-10:])
     return (
         f"{charter_block}"

@@ -3838,5 +3838,51 @@ async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_an
         )
         tail = decisions_path.read_bytes()[-128:].decode("utf-8")
         assert "Always append cleanly past 4 MiB" in tail
+
+        # 4. Credential-bearing Git origin rejected fail-closed at attach & clone; clean URL ok
+        from sourdough.company.scheduler import _build_run_prompt
+        from sourdough.platform.git_cli import clone_work_repo
+
+        cred_repo = tmp_path / "cred_origin_repo"
+        init_external_git_repo(cred_repo)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(cred_repo),
+                "remote",
+                "add",
+                "origin",
+                "https://oauth2:super-secret-token@github.com/org/repo.git",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        with pytest.raises(ForbiddenError) as exc_att:
+            await attach_workspace(rt, slug="secret_origin", kind="git", root_path=str(cred_repo))
+        assert exc_att.value.code == "credential_bearing_git_origin"
+        with pytest.raises(ForbiddenError) as exc_cln:
+            await clone_work_repo(cred_repo, tmp_path / "should_not_clone")
+        assert exc_cln.value.code == "credential_bearing_git_origin"
+        assert not (tmp_path / "should_not_clone").exists()
+
+        # 5. Resumed harness prompt refreshes updated Charter & Taste Anchors
+        (rt.charter_dir / "COMPANY.md").write_text("# Updated Charter v2\n", encoding="utf-8")
+        codex_ag = create_agent(
+            rt,
+            slug="bob",
+            name="Bob",
+            mandate="Operate",
+            harness="codex",
+            model="gpt-6-luna",
+        )
+        resumed_prompt = _build_run_prompt(
+            work=delegated_child,
+            agent=codex_ag,
+            resume_session_id="thread-resumed-1",
+            charter_dir=rt.charter_dir,
+        )
+        assert "Updated Charter v2" in resumed_prompt
+        assert "Always append cleanly past 4 MiB" in resumed_prompt
     finally:
         rt.db.close()

@@ -5,9 +5,10 @@ from __future__ import annotations
 import asyncio
 import os
 import re
+import urllib.parse
 from typing import TYPE_CHECKING, Final
 
-from sourdough.domain.errors import InvariantError, NotFoundError, ValidationError
+from sourdough.domain.errors import ForbiddenError, InvariantError, NotFoundError, ValidationError
 from sourdough.platform.host_files import rmtree_nofollow_force
 
 if TYPE_CHECKING:
@@ -121,6 +122,30 @@ async def read_file_at_ref(
     return out
 
 
+async def get_safe_origin_url(repo_path: pathlib.Path) -> str | None:
+    """Return `origin` URL if configured, rejecting URLs carrying embedded credentials."""
+    rc, raw_url, _ = await run_git(
+        (*_repo_flag(repo_path), "remote", "get-url", "origin"), check=False, safe_dirs=(repo_path,)
+    )
+    url = raw_url.strip() if rc == 0 else ""
+    if not url:
+        return None
+    has_creds = (
+        (
+            (p := urllib.parse.urlsplit(url)).username is not None
+            or p.password is not None
+            or "@" in p.netloc
+        )
+        if "://" in url
+        else ("@" in url.split("/", 1)[0] and ":" in url.split("@", 1)[0])
+    )
+    if has_creds:
+        raise ForbiddenError(
+            "credential_bearing_git_origin", "Git origin URL must not embed credentials/userinfo."
+        )
+    return url
+
+
 async def clone_work_repo(
     repo_path: pathlib.Path,
     dest_dir: pathlib.Path,
@@ -129,23 +154,18 @@ async def clone_work_repo(
     author_name: str = "Sourdough Agent",
     author_email: str = "agent@sourdough.local",
 ) -> str:
-    """Create a standalone work-scoped Git clone preserving upstream `origin` if configured."""
+    """Create a standalone work-scoped Git clone preserving a credential-free `origin`."""
     branch = _validate_ref(default_branch)
     head_sha = await resolve_ref_sha(repo_path, f"refs/heads/{branch}")
+    origin_url = await get_safe_origin_url(repo_path)
     rmtree_nofollow_force(dest_dir)
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
     await run_git(
         ("clone", "--no-hardlinks", "--branch", branch, str(repo_path), str(dest_dir)),
         safe_dirs=(repo_path, dest_dir),
     )
-    # Preserve upstream remote URL when the source repo has an external origin.
-    rc, origin_url, _ = await run_git(
-        (*_repo_flag(repo_path), "remote", "get-url", "origin"),
-        check=False,
-        safe_dirs=(repo_path,),
-    )
-    if rc == 0 and origin_url.strip():
-        await run_git(("remote", "set-url", "origin", origin_url.strip()), cwd=dest_dir)
+    if origin_url is not None:
+        await run_git(("remote", "set-url", "origin", origin_url), cwd=dest_dir)
     await run_git(("config", "user.name", author_name), cwd=dest_dir)
     await run_git(("config", "user.email", author_email), cwd=dest_dir)
     return head_sha
