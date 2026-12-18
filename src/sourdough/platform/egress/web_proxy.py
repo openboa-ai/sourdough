@@ -225,6 +225,21 @@ def _http_error_bytes(code: int, reason: str, *, extra_header: str = "") -> byte
     ).encode("ascii") + body
 
 
+async def _close_writer_bounded(writer: asyncio.StreamWriter, *, timeout: float = 2.0) -> None:
+    """Close stream cleanly within `timeout`, aborting transport if graceful flush stalls."""
+    with contextlib.suppress(OSError, RuntimeError):
+        writer.close()
+    try:
+        await asyncio.wait_for(writer.wait_closed(), timeout=timeout)
+    except OSError, RuntimeError, TimeoutError:
+        with contextlib.suppress(OSError, RuntimeError):
+            writer.transport.abort()
+    except asyncio.CancelledError:
+        with contextlib.suppress(OSError, RuntimeError):
+            writer.transport.abort()
+        raise
+
+
 def _parse_host_ip(host: str) -> tuple[str | None, bool]:
     try:
         addr = unwrap_ip(host)
@@ -453,9 +468,7 @@ class WebEgressProxy:
         with contextlib.suppress(OSError, RuntimeError, TimeoutError):
             writer.write(payload)
             await asyncio.wait_for(writer.drain(), timeout=2.0)
-        with contextlib.suppress(OSError, RuntimeError, TimeoutError):
-            writer.close()
-            await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
+        await _close_writer_bounded(writer, timeout=2.0)
 
     async def _pipe(
         self, src: asyncio.StreamReader, dst: asyncio.StreamWriter, last_activity: list[float]
@@ -531,10 +544,9 @@ class WebEgressProxy:
                 if not t.done():
                     t.cancel()
             await asyncio.gather(c2u, u2c, return_exceptions=True)
+            close_timeout = min(2.0, self._idle_timeout)
             for w in (up_w, client_w):
-                with contextlib.suppress(OSError, RuntimeError):
-                    w.close()
-                    await w.wait_closed()
+                await _close_writer_bounded(w, timeout=close_timeout)
 
     def _hits_blocked_internal(self, pinned_ips: Sequence[str], port: int) -> bool:
         with self._lock:
@@ -600,9 +612,7 @@ class WebEgressProxy:
             return None
         up_r, up_w = upstream
         if not self._attach_upstream(grant.run_id, conn, up_w.transport):
-            with contextlib.suppress(OSError, RuntimeError):
-                up_w.close()
-                await up_w.wait_closed()
+            await _close_writer_bounded(up_w, timeout=min(2.0, self._idle_timeout))
             await self._send_and_close(client_w, _http_error_bytes(407, "Grant Revoked"))
             return None
         return up_r, up_w
@@ -710,10 +720,9 @@ class WebEgressProxy:
                 await self._bridge(reader, writer, up_r, up_w, single_response=not is_connect)
         finally:
             if not bridged:
-                with contextlib.suppress(OSError, RuntimeError):
-                    up_w.close()
-                with contextlib.suppress(OSError, RuntimeError):
-                    writer.close()
+                close_timeout = min(2.0, self._idle_timeout)
+                await _close_writer_bounded(up_w, timeout=close_timeout)
+                await _close_writer_bounded(writer, timeout=close_timeout)
 
     async def _handle_client(
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
@@ -751,6 +760,4 @@ class WebEgressProxy:
             if reserved is not None:
                 self._release_slot(reserved[0], reserved[1])
             if not writer.is_closing():
-                with contextlib.suppress(OSError, RuntimeError):
-                    writer.close()
-                    await writer.wait_closed()
+                await _close_writer_bounded(writer, timeout=min(2.0, self._idle_timeout))

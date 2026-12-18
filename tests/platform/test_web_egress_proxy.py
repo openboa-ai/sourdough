@@ -583,6 +583,48 @@ async def test_web_egress_proxy_dns_timeout_releases_slot_and_idle_expiry(
             writer.close()
             with contextlib.suppress(OSError, RuntimeError):
                 await writer.wait_closed()
+
+        # Backpressured peer that stops reading must abort cleanly and release the sole tunnel slot
+        async def _flood_tcp(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            try:
+                await asyncio.wait_for(r.read(2048), timeout=2.0)
+                chunk = b"x" * 65_536
+                for _ in range(256):
+                    w.write(chunk)
+                    await w.drain()
+            except OSError, RuntimeError, TimeoutError:
+                pass
+            finally:
+                w.close()
+
+        flood_srv = await asyncio.start_server(_flood_tcp, "127.0.0.1", 0)
+        assert flood_srv.sockets
+        flood_port = int(flood_srv.sockets[0].getsockname()[1])
+        fr, fw = await asyncio.open_connection("127.0.0.1", proxy_port)
+        try:
+            fw.write((f"CONNECT localhost:{flood_port} HTTP/1.1\r\n{auth_dns}\r\n\r\n").encode())
+            await fw.drain()
+            fhead = await asyncio.wait_for(fr.readuntil(b"\r\n\r\n"), timeout=2.0)
+            assert fhead.startswith(b"HTTP/1.1 200 ")
+            fw.write(_build_client_hello("localhost"))
+            await fw.drain()
+            # Intentionally stop reading from `fr` so proxy->client transport hits backpressure
+            await asyncio.sleep(0.8)
+            r_post_bp = await _raw_proxy_exchange(
+                proxy_port,
+                (
+                    f"GET http://localhost:{up_port}/after-backpressure HTTP/1.1\r\n"
+                    f"Host: localhost:{up_port}\r\n{auth_dns}\r\n\r\n"
+                ).encode(),
+                half_close=True,
+            )
+            assert r_post_bp.startswith((b"HTTP/1.0 200 ", b"HTTP/1.1 200 "))
+        finally:
+            fw.close()
+            with contextlib.suppress(OSError, RuntimeError):
+                await fw.wait_closed()
+            flood_srv.close()
+            await flood_srv.wait_closed()
     finally:
         unblock_dns.set()
         await proxy.stop()
