@@ -1,4 +1,4 @@
-"""`$0`-LLM `Briefing` omitting `no_op` silence while surfacing Presence, Stops, and Spend."""
+"""`$0`-LLM `Briefing` surfacing Presence, pending Stops, active Work, and exact Spend."""
 
 from __future__ import annotations
 
@@ -29,11 +29,12 @@ def get_briefing(rt: CompanyRuntime) -> dict[str, object]:
     ]
     running_rows = rt.db.fetchall("SELECT * FROM work WHERE status = 'running' LIMIT 100")
     waiting_rows = rt.db.fetchall("SELECT * FROM work WHERE status = 'waiting' LIMIT 100")
-    open_rows = rt.db.fetchall("SELECT * FROM work WHERE status = 'open' LIMIT 100")
+    open_rows = rt.db.fetchall(
+        "SELECT * FROM work WHERE status = 'queued' AND agent_id IS NULL LIMIT 100"
+    )
     recent_done_rows = rt.db.fetchall(
         "SELECT * FROM work WHERE status = 'done' ORDER BY completed_at DESC LIMIT 20"
     )
-    noop_count_row = rt.db.fetchone("SELECT COUNT(*) AS cnt FROM work WHERE status = 'no_op'")
 
     daily_row = rt.db.fetchone(
         """
@@ -70,7 +71,6 @@ def get_briefing(rt: CompanyRuntime) -> dict[str, object]:
             "running": len(running_rows),
             "waiting": len(waiting_rows),
             "open_board": len(open_rows),
-            "silent_no_op_omitted": int(noop_count_row["cnt"]) if noop_count_row else 0,
         },
         "spend": {
             "day_key": day_key,

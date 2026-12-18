@@ -32,7 +32,7 @@ def calculate_cost_micros(
             model_ref=model,
             provider_id=provider,
         )
-    except LookupError:
+    except LookupError, ValueError:
         return None, "unpriced_tokens"
     micros = int((calc.total_price * _MICROS_PER_USD).quantize(_ONE, rounding=ROUND_HALF_UP))
     basis: CostBasis = "exact_proxy" if exact_source else "harness_reported"

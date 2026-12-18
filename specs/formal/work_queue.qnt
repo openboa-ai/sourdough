@@ -4,8 +4,8 @@
 // Tree Cost Cap, and 0ms Company Pause.
 module work_queue {
   type WorkStatus =
-    | WNone | WOpen | WQueued | WRunning | WWaiting
-    | WBlocked | WDone | WNoOp | WFailed | WCancelled
+    | WNone | WQueued | WRunning | WWaiting
+    | WBlocked | WDone | WFailed | WCancelled
 
   type State = {
     companyStatus: str,
@@ -36,7 +36,7 @@ module work_queue {
 
   pure def partitionOf(w: str): str = if (w == "w2") "p2" else "p1"
   pure def isActive(s: WorkStatus): bool =
-    s == WOpen or s == WQueued or s == WRunning or s == WWaiting or s == WBlocked
+    s == WQueued or s == WRunning or s == WWaiting or s == WBlocked
 
   pure def runningCount(ws: str -> WorkStatus): int =
     WORKS.fold(0, (acc, w) => if (ws.get(w) == WRunning) acc + 1 else acc)
@@ -48,7 +48,7 @@ module work_queue {
     WORKS.exists(w => ws.get(w) == WRunning and partitionOf(w) == p)
 
   pure def depSatisfied(ws: str -> WorkStatus, dep: str, w: str): bool =
-    if (w != "w2" or dep == "none") true else (ws.get(dep) == WDone or ws.get(dep) == WNoOp)
+    if (w != "w2" or dep == "none") true else ws.get(dep) == WDone
 
   var st: State
 
@@ -80,7 +80,7 @@ module work_queue {
     st.workStatus.get(w) == WNone,
     st' = {
       ...st,
-      workStatus: st.workStatus.set(w, WOpen),
+      workStatus: st.workStatus.set(w, WQueued),
       owner: st.owner.set(w, "none"),
       lastOp: { kind: "post_open", target: w, actor: "system" },
     },
@@ -99,7 +99,7 @@ module work_queue {
 
   action claimOpenWork(w: str, a: str): bool = all {
     st.companyStatus == "active",
-    st.workStatus.get(w) == WOpen,
+    st.workStatus.get(w) == WQueued,
     st.owner.get(w) == "none",
     st' = {
       ...st,
@@ -256,7 +256,7 @@ module work_queue {
     st' = {
       ...st,
       depOfW2: "w3",
-      workStatus: st.workStatus.set("w3", WOpen).set("w2", WWaiting),
+      workStatus: st.workStatus.set("w3", WQueued).set("w2", WWaiting),
       owner: st.owner.set("w3", "none"),
       activeRuns: st.activeRuns.exclude(Set("w2")),
       lastOp: { kind: "post_dep_and_wait", target: "w2", actor: st.owner.get("w2") },
@@ -264,7 +264,7 @@ module work_queue {
   }
 
   action finishRunningWork(w: str): bool = {
-    nondet term = oneOf(Set(WDone, WNoOp, WFailed))
+    nondet term = oneOf(Set(WDone, WFailed))
     val wakesW2 = (w == "w3" and st.depOfW2 == "w3" and st.workStatus.get("w2") == WWaiting)
     val baseWs = st.workStatus.set(w, term)
     all {
@@ -413,8 +413,7 @@ module work_queue {
     st.seenExternalEventIds.subseteq(AUTHENTIC_EVENTS),
     st.treeSpend <= 2,
     st.triggerFailures <= 2,
-    WORKS.forall(w => st.workStatus.get(w) == WOpen implies st.owner.get(w) == "none"),
-    WORKS.forall(w => (isActive(st.workStatus.get(w)) and st.workStatus.get(w) != WOpen) implies st.owner.get(w) != "none"),
+    WORKS.forall(w => (isActive(st.workStatus.get(w)) and st.workStatus.get(w) != WQueued) implies st.owner.get(w) != "none"),
     WORKS.forall(w1 => WORKS.forall(w2 =>
       (w1 != w2 and st.workStatus.get(w1) == WRunning and st.workStatus.get(w2) == WRunning)
         implies partitionOf(w1) != partitionOf(w2)
@@ -435,7 +434,6 @@ module work_queue {
   val reachedDependencyFailureImmediateWake: bool = st.obs.contains("dep_failure_wake")
   val reachedCascadingCancel: bool = st.obs.contains("cascading_cancel")
   val reachedCrashLeaseRecovery: bool = st.obs.contains("lease_recovered")
-  val reachedSilentNoOpTerminal: bool = WORKS.exists(w => st.workStatus.get(w) == WNoOp)
   val reachedSignalDuplicateDropped: bool = st.obs.contains("signal_dedup_dropped")
   val reachedForgedSignalRejected: bool = st.obs.contains("forged_signal_rejected")
   val reachedTriggerCircuitBreaker: bool = st.obs.contains("trigger_circuit_tripped")

@@ -1444,3 +1444,142 @@ async def test_hostile_harness_home_scrub_and_acp_resume_fail_closed(
             on_log=lambda _: None,
         )
     assert acc_noload.session_id is None
+
+
+@pytest.mark.asyncio
+async def test_acp_usage_update_ignored_and_prompt_usage_recorded(
+    tmp_path: pathlib.Path,
+) -> None:
+    """ACP `UsageUpdate.used` (context size) is ignored; `PromptResponse.usage` is recorded."""
+    import types
+    from unittest.mock import patch
+
+    from acp import schema as acp_schema
+
+    from sourdough.platform.harnesses.acp import _HeadlessAcpClient, run_acp_session
+    from sourdough.platform.harnesses.usage import UsageAccumulator
+
+    acc_usage = UsageAccumulator()
+    client = _HeadlessAcpClient(acc_usage, lambda _: None)
+    await client.session_update(
+        "acp_u_1",
+        acp_schema.UsageUpdate(used=128_000, size=200_000),
+    )
+    assert acc_usage.input_tokens == 0
+    assert acc_usage.output_tokens == 0
+    assert acc_usage.saw_usage_event is False
+
+    class _DummyProc:
+        sandbox_id = "sb_acp_u"
+        stdin = object()
+        stdout = object()
+
+    class _UsageConn:
+        async def initialize(self, *, protocol_version: object) -> object:
+            _ = protocol_version
+            return types.SimpleNamespace(
+                agent_capabilities=types.SimpleNamespace(load_session=True)
+            )
+
+        async def new_session(self, **kwargs: object) -> object:
+            _ = kwargs
+            return types.SimpleNamespace(session_id="acp_usage_1")
+
+        async def prompt(self, **kwargs: object) -> acp_schema.PromptResponse:
+            _ = kwargs
+            return acp_schema.PromptResponse(
+                stop_reason="end_turn",
+                usage=acp_schema.Usage(
+                    total_tokens=1900,
+                    input_tokens=1200,
+                    output_tokens=300,
+                    cached_read_tokens=250,
+                    thought_tokens=150,
+                ),
+            )
+
+        async def close(self) -> None:
+            return None
+
+    spec = WorkerRunSpec(
+        run_id="run_acp_u",
+        work_id="wrk_acp_u",
+        agent_id="agt_1",
+        agent_slug="eng",
+        harness="acp_custom",
+        harness_options=(),
+        model="gpt-6.2-sol",
+        prompt="full",
+        work_dir=tmp_path,
+        company_clone_dir=None,
+        worker_plane_url="http://127.0.0.1:4311",
+        mcp_token="mcp-tok",
+        llm_proxy_token=None,
+        llm_provider=None,
+        log_path=tmp_path / "run_u.jsonl",
+        timeout_seconds=30,
+        trace_id="0" * 32,
+        writable=True,
+        persistent_home=True,
+        resume_session_id=None,
+    )
+    guest = GuestPaths(work_dir="/workspace", config_dir="/run/sourdough", tmp_dir="/tmp")
+    acc_prompt = UsageAccumulator()
+    with patch("sourdough.platform.harnesses.acp.acp.connect_to_agent", return_value=_UsageConn()):
+        await run_acp_session(
+            proc=_DummyProc(),  # type: ignore[arg-type]
+            spec=spec,
+            guest_paths=guest,
+            acc=acc_prompt,
+            on_log=lambda _: None,
+        )
+    assert acc_prompt.session_id == "acp_usage_1"
+    assert acc_prompt.saw_usage_event is True
+    assert acc_prompt.input_tokens == 1200
+    assert acc_prompt.cached_input_tokens == 250
+    assert acc_prompt.output_tokens == 450
+
+    # Disjoint ACP cached_read_tokens > input_tokens normalizes cleanly for genai-prices,
+    # placeholder zero usage never fakes $0, and malformed TokenUsage degrades safely.
+    from sourdough.platform.harnesses.acp import _record_prompt_usage
+
+    acc_disjoint = UsageAccumulator()
+    _record_prompt_usage(
+        acc_disjoint,
+        acp_schema.PromptResponse(
+            stop_reason="end_turn",
+            usage=acp_schema.Usage(
+                total_tokens=50_500,
+                input_tokens=100,
+                output_tokens=400,
+                cached_read_tokens=50_000,
+            ),
+        ),
+    )
+    assert acc_disjoint.input_tokens == 50_100
+    assert acc_disjoint.cached_input_tokens == 50_000
+    disjoint_micros, disjoint_basis = calculate_cost_micros(
+        model="gpt-4o", provider="openai", usage=acc_disjoint.to_usage(), exact_source=False
+    )
+    assert disjoint_basis == "harness_reported"
+    assert isinstance(disjoint_micros, int)
+    assert disjoint_micros > 0
+
+    acc_zero = UsageAccumulator()
+    _record_prompt_usage(
+        acc_zero,
+        acp_schema.PromptResponse(
+            stop_reason="end_turn",
+            usage=acp_schema.Usage(total_tokens=0, input_tokens=0, output_tokens=0),
+        ),
+    )
+    assert acc_zero.saw_usage_event is False
+
+    bad_micros, bad_basis = calculate_cost_micros(
+        model="gpt-4o",
+        provider="openai",
+        usage=TokenUsage(input_tokens=10, cached_input_tokens=500, output_tokens=5),
+        exact_source=False,
+    )
+    assert bad_micros is None
+    assert bad_basis == "unpriced_tokens"

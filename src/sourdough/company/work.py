@@ -153,7 +153,7 @@ def create_work(
     actor_id: str = "founder",
     tx: WriteTransaction | None = None,
 ) -> WorkRecord:
-    """Create one unified `Work` item (`open` if unassigned, `queued` if assigned)."""
+    """Create one unified `Work` item (`queued`; unclaimed on board when `agent_id IS NULL`)."""
     check_origin_trust_invariant(origin, trust_level)
     if not title.strip():
         raise ValidationError("invalid_title", "Work title cannot be blank.")
@@ -180,7 +180,7 @@ def create_work(
             policy_cap=company.policy.max_tree_cost_micros,
         )
 
-        status = "open" if resolved_agent is None else "queued"
+        status = "queued"
         part = (partition_key or f"{ws.slug}:{wid}").strip()
         inner_tx.execute(
             """
@@ -237,13 +237,13 @@ def create_work(
         with rt.db.write_tx() as new_tx:
             rec = _run_in_tx(new_tx)
     rt.events.publish("work.created", now, {"work_id": rec.work_id, "status": rec.status})
-    if rec.status == "queued":
+    if rec.status == "queued" and rec.agent_id is not None:
         rt.signal_wakeup()
     return rec
 
 
 def claim_open_work(rt: CompanyRuntime, *, work_id: str, agent_id: str) -> WorkRecord:
-    """Atomically claim an `open` board work (`WHERE status='open' AND agent_id IS NULL`)."""
+    """Atomically claim an unclaimed board work (`WHERE status='queued' AND agent_id IS NULL`)."""
     now = rt.now_iso()
     with rt.db.write_tx() as tx:
         ag_row = tx.fetchone("SELECT status FROM agents WHERE agent_id = ?", (agent_id,))
@@ -254,8 +254,8 @@ def claim_open_work(rt: CompanyRuntime, *, work_id: str, agent_id: str) -> WorkR
         cur = tx.execute(
             """
             UPDATE work
-            SET status = 'queued', agent_id = ?, updated_at = ?
-            WHERE work_id = ? AND status = 'open' AND agent_id IS NULL
+            SET agent_id = ?, updated_at = ?
+            WHERE work_id = ? AND status = 'queued' AND agent_id IS NULL
             """,
             (agent_id, now, work_id),
         )
@@ -379,7 +379,7 @@ def steer_work(
         rt.now_iso(),
         {"work_id": work_id, "latest_update_seq": rec.latest_update_seq},
     )
-    if rec.status == "queued":
+    if rec.status == "queued" and rec.agent_id is not None:
         rt.signal_wakeup()
     return rec
 
@@ -401,7 +401,7 @@ def _collect_active_descendants_tx(tx: WriteTransaction, root_work_id: str) -> l
         if cur_id in visited:
             continue
         visited.add(cur_id)
-        if status_map.get(cur_id) in {"open", "queued", "running", "waiting", "blocked"}:
+        if status_map.get(cur_id) in {"queued", "running", "waiting", "blocked"}:
             active_ids.append(cur_id)
         queue.extend(children_map.get(cur_id, ()))
     return active_ids
@@ -491,7 +491,7 @@ def _all_dependencies_done_tx(tx: WriteTransaction, dep_ids: Sequence[str]) -> b
     row = tx.fetchone(
         f"""
         SELECT COUNT(*) AS cnt FROM work
-        WHERE work_id IN ({placeholders}) AND status IN ('done', 'no_op')
+        WHERE work_id IN ({placeholders}) AND status = 'done'
         """,
         unique_deps,
     )
@@ -812,19 +812,27 @@ def request_decision_proposal(
 
 
 def list_work(
-    rt: CompanyRuntime, *, status: str | None = None, limit: int = 200
+    rt: CompanyRuntime,
+    *,
+    status: str | None = None,
+    unclaimed_only: bool = False,
+    limit: int = 200,
 ) -> tuple[WorkRecord, ...]:
-    """Return bounded list of `WorkRecord`s."""
+    """Return bounded list of `WorkRecord`s, optionally filtered by status and unclaimed state."""
     bounded = max(1, min(limit, 500))
+    clauses: list[str] = []
+    params: list[str | int] = []
     if status is not None:
-        rows = rt.db.fetchall(
-            "SELECT * FROM work WHERE status = ? ORDER BY priority ASC, created_at DESC LIMIT ?",
-            (status, bounded),
-        )
-    else:
-        rows = rt.db.fetchall(
-            "SELECT * FROM work ORDER BY priority ASC, created_at DESC LIMIT ?", (bounded,)
-        )
+        clauses.append("status = ?")
+        params.append(status)
+    if unclaimed_only:
+        clauses.append("agent_id IS NULL")
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(bounded)
+    rows = rt.db.fetchall(
+        f"SELECT * FROM work {where} ORDER BY priority ASC, created_at DESC LIMIT ?",
+        tuple(params),
+    )
     return tuple(row_to_work(dict(r)) for r in rows)
 
 

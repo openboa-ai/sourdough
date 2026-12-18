@@ -16,13 +16,11 @@ TriggerKind = Literal["cron", "timer", "signal"]
 WorkOrigin = Literal["founder", "agent", "peer", "trigger", "signal"]
 TrustLevel = Literal["founder", "system", "internal_peer", "untrusted_external"]
 WorkStatus = Literal[
-    "open",
     "queued",
     "running",
     "waiting",
     "blocked",
     "done",
-    "no_op",
     "failed",
     "cancelled",
 ]
@@ -75,11 +73,9 @@ ActorType = Literal["founder", "agent", "system"]
 PresenceState = Literal["waiting_on_you", "working", "quiet"]
 
 ACTIVE_WORK_STATUSES: Final[frozenset[WorkStatus]] = frozenset(
-    {"open", "queued", "running", "waiting", "blocked"}
+    {"queued", "running", "waiting", "blocked"}
 )
-TERMINAL_WORK_STATUSES: Final[frozenset[WorkStatus]] = frozenset(
-    {"done", "no_op", "failed", "cancelled"}
-)
+TERMINAL_WORK_STATUSES: Final[frozenset[WorkStatus]] = frozenset({"done", "failed", "cancelled"})
 SLUG_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_-]{0,63}\Z")
 HARNESS_SLUG_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
 MIN_TRIGGER_INTERVAL_SECONDS: Final[int] = 60

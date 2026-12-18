@@ -55,7 +55,7 @@ class _HeadlessAcpClient:
         update: object,
         **_kwargs: object,
     ) -> None:
-        """Record streamed ACP message chunks and usage notifications losslessly."""
+        """Record streamed ACP message chunks."""
         _ = session_id
         if isinstance(update, schema.AgentMessageChunk):
             content = update.content
@@ -63,10 +63,6 @@ class _HeadlessAcpClient:
                 self._chunks.append(content.text)
                 self._acc.last_summary = "".join(self._chunks).strip()[:2000]
                 self._on_log(content.text)
-        elif isinstance(update, schema.UsageUpdate):
-            used = getattr(update, "used", None)
-            if isinstance(used, int) and used > 0:
-                self._acc.set_totals(input_tokens=used)
 
     async def request_permission(
         self,
@@ -238,6 +234,34 @@ class AcpHarnessDriver:
         _ = (line, acc)
 
 
+def _non_neg_int(val: object) -> int | None:
+    if isinstance(val, int) and not isinstance(val, bool) and val >= 0:
+        return val
+    return None
+
+
+def _record_prompt_usage(acc: UsageAccumulator, prompt_resp: object) -> None:
+    usage = getattr(prompt_resp, "usage", None)
+    if usage is None:
+        return
+    in_tok = _non_neg_int(getattr(usage, "input_tokens", None))
+    out_tok = _non_neg_int(getattr(usage, "output_tokens", None))
+    cached_tok = _non_neg_int(getattr(usage, "cached_read_tokens", None))
+    thought_tok = _non_neg_int(getattr(usage, "thought_tokens", None))
+    raw_in = in_tok or 0
+    cached = cached_tok or 0
+    out = (out_tok or 0) + (thought_tok or 0)
+    # Normalize disjoint providers where `inputTokens` excludes `cachedReadTokens`.
+    effective_in = raw_in + cached if cached > raw_in else raw_in
+    if effective_in == 0 and cached == 0 and out == 0:
+        return
+    acc.set_totals(
+        input_tokens=effective_in,
+        cached_input_tokens=cached,
+        output_tokens=out,
+    )
+
+
 async def run_acp_session(
     *,
     proc: SandboxProcess,
@@ -290,10 +314,11 @@ async def run_acp_session(
             active_session_id = parsed_id
         if spec.resume_session_id or supports_load:
             acc.session_id = active_session_id
-        await conn.prompt(
+        prompt_resp = await conn.prompt(
             session_id=active_session_id,
             prompt=[schema.TextContentBlock(text=spec.prompt)],
         )
+        _record_prompt_usage(acc, prompt_resp)
     finally:
         with_close = getattr(conn, "close", None)
         if callable(with_close):

@@ -4503,6 +4503,19 @@ async def test_default_write_policy_open_reads_and_v2_to_v3_migration(
                 call_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
                 PRIMARY KEY (window_kind, scope_ref, window_key)
             ) STRICT;
+            CREATE TABLE work (
+                work_id TEXT PRIMARY KEY, parent_work_id TEXT, root_work_id TEXT NOT NULL,
+                agent_id TEXT, trigger_id TEXT, workspace_id TEXT NOT NULL,
+                title TEXT NOT NULL, instructions TEXT NOT NULL, origin TEXT NOT NULL,
+                trust_level TEXT NOT NULL, status TEXT NOT NULL, partition_key TEXT NOT NULL,
+                priority INTEGER NOT NULL, available_at TEXT NOT NULL, lease_until TEXT,
+                claim_key TEXT, depends_on_json TEXT NOT NULL DEFAULT '[]',
+                wait_connector_id TEXT, wait_correlation_key TEXT, wait_since_at TEXT,
+                updates_json TEXT NOT NULL DEFAULT '[]',
+                latest_update_seq INTEGER NOT NULL DEFAULT 0,
+                failure_retries INTEGER NOT NULL DEFAULT 0, max_tree_cost_micros INTEGER,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT
+            ) STRICT;
             INSERT INTO connectors VALUES (
                 'con_bad', 'broken', 'http', 'https://api.example.com', '["api.example.com"]',
                 '["GET"]', '["/**"]', '[]', NULL, '[]', '[]', NULL, 'sec_missing', NULL, '{{}}',
@@ -4524,4 +4537,219 @@ async def test_default_write_policy_open_reads_and_v2_to_v3_migration(
     finally:
         srv.shutdown()
         srv.server_close()
+        rt.db.close()
+
+
+@pytest.mark.asyncio
+async def test_v3_to_v4_work_status_migration_and_unclaimed_queued_isolation(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify v3->v4 open/no_op migration, unclaimed queued non-dispatch, and open_board filter."""
+    import sqlite3
+
+    from sourdough.company.briefing import get_briefing
+    from sourdough.company.work import claim_open_work, list_work
+    from sourdough.platform.db import SCHEMA_VERSION, CompanyDatabase
+
+    v3_dir = tmp_path / "v3_company"
+    v3_dir.mkdir(parents=True)
+    raw = sqlite3.connect(str(v3_dir / "state.db"))
+    now = "2026-06-15T10:00:00.000000Z"
+    raw.executescript(
+        f"""
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE company (
+            company_id TEXT PRIMARY KEY,
+            singleton_slot INTEGER NOT NULL UNIQUE CHECK (singleton_slot = 1),
+            name TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('active', 'paused')),
+            pause_reason TEXT, policy_json TEXT NOT NULL,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE agents (
+            agent_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+            mandate TEXT NOT NULL, harness TEXT NOT NULL, harness_options_json TEXT NOT NULL,
+            model TEXT NOT NULL, allowed_connectors_json TEXT,
+            daily_budget_micros INTEGER NOT NULL, max_concurrent_runs INTEGER NOT NULL,
+            status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE workspaces (
+            workspace_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL CHECK (kind IN ('company', 'git', 'directory')),
+            root_path TEXT NOT NULL, default_branch TEXT NOT NULL DEFAULT 'main',
+            enabled INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE secrets (
+            secret_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, scope TEXT NOT NULL,
+            version INTEGER NOT NULL, status TEXT NOT NULL,
+            created_at TEXT NOT NULL, rotated_at TEXT, revoked_at TEXT
+        ) STRICT;
+        CREATE TABLE connectors (
+            connector_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL CHECK (kind IN ('http', 'mcp')),
+            base_url TEXT NOT NULL, allowed_hosts_json TEXT NOT NULL,
+            default_write_policy TEXT NOT NULL DEFAULT 'approve',
+            operation_rules_json TEXT NOT NULL, reconcile_rules_json TEXT NOT NULL,
+            secret_id TEXT REFERENCES secrets(secret_id),
+            webhook_secret_id TEXT REFERENCES secrets(secret_id),
+            auth_injection_json TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE triggers (
+            trigger_id TEXT PRIMARY KEY, agent_id TEXT REFERENCES agents(agent_id),
+            kind TEXT NOT NULL, schedule_expr TEXT,
+            connector_id TEXT REFERENCES connectors(connector_id), signal_filter_json TEXT,
+            precheck_cmd_json TEXT, work_template_json TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1, next_fire_at TEXT, last_fired_at TEXT,
+            consecutive_failures INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE work (
+            work_id TEXT PRIMARY KEY, parent_work_id TEXT REFERENCES work(work_id),
+            root_work_id TEXT NOT NULL, agent_id TEXT REFERENCES agents(agent_id),
+            trigger_id TEXT REFERENCES triggers(trigger_id),
+            workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+            title TEXT NOT NULL, instructions TEXT NOT NULL, origin TEXT NOT NULL,
+            trust_level TEXT NOT NULL, status TEXT NOT NULL, partition_key TEXT NOT NULL,
+            priority INTEGER NOT NULL, available_at TEXT NOT NULL, lease_until TEXT,
+            claim_key TEXT, depends_on_json TEXT NOT NULL DEFAULT '[]',
+            wait_connector_id TEXT REFERENCES connectors(connector_id),
+            wait_correlation_key TEXT, wait_since_at TEXT,
+            updates_json TEXT NOT NULL DEFAULT '[]', latest_update_seq INTEGER NOT NULL DEFAULT 0,
+            failure_retries INTEGER NOT NULL DEFAULT 0, max_tree_cost_micros INTEGER,
+            harness_session_id TEXT, harness_session_harness TEXT,
+            harness_session_agent_id TEXT, harness_session_update_seq INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT
+        ) STRICT;
+        CREATE TABLE runs (
+            run_id TEXT PRIMARY KEY, work_id TEXT NOT NULL REFERENCES work(work_id),
+            agent_id TEXT NOT NULL REFERENCES agents(agent_id), harness TEXT NOT NULL,
+            model TEXT NOT NULL, status TEXT NOT NULL, sandbox_id TEXT,
+            trace_id TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT,
+            input_tokens INTEGER NOT NULL DEFAULT 0, cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0, cost_micros INTEGER,
+            cost_basis TEXT NOT NULL, exit_code INTEGER, log_path TEXT, summary TEXT
+        ) STRICT;
+        CREATE TABLE external_actions (
+            external_action_id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE,
+            work_id TEXT NOT NULL REFERENCES work(work_id),
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            agent_id TEXT NOT NULL REFERENCES agents(agent_id),
+            connector_id TEXT NOT NULL REFERENCES connectors(connector_id),
+            action_risk TEXT NOT NULL, amount_micros INTEGER, budget_window_key TEXT,
+            budget_reserved INTEGER NOT NULL DEFAULT 0, method TEXT NOT NULL, path TEXT NOT NULL,
+            request_sha256 TEXT NOT NULL, request_json TEXT NOT NULL, status TEXT NOT NULL,
+            reconcile_probe_status TEXT NOT NULL DEFAULT 'none', response_status INTEGER,
+            response_summary_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE proposals (
+            proposal_id TEXT PRIMARY KEY, work_id TEXT REFERENCES work(work_id),
+            run_id TEXT REFERENCES runs(run_id), agent_id TEXT REFERENCES agents(agent_id),
+            external_action_id TEXT REFERENCES external_actions(external_action_id),
+            dedup_key TEXT, stop_kind TEXT NOT NULL, action_kind TEXT NOT NULL,
+            title TEXT NOT NULL, summary TEXT NOT NULL, payload_sha256 TEXT NOT NULL,
+            payload_json TEXT NOT NULL, status TEXT NOT NULL, resolution_note TEXT,
+            fulfillment_status TEXT NOT NULL DEFAULT 'none',
+            created_at TEXT NOT NULL, resolved_at TEXT
+        ) STRICT;
+        CREATE TABLE external_signals (
+            external_signal_id TEXT PRIMARY KEY,
+            connector_id TEXT NOT NULL REFERENCES connectors(connector_id),
+            external_event_id TEXT NOT NULL, correlation_key TEXT, occurred_at TEXT NOT NULL,
+            received_at TEXT NOT NULL, payload_sha256 TEXT NOT NULL, payload_json TEXT NOT NULL,
+            routed_work_id TEXT REFERENCES work(work_id)
+        ) STRICT;
+        CREATE TABLE budget_windows (
+            window_kind TEXT NOT NULL CHECK (window_kind IN (
+                'company_daily', 'company_monthly', 'agent_daily'
+            )),
+            scope_ref TEXT NOT NULL, window_key TEXT NOT NULL,
+            spent_micros INTEGER NOT NULL DEFAULT 0,
+            financial_committed_micros INTEGER NOT NULL DEFAULT 0,
+            call_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+            PRIMARY KEY (window_kind, scope_ref, window_key)
+        ) STRICT;
+        CREATE TABLE audit_log (
+            audit_id TEXT PRIMARY KEY, occurred_at TEXT NOT NULL, trace_id TEXT, span_id TEXT,
+            actor_type TEXT NOT NULL, actor_id TEXT NOT NULL, event_type TEXT NOT NULL,
+            resource_type TEXT NOT NULL, resource_id TEXT NOT NULL, detail_json TEXT NOT NULL
+        ) STRICT;
+        INSERT INTO company VALUES (
+            'cmp_3', 1, 'V3 Co', 'active', NULL, '{{}}', '{now}', '{now}'
+        );
+        INSERT INTO agents VALUES (
+            'agt_3', 'eng', 'Eng', 'Build', 'scripted', '{{}}', 'scripted-v1', NULL,
+            1000000, 1, 'active', '{now}', '{now}'
+        );
+        INSERT INTO workspaces VALUES (
+            'ws_3', 'company', 'company', '{v3_dir / "company"}', 'main', 1, '{now}', '{now}'
+        );
+        INSERT INTO work VALUES (
+            'wrk_open_v3', NULL, 'wrk_open_v3', NULL, NULL, 'ws_3', 'Legacy open', 'Claim me',
+            'founder', 'founder', 'open', 'p_open', 2, '{now}', NULL, 'ck_open', '[]', NULL, NULL,
+            NULL, '[]', 0, 0, NULL, NULL, NULL, NULL, 0, '{now}', '{now}', NULL
+        );
+        INSERT INTO work VALUES (
+            'wrk_noop_v3', NULL, 'wrk_noop_v3', 'agt_3', NULL, 'ws_3', 'Legacy noop', 'Quiet',
+            'founder', 'founder', 'no_op', 'p_noop', 2, '{now}', NULL, NULL, '[]', NULL, NULL,
+            NULL, '[]', 0, 0, NULL, NULL, NULL, NULL, 0, '{now}', '{now}', NULL
+        );
+        PRAGMA user_version = 3;
+        """
+    )
+    raw.close()
+
+    v4_db = CompanyDatabase(v3_dir)
+    try:
+        assert v4_db.schema_version == SCHEMA_VERSION
+        w_open = v4_db.fetchone("SELECT status, agent_id FROM work WHERE work_id = 'wrk_open_v3'")
+        assert w_open is not None
+        assert str(w_open["status"]) == "queued"
+        assert w_open["agent_id"] is None
+        w_noop = v4_db.fetchone(
+            "SELECT status, completed_at FROM work WHERE work_id = 'wrk_noop_v3'"
+        )
+        assert w_noop is not None
+        assert str(w_noop["status"]) == "done"
+        assert str(w_noop["completed_at"]) == now
+        assert v4_db.fetchall("PRAGMA foreign_key_check") == []
+    finally:
+        v4_db.close()
+
+    # Unclaimed queued work is visible on open_board/briefing/unclaimed_only, never dispatched
+    rt, _ = make_mbt_runtime(tmp_path / "unclaimed_co")
+    try:
+        await init_company(rt, name="Board Co")
+        eng = create_agent(
+            rt,
+            slug="eng",
+            name="Eng",
+            mandate="Build",
+            harness="scripted",
+            model="scripted-v1",
+        )
+        unclaimed = create_work(
+            rt,
+            title="Board item",
+            instructions="Pick me up",
+            origin="founder",
+            trust_level="founder",
+        )
+        assert unclaimed.status == "queued"
+        assert unclaimed.agent_id is None
+        assert _claim_next_work_for_run(rt) is None
+        assert [w.work_id for w in list_work(rt, status="queued", unclaimed_only=True)] == [
+            unclaimed.work_id
+        ]
+        brief = get_briefing(rt)
+        counts = cast("dict[str, int]", brief["counts"])
+        assert counts["open_board"] == 1
+        assert "silent_no_op_omitted" not in counts
+        claimed = claim_open_work(rt, work_id=unclaimed.work_id, agent_id=eng.agent_id)
+        assert claimed.status == "queued"
+        assert claimed.agent_id == eng.agent_id
+        assert list_work(rt, status="queued", unclaimed_only=True) == ()
+        dispatched = _claim_next_work_for_run(rt)
+        assert dispatched is not None
+        assert dispatched[0].work_id == unclaimed.work_id
+    finally:
         rt.db.close()

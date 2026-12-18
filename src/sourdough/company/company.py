@@ -335,7 +335,7 @@ def update_agent(
                 UPDATE work
                 SET harness_session_id = NULL, harness_session_harness = NULL,
                     harness_session_agent_id = NULL, updated_at = ?
-                WHERE agent_id = ? AND status NOT IN ('done', 'no_op', 'failed', 'cancelled')
+                WHERE agent_id = ? AND status NOT IN ('done', 'failed', 'cancelled')
                   AND harness_session_id IS NOT NULL
                 """,
                 (now, agent_id),

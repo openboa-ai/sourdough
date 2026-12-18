@@ -317,7 +317,7 @@ class CompanyRuntime:
         self.wakeup_event.set()
 
 
-TERMINAL_WORK_STATUSES: frozenset[str] = frozenset({"done", "no_op", "failed", "cancelled"})
+TERMINAL_WORK_STATUSES: frozenset[str] = frozenset({"done", "failed", "cancelled"})
 
 
 def _is_safe_sandbox_key(key: str) -> bool:

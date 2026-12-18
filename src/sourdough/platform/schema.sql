@@ -1,5 +1,5 @@
 -- Authoritative 13-table STRICT SQLite 3.45+ WAL schema for Sourdough Sovereign Node.
--- Schema version: PRAGMA user_version = 3.
+-- Schema version: PRAGMA user_version = 4.
 
 -- =============================================================================
 -- 1. Organization, Work & Workspaces (6 Tables)
@@ -75,8 +75,8 @@ CREATE TABLE IF NOT EXISTS work (
     ),
     status TEXT NOT NULL CHECK (
         status IN (
-            'open', 'queued', 'running', 'waiting', 'blocked',
-            'done', 'no_op', 'failed', 'cancelled'
+            'queued', 'running', 'waiting', 'blocked',
+            'done', 'failed', 'cancelled'
         )
     ),
     partition_key TEXT NOT NULL CHECK (length(trim(partition_key)) > 0),
@@ -103,11 +103,7 @@ CREATE TABLE IF NOT EXISTS work (
         (origin = 'signal' AND trust_level = 'untrusted_external')
         OR (origin != 'signal' AND trust_level != 'untrusted_external')
     ),
-    CHECK (
-        (status = 'open' AND agent_id IS NULL)
-        OR status = 'cancelled'
-        OR (status NOT IN ('open', 'cancelled') AND agent_id IS NOT NULL)
-    )
+    CHECK (status IN ('queued', 'cancelled') OR agent_id IS NOT NULL)
 ) STRICT;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_work_running_partition
@@ -115,7 +111,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_work_running_partition
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_work_active_claim_key
     ON work(claim_key)
-    WHERE claim_key IS NOT NULL AND status IN ('open', 'queued', 'running', 'waiting', 'blocked');
+    WHERE claim_key IS NOT NULL AND status IN ('queued', 'running', 'waiting', 'blocked');
 
 CREATE INDEX IF NOT EXISTS idx_work_dispatch
     ON work(status, priority, available_at);

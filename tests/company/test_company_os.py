@@ -338,7 +338,7 @@ async def test_init_workspaces_charter_protection_and_open_board(
         trust_level="founder",
         workspace_id=ws_git.workspace_id,
     )
-    assert open_w.status == "open"
+    assert open_w.status == "queued"
     assert open_w.agent_id is None
 
     claimed = claim_open_work(runtime, work_id=open_w.work_id, agent_id=eng1.agent_id)
