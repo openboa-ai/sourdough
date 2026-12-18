@@ -18,7 +18,7 @@ from sourdough.platform.host_files import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Mapping, Sequence
 
 DEFAULT_GIT_TIMEOUT_SECONDS: Final[float] = 60.0
 _GIT_SHA_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{40}\Z")
@@ -90,9 +90,10 @@ async def run_git(
     out = out_b.decode("utf-8", errors="replace")
     err = err_b.decode("utf-8", errors="replace")
     if check and code != 0:
+        sub = next((a for a in args if not a.startswith("-") and "/" not in a), "cmd")
         raise InvariantError(
             "git_command_failed",
-            f"git {' '.join(args[:3])} failed (rc={code}): {err.strip() or out.strip()}",
+            f"git {sub} failed (rc={code}): {err.strip() or out.strip()}",
         )
     return code, out, err
 
@@ -148,7 +149,7 @@ async def resolve_ref_sha(repo_path: pathlib.Path, ref: str = "HEAD") -> str:
         safe_dirs=(repo_path,),
     )
     if code != 0:
-        raise NotFoundError("git_ref_not_found", f"Git ref {ref!r} not found in {repo_path}.")
+        raise NotFoundError("git_ref_not_found", f"Git ref {ref!r} not found.")
     return _validate_sha(out.strip())
 
 
@@ -156,6 +157,27 @@ def _repo_flag(repo_path: pathlib.Path) -> tuple[str, str]:
     if (repo_path / "HEAD").is_file() and not (repo_path / ".git").exists():
         return ("--git-dir", str(repo_path))
     return ("-C", str(repo_path))
+
+
+async def resolve_git_dir(repo_path: pathlib.Path) -> pathlib.Path:
+    """Resolve the absolute `.git` (or bare) directory for `repo_path`."""
+    if (repo_path / "HEAD").is_file() and not (repo_path / ".git").exists():
+        return repo_path.resolve()
+    _, out, _ = await run_git(
+        ("-C", str(repo_path), "rev-parse", "--absolute-git-dir"), safe_dirs=(repo_path,)
+    )
+    return pathlib.Path(out.strip()).resolve()
+
+
+async def read_file_bytes_at_ref(
+    repo_path: pathlib.Path, rel_path: str, *, ref: str = "refs/heads/main"
+) -> bytes | None:
+    """Read raw file bytes at `ref:rel_path`, returning `None` if absent."""
+    safe_ref = _validate_ref(ref)
+    return await _run_git_stdout_bytes(
+        (*_repo_flag(repo_path), "show", f"{safe_ref}:{rel_path}"),
+        safe_dirs=(repo_path,),
+    )
 
 
 async def read_file_at_ref(
@@ -176,15 +198,19 @@ async def read_file_at_ref(
 async def list_files_at_ref(
     repo_path: pathlib.Path, *, ref: str = "refs/heads/main", prefix: str = ""
 ) -> tuple[str, ...]:
-    """List tracked file paths under `prefix` at `ref`."""
+    """List tracked file paths under `prefix` at `ref` without Git C-quoting or stripping."""
     safe_ref = _validate_ref(ref)
-    args = [*_repo_flag(repo_path), "ls-tree", "-r", "--name-only", safe_ref]
+    args = [*_repo_flag(repo_path), "ls-tree", "-r", "-z", "--name-only", safe_ref]
     if prefix:
         args.extend(["--", prefix])
-    code, out, _ = await run_git(args, check=False, safe_dirs=(repo_path,))
-    if code != 0:
+    raw = await _run_git_stdout_bytes(args, safe_dirs=(repo_path,))
+    if raw is None:
         return ()
-    return tuple(sorted(line.strip() for line in out.splitlines() if line.strip()))
+    return tuple(
+        sorted(
+            part.decode("utf-8", errors="surrogateescape") for part in raw.split(b"\x00") if part
+        )
+    )
 
 
 async def _ensure_commit_present(
@@ -213,27 +239,41 @@ async def clone_standalone(
     dest_dir: pathlib.Path,
     *,
     commit_sha: str,
+    remote_url: str | None = None,
+    default_branch: str = "main",
+    checkout_branch: bool = True,
+    author_name: str = "Sourdough Agent",
+    author_email: str = "agent@sourdough.local",
     wip_ref: str | None = None,
     extra_fetch_refs: Sequence[str] = (),
 ) -> bool:
-    """Create standalone worker clone at `commit_sha`, replaying `wip_ref` delta onto it.
-
-    Returns `True` if `wip_ref` conflicted against `commit_sha` (leaving the clone cleanly at
-    `commit_sha` so the caller can surface the conflict explicitly), else `False`.
-    """
+    """Create worker clone at `commit_sha`, pointing `origin` to `remote_url` (zero host paths)."""
     sha = _validate_sha(commit_sha)
+    branch = _validate_ref(default_branch)
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
     await run_git(
-        ("clone", "--no-hardlinks", str(repo_path), str(dest_dir)), safe_dirs=(repo_path,)
+        (
+            "clone",
+            "--no-local",
+            "--single-branch",
+            "--branch",
+            branch,
+            str(repo_path),
+            str(dest_dir),
+        ),
+        safe_dirs=(repo_path,),
     )
     for extra_ref in extra_fetch_refs:
         await _ensure_commit_present(
             dest_dir, repo_path=repo_path, ref_or_sha=extra_ref, required=False
         )
     await _ensure_commit_present(dest_dir, repo_path=repo_path, ref_or_sha=sha, required=True)
-    await run_git(("checkout", "--detach", sha), cwd=dest_dir)
+    if checkout_branch:
+        await run_git(("checkout", "-B", branch, sha), cwd=dest_dir)
+    else:
+        await run_git(("checkout", "--detach", sha), cwd=dest_dir)
     wip_conflicted = False
     if wip_ref is not None:
         safe_wip = _validate_ref(wip_ref)
@@ -261,7 +301,20 @@ async def clone_standalone(
                 await run_git(("reset", "--hard", sha), cwd=dest_dir)
                 await run_git(("clean", "-fd"), cwd=dest_dir)
                 wip_conflicted = True
-    await run_git(("remote", "remove", "origin"), cwd=dest_dir)
+    await run_git(("config", "user.name", author_name), cwd=dest_dir)
+    await run_git(("config", "user.email", author_email), cwd=dest_dir)
+    if remote_url:
+        await run_git(("remote", "set-url", "origin", remote_url), cwd=dest_dir)
+        if checkout_branch:
+            await run_git(("update-ref", f"refs/remotes/origin/{branch}", sha), cwd=dest_dir)
+            await run_git(("config", f"branch.{branch}.remote", "origin"), cwd=dest_dir)
+            await run_git(
+                ("config", f"branch.{branch}.merge", f"refs/heads/{branch}"), cwd=dest_dir
+            )
+    else:
+        await run_git(("remote", "remove", "origin"), cwd=dest_dir)
+    shutil.rmtree(dest_dir / ".git" / "logs", ignore_errors=True)
+    (dest_dir / ".git" / "FETCH_HEAD").unlink(missing_ok=True)
     return wip_conflicted
 
 
@@ -271,19 +324,44 @@ async def prepare_merged_check_tree(
     *,
     branch_head_sha: str,
     checked_sha: str,
+    default_branch: str = "main",
+    candidate_repo_path: pathlib.Path | None = None,
+    post_merge_validator: Callable[[pathlib.Path, str], Awaitable[None]] | None = None,
 ) -> None:
     """Materialize the exact merged tree of `checked_sha` onto `branch_head_sha` for checks."""
     head = _validate_sha(branch_head_sha)
     cand = _validate_sha(checked_sha)
+    branch = _validate_ref(default_branch)
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
     await run_git(
-        ("clone", "--no-hardlinks", str(repo_path), str(dest_dir)), safe_dirs=(repo_path,)
+        (
+            "clone",
+            "--no-local",
+            "--no-tags",
+            "--single-branch",
+            "--branch",
+            branch,
+            str(repo_path),
+            str(dest_dir),
+        ),
+        safe_dirs=(repo_path,),
     )
+    await _ensure_commit_present(dest_dir, repo_path=repo_path, ref_or_sha=head, required=True)
     await run_git(("checkout", "--detach", head), cwd=dest_dir)
     if cand != head:
-        await _ensure_commit_present(dest_dir, repo_path=repo_path, ref_or_sha=cand, required=True)
+        if candidate_repo_path is not None:
+            await run_git(
+                ("fetch", "--no-tags", "--no-write-fetch-head", str(candidate_repo_path), cand),
+                cwd=dest_dir,
+                safe_dirs=(repo_path, candidate_repo_path),
+                allow_sha_fetch=True,
+            )
+        else:
+            await _ensure_commit_present(
+                dest_dir, repo_path=repo_path, ref_or_sha=cand, required=True
+            )
         code, out, err = await run_git(
             (
                 "-c",
@@ -304,7 +382,35 @@ async def prepare_merged_check_tree(
                 "merge_conflict",
                 f"Changeset {cand[:8]} conflicted against {head[:8]}: {(err or out).strip()[:200]}",
             )
+    if post_merge_validator is not None:
+        _, merged_out, _ = await run_git(("rev-parse", "HEAD"), cwd=dest_dir)
+        await post_merge_validator(dest_dir, _validate_sha(merged_out.strip()))
     await run_git(("remote", "remove", "origin"), cwd=dest_dir)
+
+
+async def fetch_verified_commit(
+    repo_path: pathlib.Path,
+    source_repo: pathlib.Path,
+    *,
+    commit_sha: str,
+    target_ref: str,
+) -> None:
+    """Fetch a verified commit from isolated staging `source_repo` into `repo_path:target_ref`."""
+    sha = _validate_sha(commit_sha)
+    ref = _validate_ref(target_ref)
+    await run_git(
+        (
+            *_repo_flag(repo_path),
+            "fetch",
+            "--no-tags",
+            "--no-write-fetch-head",
+            "--force",
+            str(source_repo),
+            f"{sha}:{ref}",
+        ),
+        safe_dirs=(repo_path, source_repo),
+        allow_sha_fetch=True,
+    )
 
 
 async def _run_git_stdout_bytes(
@@ -482,12 +588,7 @@ async def stage_mirror_commit(
     author_email: str = "agent@sourdough.local",
     validate_staged: Callable[[pathlib.Path, tuple[str, ...]], None] | None = None,
 ) -> tuple[str, tuple[str, ...]]:
-    """Mirror `untrusted_clone` via `O_NOFOLLOW` into a host clone, validate, commit, and push.
-
-    `validate_staged`, when provided, executes strictly on the host-only `stage_dir` snapshot
-    before any commit or push touches `repo_path` (zero TOCTOU, zero pre-scan Git object leak).
-    Returns `(new_commit_sha, changed_paths)`. Returns `(base_sha, ())` if clean/no diff.
-    """
+    """Mirror `untrusted_clone` via `O_NOFOLLOW` into a host clone, validate, commit, and push."""
     base = _validate_sha(base_sha)
     ref = _validate_ref(target_ref)
     staging_root.mkdir(parents=True, exist_ok=True)
@@ -615,6 +716,7 @@ async def merge_changeset_cas(
     expected_branch_sha: str,
     commit_subject: str,
     trailers: Mapping[str, str],
+    post_merge_validator: Callable[[pathlib.Path, str], Awaitable[None]] | None = None,
 ) -> str:
     """Merge `checked_sha` onto `branch` with `--no-ff` + trailers and CAS `update-ref`."""
     safe_branch = _validate_ref(branch)
@@ -624,6 +726,9 @@ async def merge_changeset_cas(
     merge_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-merge-", dir=str(staging_root)))
     try:
         await run_git(("clone", str(repo_path), str(merge_dir)), safe_dirs=(repo_path,))
+        await _ensure_commit_present(
+            merge_dir, repo_path=repo_path, ref_or_sha=old_sha, required=True
+        )
         await run_git(("checkout", "--detach", old_sha), cwd=merge_dir)
         await _ensure_commit_present(
             merge_dir, repo_path=repo_path, ref_or_sha=c_sha, required=True
@@ -649,6 +754,8 @@ async def merge_changeset_cas(
             raise ConflictError("merge_conflict", f"Merge conflict on {safe_branch}: {err.strip()}")
         _, out, _ = await run_git(("rev-parse", "HEAD"), cwd=merge_dir)
         merge_sha = _validate_sha(out.strip())
+        if post_merge_validator is not None:
+            await post_merge_validator(merge_dir, merge_sha)
         await _publish_branch_cas(
             repo_path,
             merge_dir,
@@ -770,9 +877,7 @@ async def commit_direct_files_cas(
         await run_git(("clone", str(repo_path), str(work_dir)), safe_dirs=(repo_path,))
         await run_git(("checkout", "--detach", old_sha), cwd=work_dir)
         for rel, content in sorted(files.items()):
-            target = work_dir / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(content, encoding="utf-8")
+            write_relpath_nofollow(work_dir, rel, content.encode("utf-8"))
         await run_git(("add", "-A"), cwd=work_dir)
         _, diff_out, _ = await run_git(("diff", "--cached", "--name-only"), cwd=work_dir)
         if not diff_out.strip():

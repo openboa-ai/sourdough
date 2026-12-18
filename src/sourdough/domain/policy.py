@@ -129,8 +129,10 @@ def matches_path_glob(path: str, pattern: str, *, case_insensitive: bool = False
 def is_protected_path(workspace_slug: str, rel_path: str, policy: CompanyPolicy) -> bool:
     """Return True if `(workspace_slug, rel_path)` requires founder `authority_expansion` stop."""
     norm = normalize_repo_path(rel_path)
-    # `.sourdough/**` (including standing checks) is protected across ALL workspaces.
-    if matches_path_glob(norm, ".sourdough/**", case_insensitive=True):
+    # `.sourdough` / `.sourdough/**` (including standing checks) is protected across ALL workspaces.
+    if norm.lower() == ".sourdough" or matches_path_glob(
+        norm, ".sourdough/**", case_insensitive=True
+    ):
         return True
     if workspace_slug == "company":
         for pat in BUILT_IN_PROTECTED_COMPANY_PATHS:
