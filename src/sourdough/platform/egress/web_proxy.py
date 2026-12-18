@@ -97,10 +97,8 @@ def _parse_port(raw_port: str) -> int | None:
 
 
 def _parse_connect_authority(target: str) -> tuple[str, int] | None:
-    if (
-        not target
-        or any(ch in target for ch in ("/", "@", "%"))
-        or any(c.isspace() for c in target)
+    if not target or any(
+        ch in target or ch.isspace() for ch in target if ch in "/@%" or ch.isspace()
     ):
         return None
     if target.startswith("["):
@@ -131,21 +129,21 @@ def _parse_forward_http_target(target: str) -> tuple[str, int, str] | None:
         port = 80 if parsed.port is None else parsed.port
     except ValueError:
         return None
+    raw_host = parsed.hostname
     if (
         parsed.scheme.lower() != "http"
-        or not parsed.hostname
-        or "%" in parsed.hostname
-        or ".." in parsed.hostname
-        or parsed.hostname.startswith(".")
+        or not raw_host
+        or any(tok in raw_host for tok in ("%", ".."))
+        or raw_host.startswith(".")
         or parsed.username is not None
         or parsed.password is not None
+        or not (1 <= port <= 65535)
     ):
         return None
-    host = parsed.hostname.lower().removesuffix(".")
-    if not host or not (1 <= port <= 65535):
+    host = raw_host.lower().removesuffix(".")
+    if not host:
         return None
-    origin_path = (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
-    return host, port, origin_path
+    return host, port, (parsed.path or "/") + (f"?{parsed.query}" if parsed.query else "")
 
 
 def _extract_headers(lines: Sequence[str]) -> tuple[str | None, tuple[str, ...]] | None:
@@ -225,19 +223,26 @@ def _http_error_bytes(code: int, reason: str, *, extra_header: str = "") -> byte
     ).encode("ascii") + body
 
 
+_PROXY_AUTH_REQUIRED_BYTES: Final[bytes] = _http_error_bytes(
+    407,
+    "Proxy Authentication Required",
+    extra_header='Proxy-Authenticate: Basic realm="sourdough-web-proxy"',
+)
+
+
 async def _close_writer_bounded(writer: asyncio.StreamWriter, *, timeout: float = 2.0) -> None:
     """Close stream cleanly within `timeout`, aborting transport if graceful flush stalls."""
+    closed = False
     with contextlib.suppress(OSError, RuntimeError):
         writer.close()
     try:
-        await asyncio.wait_for(writer.wait_closed(), timeout=timeout)
-    except OSError, RuntimeError, TimeoutError:
-        with contextlib.suppress(OSError, RuntimeError):
-            writer.transport.abort()
-    except asyncio.CancelledError:
-        with contextlib.suppress(OSError, RuntimeError):
-            writer.transport.abort()
-        raise
+        with contextlib.suppress(OSError, RuntimeError, TimeoutError):
+            await asyncio.wait_for(writer.wait_closed(), timeout=timeout)
+            closed = True
+    finally:
+        if not closed:
+            with contextlib.suppress(OSError, RuntimeError):
+                writer.transport.abort()
 
 
 def _parse_host_ip(host: str) -> tuple[str | None, bool]:
@@ -470,6 +475,25 @@ class WebEgressProxy:
             await asyncio.wait_for(writer.drain(), timeout=2.0)
         await _close_writer_bounded(writer, timeout=2.0)
 
+    async def _drain_until_idle(
+        self, dst: asyncio.StreamWriter, last_activity: list[float], step: float
+    ) -> bool:
+        loop = asyncio.get_running_loop()
+        task = asyncio.create_task(dst.drain())
+        try:
+            while not task.done():
+                rem = self._idle_timeout - (loop.time() - last_activity[0])
+                if rem <= 0:
+                    return True
+                await asyncio.wait({task}, timeout=min(rem, step))
+            await task
+        finally:
+            if not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, OSError, RuntimeError):
+                    await task
+        return False
+
     async def _pipe(
         self, src: asyncio.StreamReader, dst: asyncio.StreamWriter, last_activity: list[float]
     ) -> bool:
@@ -486,9 +510,7 @@ class WebEgressProxy:
                     return False
                 last_activity[0] = loop.time()
                 dst.write(data)
-                try:
-                    await asyncio.wait_for(dst.drain(), timeout=self._idle_timeout)
-                except TimeoutError:
+                if await self._drain_until_idle(dst, last_activity, step):
                     return True
                 last_activity[0] = loop.time()
         except OSError, RuntimeError, asyncio.CancelledError:
@@ -564,12 +586,33 @@ class WebEgressProxy:
             for ip in pinned_ips
         )
 
+    async def _dial_candidates(
+        self, pinned_ips: Sequence[str], port: int, deadline: float
+    ) -> tuple[tuple[asyncio.StreamReader, asyncio.StreamWriter] | None, tuple[int, str] | None]:
+        loop = asyncio.get_running_loop()
+        candidates = pinned_ips[:_MAX_DIAL_IPS]
+        had_timeout = False
+        for idx, ip in enumerate(candidates):
+            if (left := deadline - loop.time()) <= 0:
+                return None, (504, "Gateway Timeout")
+            try:
+                per_ip = left / (len(candidates) - idx)
+                conn = await asyncio.wait_for(asyncio.open_connection(ip, port), timeout=per_ip)
+            except TimeoutError:
+                had_timeout = True
+            except OSError:
+                continue
+            else:
+                return conn, None
+        return None, (504, "Gateway Timeout") if had_timeout else (502, "Upstream Connect Failed")
+
     async def _resolve_and_dial(
         self, *, host: str, port: int, is_connect: bool
     ) -> tuple[tuple[asyncio.StreamReader, asyncio.StreamWriter] | None, tuple[int, str] | None]:
         """Resolve pinned DNS, check port/internal rules, and dial under one setup deadline."""
+        deadline = asyncio.get_running_loop().time() + self._connect_timeout
         try:
-            async with asyncio.timeout(self._connect_timeout):
+            async with asyncio.timeout_at(deadline):
                 pinned_ips = await asyncio.to_thread(
                     resolve_and_pin_ips, host, policy=self._ssrf_policy
                 )
@@ -579,12 +622,7 @@ class WebEgressProxy:
                     return None, (403, "Port Not Allowed")
                 if self._hits_blocked_internal(pinned_ips, port):
                     return None, (403, "Internal Port Blocked")
-                for ip in pinned_ips[:_MAX_DIAL_IPS]:
-                    try:
-                        return await asyncio.open_connection(ip, port), None
-                    except OSError:
-                        continue
-                return None, (502, "Upstream Connect Failed")
+                return await self._dial_candidates(pinned_ips, port, deadline)
         except ForbiddenError, ValidationError:
             return None, (403, "SSRF Blocked")
         except ExternalGatewayError:
@@ -634,7 +672,6 @@ class WebEgressProxy:
 
     async def _handshake_connect(
         self,
-        *,
         host: str,
         initial: bytes,
         reader: asyncio.StreamReader,
@@ -657,13 +694,7 @@ class WebEgressProxy:
         return True
 
     async def _handshake_http(
-        self,
-        *,
-        req: _ParsedReq,
-        host: str,
-        port: int,
-        origin_path: str,
-        up_w: asyncio.StreamWriter,
+        self, req: _ParsedReq, host: str, port: int, origin_path: str, up_w: asyncio.StreamWriter
     ) -> bool:
         bhost = _bracket_host(host)
         host_hdr = bhost if port == 80 else f"{bhost}:{port}"
@@ -707,13 +738,9 @@ class WebEgressProxy:
         bridged = False
         try:
             ok = (
-                await self._handshake_connect(
-                    host=host, initial=req.remainder, reader=reader, writer=writer, up_w=up_w
-                )
+                await self._handshake_connect(host, req.remainder, reader, writer, up_w)
                 if is_connect
-                else await self._handshake_http(
-                    req=req, host=host, port=port, origin_path=origin_path, up_w=up_w
-                )
+                else await self._handshake_http(req, host, port, origin_path, up_w)
             )
             if ok:
                 bridged = True
@@ -742,14 +769,7 @@ class WebEgressProxy:
                 _parse_proxy_basic_token(req.proxy_auth), writer.transport
             )
             if grant is None:
-                await self._send_and_close(
-                    writer,
-                    _http_error_bytes(
-                        407,
-                        "Proxy Authentication Required",
-                        extra_header='Proxy-Authenticate: Basic realm="sourdough-web-proxy"',
-                    ),
-                )
+                await self._send_and_close(writer, _PROXY_AUTH_REQUIRED_BYTES)
                 return
             if limited or conn is None:
                 await self._send_and_close(writer, _http_error_bytes(429, "Too Many Tunnels"))

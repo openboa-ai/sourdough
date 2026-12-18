@@ -631,3 +631,108 @@ async def test_web_egress_proxy_dns_timeout_releases_slot_and_idle_expiry(
         silent_srv.close()
         await silent_srv.wait_closed()
         upstream.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_web_egress_proxy_dual_stack_fallback_and_full_duplex_activity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stalled first pinned IP falls back before 504; opposite-direction I/O keeps tunnel live."""
+    upstream, up_port, _ = _start_echo_http_server()
+    proxy = WebEgressProxy(
+        ssrf_policy=SsrfPolicy(is_production=False, allow_dev_loopback=True),
+        connect_timeout_seconds=0.4,
+        idle_timeout_seconds=0.25,
+    )
+    orig_resolve = resolve_and_pin_ips
+    orig_open = asyncio.open_connection
+
+    def _dual_resolve(host: str, *, policy: SsrfPolicy) -> tuple[str, ...]:
+        if host == "dualstack.test":
+            return ("127.0.0.2", "127.0.0.1")
+        return orig_resolve(host, policy=policy)
+
+    async def _stalling_first_open(
+        host: str, port: int
+    ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        if host == "127.0.0.2":
+            await asyncio.sleep(5.0)
+        return await orig_open(host, port)
+
+    received_beats: list[bytes] = []
+
+    async def _duplex_srv(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+        async def _blast() -> None:
+            with contextlib.suppress(OSError, RuntimeError):
+                chunk = b"y" * 65_536
+                for _ in range(256):
+                    w.write(chunk)
+                    await w.drain()
+
+        blast_task = asyncio.create_task(_blast())
+        try:
+            await asyncio.wait_for(r.read(2048), timeout=2.0)
+            while line := await asyncio.wait_for(r.readline(), timeout=1.0):
+                received_beats.append(line)
+                if len(received_beats) >= 5:
+                    break
+        except OSError, RuntimeError, TimeoutError:
+            pass
+        finally:
+            blast_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await blast_task
+            w.close()
+
+    duplex_srv = await asyncio.start_server(_duplex_srv, "127.0.0.1", 0)
+    assert duplex_srv.sockets
+    duplex_port = int(duplex_srv.sockets[0].getsockname()[1])
+    try:
+        _, proxy_port = await proxy.start(host="127.0.0.1", port=0)
+        proxy.register_run(
+            RegisteredWebProxyGrant(
+                token="tok-dual",
+                run_id="run_dual",
+                agent_id="agt_dns",
+                allowed_domains=("dualstack.test", "localhost"),
+            )
+        )
+        auth_dual = _basic_auth_header("tok-dual")
+
+        monkeypatch.setattr(web_proxy_mod, "resolve_and_pin_ips", _dual_resolve)
+        monkeypatch.setattr(asyncio, "open_connection", _stalling_first_open)
+        r_dual = await _raw_proxy_exchange(
+            proxy_port,
+            (
+                f"GET http://dualstack.test:{up_port}/fallback HTTP/1.1\r\n"
+                f"Host: dualstack.test:{up_port}\r\n{auth_dual}\r\n\r\n"
+            ).encode(),
+            half_close=True,
+        )
+        assert r_dual.startswith((b"HTTP/1.0 200 ", b"HTTP/1.1 200 "))
+
+        # Opposite-direction traffic keeps backpressured drain alive past idle_timeout (0.25s)
+        monkeypatch.setattr(asyncio, "open_connection", orig_open)
+        dr, dw = await asyncio.open_connection("127.0.0.1", proxy_port)
+        try:
+            dw.write(f"CONNECT localhost:{duplex_port} HTTP/1.1\r\n{auth_dual}\r\n\r\n".encode())
+            await dw.drain()
+            dhead = await asyncio.wait_for(dr.readuntil(b"\r\n\r\n"), timeout=2.0)
+            assert dhead.startswith(b"HTTP/1.1 200 ")
+            dw.write(_build_client_hello("localhost"))
+            await dw.drain()
+            for i in range(5):
+                await asyncio.sleep(0.09)
+                dw.write(f"beat-{i}\n".encode())
+                await dw.drain()
+            await asyncio.sleep(0.05)
+            assert len(received_beats) == 5
+        finally:
+            dw.close()
+            with contextlib.suppress(OSError, RuntimeError):
+                await dw.wait_closed()
+    finally:
+        await proxy.stop()
+        duplex_srv.close()
+        await duplex_srv.wait_closed()
+        upstream.shutdown()
