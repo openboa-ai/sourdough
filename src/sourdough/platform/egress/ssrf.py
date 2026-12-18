@@ -29,7 +29,8 @@ class SsrfPolicy:
     allow_private_hosts: bool = False
 
 
-def _unwrap_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+def unwrap_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    """Parse an IP literal and unwrap IPv4-mapped, 6to4, and Teredo IPv6 wrappers."""
     addr = ipaddress.ip_address(raw)
     if isinstance(addr, ipaddress.IPv6Address):
         if addr.ipv4_mapped is not None:
@@ -44,24 +45,28 @@ def _unwrap_ip(raw: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
 def is_ip_allowed(raw_ip: str, policy: SsrfPolicy) -> bool:
     """Return True iff `raw_ip` is permitted under `policy` (always blocking metadata/multicast)."""
     raw_addr = ipaddress.ip_address(raw_ip)
-    if isinstance(raw_addr, ipaddress.IPv6Address) and raw_addr.teredo is not None:
+    if isinstance(raw_addr, ipaddress.IPv6Address) and (
+        raw_addr.teredo is not None or raw_addr.scope_id is not None
+    ):
         return False
-    addr = _unwrap_ip(raw_ip)
-    if addr.is_unspecified or addr.is_multicast or addr.is_reserved:
+    addr = unwrap_ip(raw_ip)
+    if addr.is_unspecified or addr.is_multicast:
+        return False
+    if addr.is_loopback:
+        return (not policy.is_production) and policy.allow_dev_loopback
+    if addr.is_reserved:
         return False
     if isinstance(addr, ipaddress.IPv4Address):
         if addr in _METADATA_V4 or addr in _CGNAT_NET:
             return False
     elif addr == _METADATA_V6 or addr.is_link_local:
         return False
-    if addr.is_loopback:
-        return (not policy.is_production) and policy.allow_dev_loopback
     if addr.is_private:
         return (not policy.is_production) and policy.allow_private_hosts
     return addr.is_global
 
 
-def resolve_and_pin_host(hostname: str, *, policy: SsrfPolicy) -> str:
+def resolve_and_pin_ips(hostname: str, *, policy: SsrfPolicy) -> tuple[str, ...]:
     """Resolve `hostname` once on host and fail closed if any resolved IP is disallowed."""
     host = hostname.strip().lower().rstrip(".")
     if not host:
@@ -73,14 +78,14 @@ def resolve_and_pin_host(hostname: str, *, policy: SsrfPolicy) -> str:
     else:
         if not is_ip_allowed(host, policy):
             raise ForbiddenError("ssrf_ip_blocked", f"Target IP {host!r} blocked by SSRF policy.")
-        return host
+        return (host,)
     try:
         infos = socket.getaddrinfo(host, None, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
         raise ExternalGatewayError(
             "dns_resolution_failed", f"DNS lookup failed for {host!r}."
         ) from exc
-    resolved_ips = [str(info[4][0]) for info in infos if info[4]]
+    resolved_ips = list(dict.fromkeys(str(info[4][0]) for info in infos if info[4]))
     if not resolved_ips:
         raise ExternalGatewayError("dns_empty", f"No IP addresses resolved for {host!r}.")
     for ip_str in resolved_ips:
@@ -89,7 +94,12 @@ def resolve_and_pin_host(hostname: str, *, policy: SsrfPolicy) -> str:
                 "ssrf_ip_blocked",
                 f"Resolved IP {ip_str!r} for host {host!r} blocked by SSRF policy.",
             )
-    return resolved_ips[0]
+    return tuple(resolved_ips)
+
+
+def resolve_and_pin_host(hostname: str, *, policy: SsrfPolicy) -> str:
+    """Resolve `hostname` once on host and return the first SSRF-validated IP."""
+    return resolve_and_pin_ips(hostname, policy=policy)[0]
 
 
 def validate_outbound_url(
@@ -118,7 +128,7 @@ def validate_outbound_url(
         if policy.is_production:
             raise ForbiddenError("plaintext_http_forbidden", "Plaintext HTTP forbidden in prod.")
         pinned = resolve_and_pin_host(hostname, policy=policy)
-        addr = _unwrap_ip(pinned)
+        addr = unwrap_ip(pinned)
         if not (addr.is_loopback or addr.is_private):
             raise ForbiddenError(
                 "public_plaintext_http_forbidden",

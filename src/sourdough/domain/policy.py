@@ -34,6 +34,68 @@ ALLOWED_HTTP_METHODS: Final[frozenset[str]] = frozenset(
 SAFE_READ_HTTP_METHODS: Final[frozenset[str]] = frozenset({"GET", "HEAD", "OPTIONS"})
 MAX_MCP_TOOL_NAME_CHARS: Final[int] = 128
 _MULTI_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"[ \t]{2,}")
+_WEB_DOMAIN_RE: Final[re.Pattern[str]] = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\Z"
+)
+
+
+_HEX_CHARS: Final[frozenset[str]] = frozenset("0123456789abcdef")
+
+
+def normalize_dns_hostname(raw: str) -> str | None:
+    """Return canonical lowercase DNS hostname, rejecting IPv4/IPv6/numeric-TLD/syntax junk."""
+    if not raw or not raw.isascii() or raw != raw.strip() or ".." in raw or raw.startswith("."):
+        return None
+    host = raw.lower().removesuffix(".")
+    if not host or len(host) > 253 or _WEB_DOMAIN_RE.fullmatch(host) is None:
+        return None
+    last = host.rsplit(".", 1)[-1]
+    is_hex_last = last.startswith("0x") and len(last) > 2 and all(c in _HEX_CHARS for c in last[2:])
+    return None if last.isdigit() or is_hex_last else host
+
+
+def _validate_single_web_domain(item: object) -> str:
+    if not isinstance(item, str):
+        raise ValidationError("invalid_web_domain", "Web domain entries must be strings.")
+    stripped = item.strip()
+    if stripped == "*":
+        return "*"
+    candidate = stripped[2:] if stripped.startswith("*.") else stripped
+    norm = normalize_dns_hostname(candidate)
+    if norm is None:
+        raise ValidationError(
+            "invalid_web_domain",
+            f"Invalid web domain {item!r}; use domains (e.g. 'sec.gov', '*.github.com') or '*'.",
+        )
+    return norm
+
+
+def normalize_allowed_web_domains(raw: Sequence[str] | None) -> tuple[str, ...]:
+    """Validate and canonicalize agent `allowed_web_domains` (`[]`, domain list, or `['*']`)."""
+    if raw is None:
+        return ()
+    if isinstance(raw, (str, bytes)):
+        raise ValidationError(
+            "invalid_web_domain", "allowed_web_domains must be a sequence of domain strings."
+        )
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        norm = _validate_single_web_domain(item)
+        if norm not in seen:
+            seen.add(norm)
+            cleaned.append(norm)
+    return ("*",) if "*" in seen else tuple(cleaned)
+
+
+def is_web_domain_allowed(hostname: str, allowed_domains: Sequence[str]) -> bool:
+    """Return True iff DNS `hostname` matches `allowed_domains` (`*` or exact/subdomain suffix)."""
+    if not allowed_domains:
+        return False
+    host = normalize_dns_hostname(hostname.strip())
+    if host is None:
+        return False
+    return any(rule == "*" or host == rule or host.endswith(f".{rule}") for rule in allowed_domains)
 
 
 def normalize_http_method(raw_method: str) -> str:
