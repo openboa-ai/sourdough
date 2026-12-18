@@ -342,7 +342,7 @@ async def destroy_work_sandbox(
         if sandbox_dir.parent == rt.sandboxes_dir and sandbox_dir.name == work_id:
             if preserve_git_repo and sandbox_dir.is_dir() and not sandbox_dir.is_symlink():
                 for entry in list(sandbox_dir.iterdir()):
-                    if entry.name != "repo":
+                    if entry.name not in {"repo", "company"}:
                         rmtree_nofollow_force(entry)
             else:
                 rmtree_nofollow_force(sandbox_dir)
@@ -367,18 +367,17 @@ async def sweep_terminal_sandboxes(rt: CompanyRuntime) -> int:
             (wid,),
         )
         if row is None or str(row["status"]) in TERMINAL_WORK_STATUSES:
-            repo_dir = child / "repo"
+            has_retained = any(
+                (child / n).is_dir() and not (child / n).is_symlink() for n in ("repo", "company")
+            )
             keep = (
                 row is not None
                 and str(row["status"]) == "done"
                 and child.is_dir()
                 and not child.is_symlink()
-                and (
-                    str(row["ws_kind"]) == "git"
-                    or (repo_dir.is_dir() and not repo_dir.is_symlink())
-                )
+                and (str(row["ws_kind"]) == "git" or has_retained)
             )
-            if keep and not any(e.name != "repo" for e in child.iterdir()):
+            if keep and not any(e.name not in {"repo", "company"} for e in child.iterdir()):
                 continue
             await destroy_work_sandbox(rt, wid, preserve_git_repo=keep)
             swept += 1

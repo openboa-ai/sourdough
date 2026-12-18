@@ -179,14 +179,19 @@ def _open_parent_dir_nofollow(
     return cur_fd, uid, gid
 
 
+def _prep_rel_parts(rel_path: str) -> tuple[str, tuple[str, ...]] | None:
+    norm = normalize_repo_path(rel_path)
+    parts = pathlib.PurePosixPath(norm).parts
+    return None if (not parts or ".git" in parts) else (norm, parts)
+
+
 def write_relpath_nofollow(
     root: pathlib.Path, rel_path: str, data: bytes, *, mode: int = 0o644
 ) -> None:
     """Atomically write `rel_path` under `root` strictly via `dir_fd` + `O_NOFOLLOW`."""
-    norm = normalize_repo_path(rel_path)
-    parts = pathlib.PurePosixPath(norm).parts
-    if not parts or ".git" in parts:
+    if (prep := _prep_rel_parts(rel_path)) is None:
         return
+    norm, parts = prep
     cur_fd, uid, gid = _open_parent_dir_nofollow(root, parts, norm=norm, create=True)
     try:
         leaf = parts[-1]
@@ -219,11 +224,11 @@ def append_relpath_nofollow(
     root: pathlib.Path, rel_path: str, data: bytes, *, mode: int = 0o600, init_header: bytes = b""
 ) -> None:
     """Append `data` to regular file `rel_path` under `root` via `dir_fd` + `O_NOFOLLOW`."""
-    norm = normalize_repo_path(rel_path)
-    parts = pathlib.PurePosixPath(norm).parts
-    if not parts or ".git" in parts:
+    if (prep := _prep_rel_parts(rel_path)) is None:
         return
+    norm, parts = prep
     cur_fd, uid, gid = _open_parent_dir_nofollow(root, parts, norm=norm, create=True)
+    a_fd = -1
     try:
         try:
             a_fd = os.open(parts[-1], _APPEND_NOFOLLOW_FLAGS, mode, dir_fd=cur_fd)
@@ -231,21 +236,17 @@ def append_relpath_nofollow(
             if exc.errno == errno.ELOOP:
                 raise ForbiddenError("symlink_rejected", f"Symlink rejected: {norm}") from exc
             raise
-        try:
-            a_st = os.fstat(a_fd)
-            if not stat.S_ISREG(a_st.st_mode):
-                raise ForbiddenError("non_regular_file_rejected", f"Non-regular file: {norm}")
-            _apply_fd_perms(a_fd, mode=mode, uid=uid, gid=gid)
-            payload = (init_header + data) if (a_st.st_size == 0 and init_header) else data
-            with os.fdopen(a_fd, "wb") as fh:
-                a_fd = -1
-                fh.write(payload)
-                fh.flush()
-                os.fsync(fh.fileno())
-        finally:
-            if a_fd >= 0:
-                os.close(a_fd)
+        if not stat.S_ISREG((a_st := os.fstat(a_fd)).st_mode):
+            raise ForbiddenError("non_regular_file_rejected", f"Non-regular file: {norm}")
+        _apply_fd_perms(a_fd, mode=mode, uid=uid, gid=gid)
+        with os.fdopen(a_fd, "wb") as fh:
+            a_fd = -1
+            fh.write((init_header + data) if (a_st.st_size == 0 and init_header) else data)
+            fh.flush()
+            os.fsync(fh.fileno())
     finally:
+        if a_fd >= 0:
+            os.close(a_fd)
         os.close(cur_fd)
 
 
@@ -272,7 +273,11 @@ def assert_safe_sandbox_path(company_dir: pathlib.Path, path: pathlib.Path) -> p
     if (
         rel == ("company",)
         or (len(rel) >= 2 and rel[0] in {"clones", "checks"})
-        or (len(rel) == 3 and rel[0] == "sandboxes" and rel[2] in {"repo", "harness-home"})
+        or (
+            len(rel) == 3
+            and rel[0] == "sandboxes"
+            and rel[2] in {"repo", "company", "harness-home"}
+        )
     ):
         return res
     raise ForbiddenError("unsafe_sandbox_path", f"Forbidden company_dir sandbox path: {res}")
@@ -388,7 +393,7 @@ def copy_tree_nofollow(
     )
     if roots is None:
         return
-    stack: list[tuple[int, int, list[str], int]] = [(roots[0], roots[1], roots[2], 0)]
+    stack: list[tuple[int, int, list[str], int]] = [(*roots, 0)]
     copied_total = 0
     try:
         while stack:
@@ -399,18 +404,17 @@ def copy_tree_nofollow(
                 os.close(d_fd)
                 continue
             stack[-1] = (s_fd, d_fd, names, idx + 1)
-            name = names[idx]
-            try:
-                st_res = os.lstat(name, dir_fd=s_fd)
-            except OSError:
-                continue
-            if stat.S_ISDIR(st_res.st_mode):
-                if (sub := _open_copy_pair(name, name, s_parent=s_fd, d_parent=d_fd)) is not None:
-                    stack.append((sub[0], sub[1], sub[2], 0))
-            elif stat.S_ISREG(st_res.st_mode):
-                copied_total += _copy_reg_file_nofollow(
-                    s_fd, d_fd, name, remaining_bytes=max_total_bytes - copied_total
-                )
+            with contextlib.suppress(OSError):
+                st_res = os.lstat((name := names[idx]), dir_fd=s_fd)
+                if stat.S_ISDIR(st_res.st_mode):
+                    if (
+                        sub := _open_copy_pair(name, name, s_parent=s_fd, d_parent=d_fd)
+                    ) is not None:
+                        stack.append((*sub, 0))
+                elif stat.S_ISREG(st_res.st_mode):
+                    copied_total += _copy_reg_file_nofollow(
+                        s_fd, d_fd, name, remaining_bytes=max_total_bytes - copied_total
+                    )
     finally:
         for rem_s, rem_d, _, _ in stack:
             os.close(rem_s)

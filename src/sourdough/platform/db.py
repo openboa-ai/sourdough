@@ -18,17 +18,6 @@ if TYPE_CHECKING:
 
 SCHEMA_VERSION: Final[int] = 2
 _SCHEMA_PATH: Final[pathlib.Path] = pathlib.Path(__file__).with_name("schema.sql")
-_V1_REBUILD_TABLES: Final[tuple[str, ...]] = (
-    "workspaces",
-    "agents",
-    "work",
-    "runs",
-    "proposals",
-    "budget_windows",
-)
-_V1_BUDGET_WHERE: Final[str] = (
-    "WHERE window_kind IN ('company_daily','company_monthly','agent_daily','connector_window')"
-)
 SqlParam = str | int | float | bytes | None
 
 
@@ -68,12 +57,12 @@ def _extract_legacy_company_git(company_dir: pathlib.Path) -> None:
         if b"\t" not in entry:
             continue
         meta, raw_rel = entry.split(b"\t", 1)
-        git_mode = meta.split(b" ", 1)[0]
-        if git_mode not in {b"100644", b"100755"}:
+        if (git_mode := meta.split(b" ", 1)[0]) not in {b"100644", b"100755"}:
             continue
         rel = raw_rel.decode("utf-8")
-        mapped = charter_map.get(rel.lower())
-        dst_root, dst_rel = (charter_dir, mapped) if mapped is not None else (ws_dir, rel)
+        dst_root, dst_rel = (
+            (charter_dir, m) if (m := charter_map.get(rel.lower())) is not None else (ws_dir, rel)
+        )
         if (dst_root / dst_rel).exists():
             continue
         blob = subprocess.run(
@@ -86,13 +75,6 @@ def _extract_legacy_company_git(company_dir: pathlib.Path) -> None:
         write_relpath_nofollow(dst_root, dst_rel, blob.stdout, mode=mode)
 
 
-def _copy_shared_cols(conn: sqlite3.Connection, tbl: str, where: str = "") -> None:
-    new_cols = [str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
-    old_cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info(_v1_{tbl})").fetchall()}
-    cols = ", ".join(c for c in new_cols if c in old_cols)
-    conn.execute(f"INSERT INTO {tbl} ({cols}) SELECT {cols} FROM _v1_{tbl} {where}")
-
-
 def _copy_v1_tables_to_v2(conn: sqlite3.Connection, company_dir: pathlib.Path) -> None:
     conn.execute(
         "INSERT INTO workspaces (workspace_id, slug, kind, root_path, default_branch, enabled, "
@@ -102,14 +84,20 @@ def _copy_v1_tables_to_v2(conn: sqlite3.Connection, company_dir: pathlib.Path) -
         "default_branch, enabled, created_at, updated_at FROM _v1_workspaces",
         (str((company_dir / "company").resolve()),),
     )
-    for tbl, where in (
-        ("agents", ""),
-        ("work", ""),
-        ("runs", ""),
-        ("proposals", "WHERE action_kind IN ('external_action', 'decision')"),
-        ("budget_windows", _V1_BUDGET_WHERE),
-    ):
-        _copy_shared_cols(conn, tbl, where)
+    where_map = {
+        "proposals": "WHERE action_kind IN ('external_action', 'decision')",
+        "budget_windows": (
+            "WHERE window_kind IN "
+            "('company_daily','company_monthly','agent_daily','connector_window')"
+        ),
+    }
+    for tbl in ("agents", "work", "runs", "proposals", "budget_windows"):
+        new_cols = [str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
+        old_cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info(_v1_{tbl})").fetchall()}
+        cols = ", ".join(c for c in new_cols if c in old_cols)
+        conn.execute(
+            f"INSERT INTO {tbl} ({cols}) SELECT {cols} FROM _v1_{tbl} {where_map.get(tbl, '')}"
+        )
     conn.execute(
         "UPDATE work SET status = 'queued', lease_until = NULL WHERE status = 'blocked' "
         "AND work_id IN (SELECT work_id FROM _v1_proposals WHERE action_kind = 'gated_changeset' "
@@ -123,20 +111,21 @@ def _migrate_v1_to_v2(conn: sqlite3.Connection, company_dir: pathlib.Path, sql: 
     stmts = _split_sql_statements(sql)
     table_stmts = [s for s in stmts if s.lstrip().upper().startswith("CREATE TABLE")]
     other_stmts = [s for s in stmts if not s.lstrip().upper().startswith("CREATE TABLE")]
+    rebuild = ("workspaces", "agents", "work", "runs", "proposals", "budget_windows")
     _extract_legacy_company_git(company_dir)
     conn.execute("PRAGMA foreign_keys = OFF")
     conn.execute("PRAGMA legacy_alter_table = ON")
     try:
         conn.execute("BEGIN IMMEDIATE")
         try:
-            conn.execute("DROP TABLE IF EXISTS changesets")
-            conn.execute("DROP TABLE IF EXISTS findings")
-            for tbl in _V1_REBUILD_TABLES:
+            for drop_tbl in ("changesets", "findings"):
+                conn.execute(f"DROP TABLE IF EXISTS {drop_tbl}")
+            for tbl in rebuild:
                 conn.execute(f"ALTER TABLE {tbl} RENAME TO _v1_{tbl}")
             for stmt in table_stmts:
                 conn.execute(stmt)
             _copy_v1_tables_to_v2(conn, company_dir)
-            for tbl in reversed(_V1_REBUILD_TABLES):
+            for tbl in reversed(rebuild):
                 conn.execute(f"DROP TABLE _v1_{tbl}")
             for stmt in other_stmts:
                 conn.execute(stmt)

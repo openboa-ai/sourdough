@@ -3919,6 +3919,37 @@ async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_an
         assert await sweep_terminal_sandboxes(rt) == 0
         assert (legacy_sb / "repo" / "draft.md").exists()
 
+        # 6b. In-flight v1 git work preserves secondary sandboxes/<id>/company clone too
+        git_src = tmp_path / "legacy_git_ws"
+        init_external_git_repo(git_src)
+        git_ws = await attach_workspace(rt, slug="legacy_git", kind="git", root_path=str(git_src))
+        w_git_leg = create_work(
+            rt,
+            title="Legacy git with company clone",
+            instructions="Continue",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+            workspace_id=git_ws.workspace_id,
+        )
+        leg_git_sb = rt.sandboxes_dir / w_git_leg.work_id
+        (leg_git_sb / "repo" / ".git").mkdir(parents=True)
+        (leg_git_sb / "company" / "memory").mkdir(parents=True)
+        (leg_git_sb / "company" / "memory" / "wip.md").write_text("wip-mem\n", encoding="utf-8")
+        (leg_git_sb / "harness-home").mkdir(parents=True)
+        wd_g, cdir_g, _, _ = await _prepare_work_sandbox(rt, work=w_git_leg, agent=alice, ws=git_ws)
+        assert wd_g == leg_git_sb / "repo"
+        assert cdir_g == leg_git_sb / "company"
+        with rt.db.write_tx() as tx:
+            tx.execute("UPDATE work SET status = 'done' WHERE work_id = ?", (w_git_leg.work_id,))
+        await _settle_run_sandbox(rt, work_id=w_git_leg.work_id)
+        assert not (leg_git_sb / "harness-home").exists()
+        assert (leg_git_sb / "company" / "memory" / "wip.md").read_text(encoding="utf-8") == (
+            "wip-mem\n"
+        )
+        assert await sweep_terminal_sandboxes(rt) == 0
+        assert (leg_git_sb / "company" / "memory" / "wip.md").exists()
+
         # 7. Root OCI sandbox skips prepare_tree_nofollow on external directory workspaces
         ext_dir = tmp_path / "founder_host_dir"
         ext_dir.mkdir()

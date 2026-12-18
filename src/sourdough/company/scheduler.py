@@ -502,7 +502,13 @@ async def _prepare_work_sandbox(
             author_name=agent.name,
             author_email=f"{agent.slug}@sourdough.local",
         )
-    return work_repo, rt.company_workspace_dir, harness_home, resumed
+    legacy_co = sandbox_root / "company"
+    co_dir = (
+        legacy_co
+        if (legacy_co.is_dir() and not legacy_co.is_symlink())
+        else rt.company_workspace_dir
+    )
+    return work_repo, co_dir, harness_home, resumed
 
 
 async def _settle_run_sandbox(rt: CompanyRuntime, *, work_id: str) -> None:
