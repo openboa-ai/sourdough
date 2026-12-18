@@ -70,8 +70,8 @@ def _extract_legacy_company_git(company_dir: pathlib.Path) -> None:
             check=True,
             timeout=15,
         )
-        mode = 0o600 if dst_root == charter_dir else (0o755 if git_mode == b"100755" else 0o644)
-        write_relpath_nofollow(dst_root, dst_rel, blob.stdout, mode=mode)
+        fm = 0o600 if dst_root == charter_dir else (0o755 if git_mode == b"100755" else 0o644)
+        write_relpath_nofollow(dst_root, dst_rel, blob.stdout, mode=fm)
 
 
 def _copy_v1_tables_to_v2(conn: sqlite3.Connection, company_dir: pathlib.Path) -> None:

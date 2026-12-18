@@ -470,11 +470,7 @@ def _has_any_llm_secret_row(rt: CompanyRuntime, provider: str | None) -> bool:
 
 
 async def _prepare_work_sandbox(
-    rt: CompanyRuntime,
-    *,
-    work: WorkRecord,
-    agent: AgentRecord,
-    ws: WorkspaceRecord,
+    rt: CompanyRuntime, *, work: WorkRecord, agent: AgentRecord, ws: WorkspaceRecord
 ) -> tuple[pathlib.Path, pathlib.Path | None, pathlib.Path, bool]:
     """Provision work sandbox dir, returning `(work_dir, company_dir, harness_home, resumed)`."""
     sandbox_root = rt.sandboxes_dir / work.work_id
@@ -484,30 +480,24 @@ async def _prepare_work_sandbox(
     harness_home.mkdir(mode=0o700, parents=True, exist_ok=True)
     if ws.kind == "company":
         rt.company_workspace_dir.mkdir(parents=True, exist_ok=True)
-        legacy_repo = sandbox_root / "repo"
-        if legacy_repo.is_dir() and not legacy_repo.is_symlink():
-            return legacy_repo, rt.company_workspace_dir, harness_home, resumed
+        if (leg := sandbox_root / "repo").is_dir() and not leg.is_symlink():
+            return leg, rt.company_workspace_dir, harness_home, resumed
         return rt.company_workspace_dir, None, harness_home, resumed
+    safe_root = assert_safe_external_workspace_root(rt.company_dir, pathlib.Path(ws.root_path))
     if ws.kind == "directory":
-        safe_root = assert_safe_external_workspace_root(rt.company_dir, pathlib.Path(ws.root_path))
         return safe_root, rt.company_workspace_dir, harness_home, resumed
-    safe_repo_root = assert_safe_external_workspace_root(rt.company_dir, pathlib.Path(ws.root_path))
     work_repo = sandbox_root / "repo"
     if not ((work_repo / ".git").exists() and not work_repo.is_symlink()):
         resumed = False
         await clone_work_repo(
-            safe_repo_root,
+            safe_root,
             work_repo,
             default_branch=ws.default_branch,
             author_name=agent.name,
             author_email=f"{agent.slug}@sourdough.local",
         )
-    legacy_co = sandbox_root / "company"
-    co_dir = (
-        legacy_co
-        if (legacy_co.is_dir() and not legacy_co.is_symlink())
-        else rt.company_workspace_dir
-    )
+    leg_co = sandbox_root / "company"
+    co_dir = leg_co if (leg_co.is_dir() and not leg_co.is_symlink()) else rt.company_workspace_dir
     return work_repo, co_dir, harness_home, resumed
 
 
@@ -723,17 +713,16 @@ def _settle_natural_exit_tx(
 ) -> str:
     """Settle a clean `exit 0` run: requeue on unseen founder steer, else mark `done`."""
     live = tx.fetchone("SELECT latest_update_seq FROM work WHERE work_id = ?", (work.work_id,))
-    live_seq = int(live["latest_update_seq"]) if live is not None else work.latest_update_seq
-    if observed_update_seq < live_seq:
+    if observed_update_seq < (int(live["latest_update_seq"]) if live else work.latest_update_seq):
         tx.execute(
-            "UPDATE work SET status = 'queued', lease_until = NULL, updated_at = ? "
-            "WHERE work_id = ? AND status = 'running'",
+            "UPDATE work SET status='queued', lease_until=NULL, updated_at=? "
+            "WHERE work_id=? AND status='running'",
             (now, work.work_id),
         )
         return "queued"
     tx.execute(
-        "UPDATE work SET status = 'done', lease_until = NULL, completed_at = ?, updated_at = ? "
-        "WHERE work_id = ? AND status = 'running'",
+        "UPDATE work SET status='done', lease_until=NULL, completed_at=?, updated_at=? "
+        "WHERE work_id=? AND status='running'",
         (now, now, work.work_id),
     )
     wake_dependent_works_tx(rt, tx, finished_work_ids=(work.work_id,), terminal_status="done")

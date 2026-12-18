@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Final
 
 from sourdough.domain.errors import ForbiddenError, ValidationError
 from sourdough.domain.types import GuestPaths, SandboxCommandResult, SandboxLaunchSpec
-from sourdough.platform.host_files import assert_safe_sandbox_path
+from sourdough.platform.host_files import assert_safe_sandbox_path, assert_worker_dir_writable
 from sourdough.platform.sandbox.env_policy import (
     DIR_NOFOLLOW_FLAGS,
     FILE_NOFOLLOW_FLAGS,
@@ -221,6 +221,8 @@ class ContainerSandboxProvider:
                 prepare_tree_nofollow(
                     work_resolved, uid=self._uid, gid=self._gid, writable=spec.writable
                 )
+            elif spec.writable:
+                assert_worker_dir_writable(work_resolved, uid=self._uid, gid=self._gid)
             if company_resolved is not None:
                 _harden_clones_run_parent(self._company_dir, company_resolved)
                 prepare_tree_nofollow(

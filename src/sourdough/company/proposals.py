@@ -36,15 +36,9 @@ ReconcileOutcome = Literal["succeeded", "failed"]
 
 
 def _mirror_founder_resolution_note(
-    rt: CompanyRuntime,
-    *,
-    proposal_id: str,
-    title: str,
-    action: str,
-    resolution_note: str,
+    rt: CompanyRuntime, *, proposal_id: str, title: str, action: str, resolution_note: str
 ) -> None:
-    clean = rt.scrubber.scrub_text(resolution_note.strip())
-    if not clean:
+    if not (clean := rt.scrubber.scrub_text(resolution_note.strip())):
         return
     rt.charter_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     entry = f"- [{rt.now_iso()}] `{proposal_id}` ({action}) **{title}**: {clean}\n"

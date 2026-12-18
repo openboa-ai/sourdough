@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Final
 
 from sourdough.domain.errors import ForbiddenError, InvariantError, ValidationError
 from sourdough.domain.types import GuestPaths, SandboxCommandResult, SandboxLaunchSpec
-from sourdough.platform.host_files import assert_safe_sandbox_path
+from sourdough.platform.host_files import assert_safe_sandbox_path, assert_worker_dir_writable
 from sourdough.platform.sandbox.env_policy import (
     SubprocessSandboxProcess,
     build_docker_client_env,
@@ -187,6 +187,8 @@ class OciSandboxProvider:
             uid, gid = uid_gid
             if self._company_dir is None or work_dir.is_relative_to(self._company_dir):
                 prepare_tree_nofollow(work_dir, uid=uid, gid=gid, writable=spec.writable)
+            elif spec.writable:
+                assert_worker_dir_writable(work_dir, uid=uid, gid=gid)
             if company_dir_mount is not None:
                 prepare_tree_nofollow(
                     company_dir_mount, uid=uid, gid=gid, writable=spec.company_clone_writable

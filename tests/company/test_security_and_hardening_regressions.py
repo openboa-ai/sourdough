@@ -3982,11 +3982,22 @@ async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_an
         assert await sweep_terminal_sandboxes(rt) == 0
         assert (leg_git_sb / "company" / "memory" / "wip.md").exists()
 
-        # 7. Root OCI sandbox skips prepare_tree_nofollow on external directory workspaces
+        # 7. Root OCI sandbox validates write access on external dirs & skips prepare_tree_nofollow
         ext_dir = tmp_path / "founder_host_dir"
         ext_dir.mkdir()
-        oci = OciSandboxProvider(company_id="cmp_1", company_dir=rt.company_dir)
+        ext_dir.chmod(0o755)
+        oci = OciSandboxProvider(company_id="cmp_1", company_dir=rt.company_dir, user="65532:65532")
         prepared_paths: list[pathlib.Path] = []
+        ext_spec = SandboxLaunchSpec(
+            run_id="run_extdir_01",
+            work_id="wrk_extdir_01",
+            work_dir=ext_dir,
+            command=("echo", "ok"),
+            env=(),
+            writable=True,
+            internal_network="none",
+            company_clone_dir=rt.company_workspace_dir,
+        )
         with (
             patch("sourdough.platform.sandbox.oci.os.geteuid", return_value=0),
             patch(
@@ -3998,18 +4009,11 @@ async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_an
                 new=AsyncMock(return_value=AsyncMock(pid=99999)),
             ),
         ):
-            await oci.spawn_worker(
-                SandboxLaunchSpec(
-                    run_id="run_extdir_01",
-                    work_id="wrk_extdir_01",
-                    work_dir=ext_dir,
-                    command=("echo", "ok"),
-                    env=(),
-                    writable=True,
-                    internal_network="none",
-                    company_clone_dir=rt.company_workspace_dir,
-                )
-            )
+            with pytest.raises(ForbiddenError) as exc_perm:
+                await oci.spawn_worker(ext_spec)
+            assert exc_perm.value.code == "directory_workspace_not_writable_by_worker"
+            ext_dir.chmod(0o777)
+            await oci.spawn_worker(ext_spec)
         assert ext_dir.resolve() not in prepared_paths
         assert rt.company_workspace_dir.resolve() in prepared_paths
     finally:

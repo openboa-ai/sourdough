@@ -251,6 +251,14 @@ def assert_safe_external_workspace_root(
     return res
 
 
+def assert_worker_dir_writable(path: pathlib.Path, *, uid: int, gid: int) -> None:
+    """Fail closed if `(uid, gid)` lacks `rwx` permission on an external directory workspace."""
+    st = path.stat()
+    mask = 0o700 if st.st_uid == uid else (0o070 if st.st_gid == gid else 0o007)
+    if (st.st_mode & mask) != mask:
+        raise ForbiddenError("directory_workspace_not_writable_by_worker", f"{uid}:{gid} {path}")
+
+
 def assert_safe_sandbox_path(company_dir: pathlib.Path, path: pathlib.Path) -> pathlib.Path:
     """Permit external paths outside `company_dir` or strictly worker-safe subtrees inside it."""
     res, c_res = path.resolve(), company_dir.resolve()
@@ -259,16 +267,10 @@ def assert_safe_sandbox_path(company_dir: pathlib.Path, path: pathlib.Path) -> p
     if not res.is_relative_to(c_res):
         return res
     rel = res.relative_to(c_res).parts
-    ok = (
-        rel == ("company",)
-        or (len(rel) >= 2 and rel[0] in {"clones", "checks"})
-        or (
-            len(rel) == 3
-            and rel[0] == "sandboxes"
-            and rel[2] in {"repo", "company", "harness-home"}
-        )
+    sb_ok = (
+        len(rel) == 3 and rel[0] == "sandboxes" and rel[2] in {"repo", "company", "harness-home"}
     )
-    if ok:
+    if rel == ("company",) or (len(rel) >= 2 and rel[0] in {"clones", "checks"}) or sb_ok:
         return res
     raise ForbiddenError("unsafe_sandbox_path", f"Forbidden sandbox path: {res}")
 
