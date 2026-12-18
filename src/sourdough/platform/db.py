@@ -14,7 +14,7 @@ from sourdough.domain.errors import ConflictError, InvariantError
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
-SCHEMA_VERSION: Final[int] = 1
+SCHEMA_VERSION: Final[int] = 5
 _SCHEMA_PATH: Final[pathlib.Path] = pathlib.Path(__file__).with_name("schema.sql")
 SqlParam = str | int | float | bytes | None
 

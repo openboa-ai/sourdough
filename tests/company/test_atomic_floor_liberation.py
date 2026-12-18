@@ -164,21 +164,23 @@ def test_db_schema_mismatch_releases_lock_skips_wal_and_rejects_unversioned_tabl
     tmp_path: pathlib.Path,
 ) -> None:
     """Verify failed DB opens never mutate journal mode, never leak lock, and reject v0 tables."""
-    # 1. Mismatched version does not convert journal mode to WAL and releases node.lock cleanly
-    bad_dir = tmp_path / "bad_ver"
-    bad_dir.mkdir()
-    raw = sqlite3.connect(str(bad_dir / "state.db"))
-    raw.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 2}")
-    raw.close()
+    # 1. Legacy v1..v4 and future versions fail closed without converting journal mode to WAL
+    assert SCHEMA_VERSION >= 5
+    for bad_ver in (1, 4, SCHEMA_VERSION + 2):
+        bad_dir = tmp_path / f"bad_ver_{bad_ver}"
+        bad_dir.mkdir()
+        raw = sqlite3.connect(str(bad_dir / "state.db"))
+        raw.execute(f"PRAGMA user_version = {bad_ver}")
+        raw.close()
 
-    with pytest.raises(InvariantError) as exc1:
-        CompanyDatabase(bad_dir)
-    assert exc1.value.code == "schema_version_mismatch"
-    assert not (bad_dir / "state.db-wal").exists()
-    # Second open hits the same schema error rather than leaked node_lock_held!
-    with pytest.raises(InvariantError) as exc2:
-        CompanyDatabase(bad_dir)
-    assert exc2.value.code == "schema_version_mismatch"
+        with pytest.raises(InvariantError) as exc1:
+            CompanyDatabase(bad_dir)
+        assert exc1.value.code == "schema_version_mismatch"
+        assert not (bad_dir / "state.db-wal").exists()
+        # Second open hits the same schema error rather than leaked node_lock_held!
+        with pytest.raises(InvariantError) as exc2:
+            CompanyDatabase(bad_dir)
+        assert exc2.value.code == "schema_version_mismatch"
 
     # 2. Non-empty user_version=0 DB fails closed instead of silently stamping SCHEMA_VERSION
     unver_dir = tmp_path / "unversioned"
@@ -233,7 +235,10 @@ async def test_lease_heartbeat_race_safety_and_one_second_lease(tmp_path: pathli
         row_renewed = rt.db.fetchone("SELECT lease_until FROM work WHERE work_id = ?", (w.work_id,))
         assert row_renewed is not None
         assert str(row_renewed["lease_until"]) > initial_lease
-        clock.advance(0.5)
+        # Throttled beat right before min_gap (0.25s) preserves the full 1s idle window after beat!
+        clock.advance(0.2)
+        renew()
+        clock.advance(0.95)
         assert await recover_expired_leases(rt) == 0
 
         # Pause interrupts run; late activity callback must NEVER resurrect lease_until
@@ -652,7 +657,15 @@ async def test_stigmergy_handoff_work_get_cancel_and_trigger_lifecycle(
             cast("dict[str, object]", got_u["work"])["title"]
         )
 
-        # Trigger list & disable: own agent trigger succeeds; founder precheck_cmd trigger DENIED
+        # Trigger list filters ownership in SQL BEFORE LIMIT 200 (205 peer triggers cannot hide own)
+        for idx in range(205):
+            create_trigger(
+                rt,
+                kind="cron",
+                agent_id=worker_ag.agent_id,
+                schedule_expr="0 * * * *",
+                work_template={"title": f"Peer trigger {idx}"},
+            )
         own_trg = await _dispatch_tool_call(
             rt,
             parent_ctx2,
@@ -661,6 +674,14 @@ async def test_stigmergy_handoff_work_get_cancel_and_trigger_lifecycle(
         )
         own_tid = str(own_trg["trigger_id"])
         assert "precheck_cmd" not in own_trg
+        listed_own = await _dispatch_tool_call(
+            rt, parent_ctx2, "sourdough_trigger", {"action": "list"}
+        )
+        listed_ids = {
+            str(item["trigger_id"])
+            for item in cast("list[dict[str, object]]", listed_own["triggers"])
+        }
+        assert own_tid in listed_ids
 
         founder_precheck_trg = create_trigger(
             rt,

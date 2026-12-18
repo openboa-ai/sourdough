@@ -216,9 +216,19 @@ def update_trigger(
     return row_to_trigger(dict(updated))
 
 
-def list_triggers(rt: CompanyRuntime) -> tuple[TriggerRecord, ...]:
-    """List all registered triggers."""
-    rows = rt.db.fetchall("SELECT * FROM triggers ORDER BY created_at ASC LIMIT 200")
+def list_triggers(
+    rt: CompanyRuntime, *, agent_id: str | None = None, limit: int = 200
+) -> tuple[TriggerRecord, ...]:
+    """List registered triggers, optionally scoped to `agent_id` (plus company-wide) in SQL."""
+    bounded = max(1, min(limit, 500))
+    if agent_id is not None:
+        rows = rt.db.fetchall(
+            "SELECT * FROM triggers WHERE agent_id = ? OR agent_id IS NULL "
+            "ORDER BY created_at ASC LIMIT ?",
+            (agent_id, bounded),
+        )
+    else:
+        rows = rt.db.fetchall("SELECT * FROM triggers ORDER BY created_at ASC LIMIT ?", (bounded,))
     return tuple(row_to_trigger(dict(r)) for r in rows)
 
 

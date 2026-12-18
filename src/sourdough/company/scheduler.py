@@ -327,9 +327,7 @@ def _claim_next_work_for_run(
         agent = agents[picked.agent_id]
         run_id = new_id("run")
         trace_id = new_trace_id()
-        lease_until = format_utc(
-            now_dt + dt.timedelta(seconds=company.policy.default_lease_seconds)
-        )
+        lease_until = _lease_deadline(now_dt, company.policy.default_lease_seconds)
         tx.execute(
             """
             UPDATE work SET status = 'running', lease_until = ?, updated_at = ?
@@ -529,18 +527,29 @@ async def _settle_run_sandbox(rt: CompanyRuntime, *, work_id: str) -> None:
         await rt.sandbox.hibernate_sandbox(work_id)
 
 
+def _lease_renew_min_gap(lease_seconds: int) -> dt.timedelta:
+    return dt.timedelta(seconds=min(15.0, max(0.25, lease_seconds / 6.0)))
+
+
+def _lease_deadline(now_dt: dt.datetime, lease_seconds: int) -> str:
+    """Compute persisted `lease_until` including throttle headroom so full idle window holds."""
+    return format_utc(
+        now_dt + dt.timedelta(seconds=lease_seconds) + _lease_renew_min_gap(lease_seconds)
+    )
+
+
 def _make_lease_renewer(
     rt: CompanyRuntime, *, work_id: str, run_id: str, lease_seconds: int
 ) -> Callable[[], None]:
     """Build a throttled, race-safe activity heartbeat extending `work.lease_until`."""
-    min_gap = dt.timedelta(seconds=max(0.25, lease_seconds / 3.0))
+    min_gap = _lease_renew_min_gap(lease_seconds)
     last_renewed = [rt.clock.now()]
 
     def _renew() -> None:
         now_dt = rt.clock.now()
         if (now_dt - last_renewed[0]) < min_gap:
             return
-        new_lease = format_utc(now_dt + dt.timedelta(seconds=lease_seconds))
+        new_lease = _lease_deadline(now_dt, lease_seconds)
         now_iso = format_utc(now_dt)
         with contextlib.suppress(InvariantError), rt.db.write_tx() as tx:
             tx.execute(

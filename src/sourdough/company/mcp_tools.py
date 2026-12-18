@@ -546,9 +546,7 @@ def _handle_trigger_tool(
         )
     action = str(args.get("action") or "create")
     if action == "list":
-        visible = [
-            _public_trigger_dict(t) for t in list_triggers(rt) if t.agent_id in {ctx.agent_id, None}
-        ]
+        visible = [_public_trigger_dict(t) for t in list_triggers(rt, agent_id=ctx.agent_id)]
         return {"triggers": visible}
     if action == "disable":
         return _disable_agent_trigger(rt, ctx, str(args.get("trigger_id", "")).strip())
