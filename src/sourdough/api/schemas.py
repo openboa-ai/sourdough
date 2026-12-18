@@ -8,8 +8,14 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from sourdough.domain.types import (
     AgentStatus,
+    CompanyStatus,
     ConnectorKind,
+    FulfillmentStatus,
+    PresenceState,
+    ProposalActionKind,
+    ProposalStatus,
     SecretScope,
+    StopKind,
     TriggerKind,
     WorkPriority,
     WritePolicy,
@@ -182,3 +188,65 @@ class IngestSignalRequest(StrictModel):
     correlation_key: str | None = None
     occurred_at: str | None = None
     payload: dict[str, object] = Field(default_factory=dict)
+
+
+class ProposalResponse(StrictModel):
+    """Canonical proposal record serialized in Control Plane responses."""
+
+    proposal_id: str
+    work_id: str | None
+    run_id: str | None
+    agent_id: str | None
+    external_action_id: str | None
+    dedup_key: str | None
+    stop_kind: StopKind
+    action_kind: ProposalActionKind
+    title: str
+    summary: str
+    payload_sha256: str
+    payload_json: str
+    status: ProposalStatus
+    resolution_note: str | None
+    fulfillment_status: FulfillmentStatus
+    created_at: str
+    resolved_at: str | None
+
+
+class CompletedWorkSummaryResponse(StrictModel):
+    """Compact recently completed work entry in `GET /api/v1/briefing`."""
+
+    work_id: str
+    title: str
+    completed_at: str | None
+
+
+class BriefingCountsResponse(StrictModel):
+    """Active queue and running counts in `GET /api/v1/briefing`."""
+
+    running: int
+    waiting: int
+    open_board: int
+
+
+class BriefingSpendResponse(StrictModel):
+    """Exact integer micro-USD spend ledger totals in `GET /api/v1/briefing`."""
+
+    day_key: str
+    month_key: str
+    daily_spent_micros: int
+    monthly_spent_micros: int
+    financial_committed_micros: int
+
+
+class BriefingResponse(StrictModel):
+    """Authoritative `$0`-LLM response schema for `GET /api/v1/briefing`."""
+
+    company_id: str
+    company_name: str
+    status: CompanyStatus
+    pause_reason: str | None
+    presence: PresenceState
+    pending_proposals: list[ProposalResponse]
+    completed_work: list[CompletedWorkSummaryResponse]
+    counts: BriefingCountsResponse
+    spend: BriefingSpendResponse
