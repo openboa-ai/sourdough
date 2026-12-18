@@ -3,13 +3,46 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
-from sourdough.platform.harnesses.registry import HarnessInvocation
+from sourdough.platform.harnesses.registry import (
+    BASE_FORBIDDEN_OPTION_TOKENS,
+    HarnessInvocation,
+    build_cli_option_flags,
+)
 
 if TYPE_CHECKING:
     from sourdough.domain.types import GuestPaths, WorkerRunSpec
     from sourdough.platform.harnesses.usage import UsageAccumulator
+
+_FORBIDDEN_GEMINI_PREFIXES: Final[tuple[str, ...]] = (
+    "mcp",
+    "sandbox",
+    "approval",
+    "permission",
+    "allowed_tools",
+    "hook",
+    "settings",
+    "extension",
+)
+_FORBIDDEN_GEMINI_TOKENS: Final[frozenset[str]] = BASE_FORBIDDEN_OPTION_TOKENS | {
+    "extension",
+    "extensions",
+    "acp",
+    "tools",
+    "tool",
+}
+_FORBIDDEN_GEMINI_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "model",
+        "output_format",
+        "yolo",
+        "y",
+        "include_directories",
+        "prompt",
+        "prompt_interactive",
+    }
+)
 
 
 class GeminiHarnessDriver:
@@ -31,6 +64,13 @@ class GeminiHarnessDriver:
         guest_paths: GuestPaths,
     ) -> HarnessInvocation:
         """Stage Gemini MCP settings and build headless `--output-format stream-json` argv."""
+        extra_flags = build_cli_option_flags(
+            spec.harness_options,
+            driver_label="Gemini",
+            forbidden_prefixes=_FORBIDDEN_GEMINI_PREFIXES,
+            forbidden_keys=_FORBIDDEN_GEMINI_KEYS,
+            forbidden_tokens=_FORBIDDEN_GEMINI_TOKENS,
+        )
         mcp_url = f"{spec.worker_plane_url.rstrip('/')}/mcp"
         settings = {
             "mcpServers": {
@@ -57,6 +97,7 @@ class GeminiHarnessDriver:
             "--model",
             spec.model,
             "--yolo",
+            *extra_flags,
         )
         return HarnessInvocation(
             command=argv,

@@ -3,13 +3,45 @@
 from __future__ import annotations
 
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
-from sourdough.platform.harnesses.registry import HarnessInvocation
+from sourdough.platform.harnesses.registry import (
+    BASE_FORBIDDEN_OPTION_TOKENS,
+    HarnessInvocation,
+    build_cli_option_flags,
+)
 
 if TYPE_CHECKING:
     from sourdough.domain.types import GuestPaths, WorkerRunSpec
     from sourdough.platform.harnesses.usage import UsageAccumulator
+
+_FORBIDDEN_CLAUDE_PREFIXES: Final[tuple[str, ...]] = (
+    "mcp",
+    "sandbox",
+    "approval",
+    "permission",
+    "allowed_tools",
+    "disallowed_tools",
+    "dangerously",
+    "hook",
+    "settings",
+    "strict_mcp",
+    "plugin",
+)
+_FORBIDDEN_CLAUDE_TOKENS: Final[frozenset[str]] = BASE_FORBIDDEN_OPTION_TOKENS | {"tools", "tool"}
+_FORBIDDEN_CLAUDE_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "model",
+        "output_format",
+        "input_format",
+        "p",
+        "print",
+        "verbose",
+        "add_dir",
+        "system_prompt",
+        "append_system_prompt",
+    }
+)
 
 
 class ClaudeHarnessDriver:
@@ -31,6 +63,13 @@ class ClaudeHarnessDriver:
         guest_paths: GuestPaths,
     ) -> HarnessInvocation:
         """Stage `.mcp.json` and build headless `claude -p` argv without blocking native tools."""
+        extra_flags = build_cli_option_flags(
+            spec.harness_options,
+            driver_label="Claude",
+            forbidden_prefixes=_FORBIDDEN_CLAUDE_PREFIXES,
+            forbidden_keys=_FORBIDDEN_CLAUDE_KEYS,
+            forbidden_tokens=_FORBIDDEN_CLAUDE_TOKENS,
+        )
         mcp_url = f"{spec.worker_plane_url.rstrip('/')}/mcp"
         mcp_cfg = {
             "mcpServers": {
@@ -61,6 +100,7 @@ class ClaudeHarnessDriver:
             mcp_path,
             "--permission-mode",
             "bypassPermissions",
+            *extra_flags,
         )
         return HarnessInvocation(
             command=argv,

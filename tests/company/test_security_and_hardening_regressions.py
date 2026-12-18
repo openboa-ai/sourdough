@@ -588,7 +588,8 @@ async def test_llm_proxy_zero_budget_model_pinning_and_sse_streaming_metering(
                 body_bytes=b'{"model":"gpt-4o-mini"}',
             )
 
-        # 2) Model pinning blocks unapproved model upgrade
+        # 2) Optional `allowed_models` pinning blocks unapproved upgrades, while empty allows
+        #    provider-native subagent models on the grant's provider.
         proxy.register_run(
             RegisteredProxyGrant(
                 token="tok-pin",
@@ -599,6 +600,7 @@ async def test_llm_proxy_zero_budget_model_pinning_and_sse_streaming_metering(
                 model="claude-3-5-haiku-latest",
                 secret_plaintext="sk-real-2",
                 budget_remaining_micros=10_000_000,
+                allowed_models=("claude-3-5-haiku-latest",),
             )
         )
         with pytest.raises(ForbiddenError) as exc_pin:
@@ -609,6 +611,29 @@ async def test_llm_proxy_zero_budget_model_pinning_and_sse_streaming_metering(
                 body_bytes=b'{"model":"claude-opus-4"}',
             )
         assert exc_pin.value.code == "proxy_model_mismatch"
+
+        # Default (empty allowed_models) allows any model on the grant's provider
+        proxy.register_run(
+            RegisteredProxyGrant(
+                token="tok-multi",
+                run_id="run_multi",
+                work_id="wrk_2b",
+                agent_id="agt_1",
+                provider="anthropic",
+                model="claude-3-5-haiku-latest",
+                secret_plaintext="sk-real-2b",
+                budget_remaining_micros=10_000_000,
+            )
+        )
+        resp_multi = await proxy.forward(
+            bearer_token="tok-multi",
+            provider="anthropic",
+            inference_path="v1/messages",
+            body_bytes=b'{"model":"claude-sonnet-4-5","stream":true}',
+        )
+        assert resp_multi.status_code == 200
+        assert resp_multi.usage.input_tokens == 500
+        assert resp_multi.usage.output_tokens == 250
 
         # 3) SSE stream response meters exact tokens from message_start + message_delta
         resp = await proxy.forward(
@@ -2262,37 +2287,31 @@ async def test_codex_pr467_round2_review_regressions(tmp_path: pathlib.Path) -> 
         assert seen_call_ids[0] != seen_call_ids[1]
         assert seen_call_ids[2] == "explicit-1"
 
-        # 7) Codex Security Review High: concurrent LlmBudgetProxy calls reserve worst-case
-        #    budget atomically before awaiting upstream AND clamp output token limits.
-        import asyncio
+        # 7) Zero-mutation Stream-Tee proxy forwards unmodified request bodies (no artificial
+        #    max_output_tokens clamp) and blocks further calls once settled spend hits ceiling.
         import time
 
         from sourdough.domain.errors import BudgetExceededError
         from sourdough.platform.egress.llm_proxy import LlmBudgetProxy, RegisteredProxyGrant
         from sourdough.platform.egress.ssrf import SsrfPolicy
 
-        seen_bodies: list[dict[str, object]] = []
-        gate = threading.Event()
-        first_entered = threading.Event()
+        seen_bodies: list[bytes] = []
 
-        def _slow_llm(_m: str, _p: str, body: bytes) -> tuple[int, str, bytes]:
-            parsed = json.loads(body.decode("utf-8"))
-            seen_bodies.append(parsed)
-            first_entered.set()
-            gate.wait(timeout=3.0)
-            out_toks = int(parsed.get("max_output_tokens") or 8)
+        def _metering_llm(_m: str, _p: str, body: bytes) -> tuple[int, str, bytes]:
+            seen_bodies.append(body)
             return (
                 200,
                 "application/json",
                 json.dumps(
                     {
                         "id": "resp_1",
-                        "usage": {"input_tokens": 10, "output_tokens": min(8, out_toks)},
+                        "model": "gpt-4o",
+                        "usage": {"input_tokens": 20, "output_tokens": 20},
                     }
                 ).encode("utf-8"),
             )
 
-        llm_srv, llm_base = _start_stub_http(_slow_llm)
+        llm_srv, llm_base = _start_stub_http(_metering_llm)
         try:
             proxy = LlmBudgetProxy(
                 ssrf_policy=SsrfPolicy(is_production=False, allow_dev_loopback=True),
@@ -2312,38 +2331,27 @@ async def test_codex_pr467_round2_review_regressions(tmp_path: pathlib.Path) -> 
                 )
             )
             req_bytes = json.dumps({"model": "gpt-4o", "input": "hi"}).encode("utf-8")
-
-            async def _call_proxy() -> object:
-                return await proxy.forward(
+            r1 = await proxy.forward(
+                bearer_token="conc-tok",
+                provider="openai",
+                inference_path="v1/responses",
+                body_bytes=req_bytes,
+            )
+            assert r1.status_code == 200
+            # Request body MUST pass through byte-for-byte unmodified (zero clamping!)
+            assert seen_bodies == [req_bytes]
+            _, settled_micros, _ = proxy.get_run_telemetry("run_conc_1")
+            assert settled_micros is not None
+            assert settled_micros > 100
+            # Next call is rejected immediately because actual settled spend exhausted budget!
+            with pytest.raises(BudgetExceededError):
+                await proxy.forward(
                     bearer_token="conc-tok",
                     provider="openai",
                     inference_path="v1/responses",
                     body_bytes=req_bytes,
                 )
-
-            t1 = asyncio.create_task(_call_proxy())
-            # Wait until request 1 has reserved its worst-case budget and reached upstream
-            for _ in range(50):
-                if first_entered.is_set():
-                    break
-                await asyncio.sleep(0.01)
-            assert first_entered.is_set()
-            # Concurrent request 2 MUST be rejected immediately while request 1 is in flight!
-            with pytest.raises(BudgetExceededError):
-                await _call_proxy()
-            gate.set()
-            r1 = await t1
-            assert getattr(r1, "status_code", None) == 200
-            assert len(seen_bodies) == 1
-            # Output cap was clamped to <= 9 tokens to fit 100-micro ceiling!
-            clamped_out = int(cast("int", seen_bodies[0]["max_output_tokens"]))
-            assert 1 <= clamped_out <= 9
-            _, settled_micros, _ = proxy.get_run_telemetry("run_conc_1")
-            assert settled_micros is not None
-            assert settled_micros <= 100
-            assert proxy._reserved_by_run.get("run_conc_1") == 0
         finally:
-            gate.set()
             time.sleep(0.01)
             llm_srv.shutdown()
             llm_srv.server_close()
@@ -2621,7 +2629,6 @@ async def test_codex_pr467_round3_review_regressions(tmp_path: pathlib.Path) -> 
 @pytest.mark.asyncio
 async def test_codex_pr467_round4_review_regressions(tmp_path: pathlib.Path) -> None:
     """Lock PR #467 Round-4 findings: renames, Idempotency-Key, shared budget, research, etc."""
-    import asyncio
     import time
 
     from sourdough.company.mcp_tools import _handle_decision_tool, _handle_record_finding
@@ -2730,20 +2737,15 @@ async def test_codex_pr467_round4_review_regressions(tmp_path: pathlib.Path) -> 
         assert act_w.status == "succeeded"
         assert seen_idem_headers == [act_w.idempotency_key]
 
-        # 3) Shared live inference budget across concurrent runs (`run_a` & `run_b`)
-        gate = threading.Event()
-        entered = threading.Event()
-
-        def _slow_shared(_m: str, _p: str, _body: bytes) -> tuple[int, str, bytes]:
-            entered.set()
-            gate.wait(timeout=3.0)
+        # 3) Shared live inference budget across runs (`run_a` & `run_b`) settles immediately
+        def _shared_llm(_m: str, _p: str, _body: bytes) -> tuple[int, str, bytes]:
             return (
                 200,
                 "application/json",
-                b'{"id":"r","usage":{"input_tokens":10,"output_tokens":8}}',
+                b'{"id":"r","model":"gpt-4o","usage":{"input_tokens":20,"output_tokens":20}}',
             )
 
-        llm_srv, llm_base = _start_stub_http(_slow_shared)
+        llm_srv, llm_base = _start_stub_http(_shared_llm)
         try:
             proxy = LlmBudgetProxy(
                 ssrf_policy=SsrfPolicy(is_production=False, allow_dev_loopback=True),
@@ -2766,20 +2768,14 @@ async def test_codex_pr467_round4_review_regressions(tmp_path: pathlib.Path) -> 
                     )
                 )
             req = b'{"model":"gpt-4o","input":"hi"}'
-            t_a = asyncio.create_task(
-                proxy.forward(
-                    bearer_token="tok-a",
-                    provider="openai",
-                    inference_path="v1/responses",
-                    body_bytes=req,
-                )
+            await proxy.forward(
+                bearer_token="tok-a",
+                provider="openai",
+                inference_path="v1/responses",
+                body_bytes=req,
             )
-            for _ in range(50):
-                if entered.is_set():
-                    break
-                await asyncio.sleep(0.01)
-            assert entered.is_set()
-            # While run_a holds shared reservation, run_b MUST be rejected immediately!
+            assert proxy.unsettled_scope_committed("company_daily:cmp:2026-06-15") > 100
+            # Before DB settlement, run_a's live spend immediately blocks run_b on shared scope!
             with pytest.raises(BudgetExceededError):
                 await proxy.forward(
                     bearer_token="tok-b",
@@ -2787,12 +2783,17 @@ async def test_codex_pr467_round4_review_regressions(tmp_path: pathlib.Path) -> 
                     inference_path="v1/responses",
                     body_bytes=req,
                 )
-            gate.set()
-            await t_a
             proxy.mark_run_settled("run_a")
             assert proxy.unsettled_scope_committed("company_daily:cmp:2026-06-15") == 0
+            # Settled spend remains enforced against run_b even after moving out of unsettled!
+            with pytest.raises(BudgetExceededError):
+                await proxy.forward(
+                    bearer_token="tok-b",
+                    provider="openai",
+                    inference_path="v1/responses",
+                    body_bytes=req,
+                )
         finally:
-            gate.set()
             time.sleep(0.01)
             llm_srv.shutdown()
             llm_srv.server_close()
@@ -3942,5 +3943,291 @@ async def test_issue_470_start_recover_resumes_retired_agent_drain(
         r_bunk = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_b_unk.work_id,))
         assert r_bunk is not None
         assert str(r_bunk["status"]) == "queued"
+    finally:
+        rt.db.close()
+
+
+@pytest.mark.asyncio
+async def test_graceful_post_settlement_drain_and_live_mcp_discovery_cache(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify single-turn drain preserves clean exit & 60s MCP cache respects invalidation."""
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+
+    from sourdough.company.outbound import revoke_secret, update_connector
+    from sourdough.platform.egress.mcp_client import (
+        DiscoveredMcpTool,
+        McpDiscoveryResult,
+        McpRugPullError,
+    )
+
+    rt, clock = make_mbt_runtime(tmp_path / "drain_cache_co", allow_loopback=True)
+    rt.settlement_grace_seconds = 0.25
+    try:
+        await init_company(
+            rt,
+            name="Drain Cache Co",
+            policy=CompanyPolicy(audit_allowed_read_connectors=("ext_mcp",)),
+        )
+        alice = create_agent(
+            rt,
+            slug="alice",
+            name="Alice",
+            mandate="Build",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:work/**",),
+        )
+        sec = upsert_secret(rt, slug="ext_mcp_sec", scope="connector", plaintext="mcp-sec-v1")
+        conn = create_connector(
+            rt,
+            slug="ext_mcp",
+            kind="mcp",
+            base_url="http://127.0.0.1:9999/mcp",
+            allowed_tools=("*",),
+            secret_slug="ext_mcp_sec",
+            operation_rules=(
+                {"action_risk": "read", "requires_approval": False, "tool_name": "read_item"},
+                {
+                    "action_risk": "external_write",
+                    "requires_approval": False,
+                    "tool_name": "write_item",
+                },
+            ),
+        )
+        sample_disc = McpDiscoveryResult(
+            tools=(
+                DiscoveredMcpTool(name="read_item", description="Read", input_schema={}),
+                DiscoveredMcpTool(name="write_item", description="Write", input_schema={}),
+            ),
+            tools_sha256="a" * 64,
+        )
+        mock_disc = AsyncMock(return_value=sample_disc)
+        with patch("sourdough.company.outbound.discover_mcp_tools", new=mock_disc):
+            # First call populates cache; second call within 60s hits cache
+            t1 = await discover_visible_mcp_tools(rt, agent_id=alice.agent_id, mode="execute")
+            t2 = await discover_visible_mcp_tools(rt, agent_id=alice.agent_id, mode="execute")
+            assert len(t1) == 2
+            assert len(t2) == 2
+            assert mock_disc.await_count == 1
+
+            # Audit mode reuses connector cache while strictly filtering write tools!
+            t_aud = await discover_visible_mcp_tools(rt, agent_id=alice.agent_id, mode="audit")
+            assert [t["name"] for t in t_aud] == ["ext__ext_mcp__read_item"]
+            assert mock_disc.await_count == 1
+
+            # TTL expiry (61s) refreshes cache
+            clock.advance(61)
+            await discover_visible_mcp_tools(rt, agent_id=alice.agent_id, mode="execute")
+            assert mock_disc.await_count == 2
+
+            # `update_connector` invalidates cache immediately
+            update_connector(rt, conn.connector_id, enabled=True)
+            await discover_visible_mcp_tools(rt, agent_id=alice.agent_id, mode="execute")
+            assert mock_disc.await_count == 3
+
+            # Connector secret rotation invalidates cache immediately
+            upsert_secret(rt, slug="ext_mcp_sec", scope="connector", plaintext="mcp-sec-v2")
+            await discover_visible_mcp_tools(rt, agent_id=alice.agent_id, mode="execute")
+            assert mock_disc.await_count == 4
+
+            # Rug-pull error is never cached and clears stale cache
+            mock_disc.side_effect = McpRugPullError("ext_mcp", "a" * 64, "b" * 64)
+            clock.advance(61)
+            t_rug = await discover_visible_mcp_tools(rt, agent_id=alice.agent_id, mode="execute")
+            assert t_rug == []
+            mock_disc.side_effect = None
+            t_recover = await discover_visible_mcp_tools(
+                rt, agent_id=alice.agent_id, mode="execute"
+            )
+            assert len(t_recover) == 2
+            assert mock_disc.await_count == 6
+
+            # Concurrent invalidation drops stale write-back via generation guard
+            stale_gen = rt.mcp_tool_cache_generation()
+            rt.invalidate_mcp_tool_cache(conn.connector_id)
+            rt.set_cached_mcp_tools(
+                conn.connector_id,
+                fingerprint="stale-fp",
+                now_ts=clock.now().timestamp(),
+                tools=sample_disc.tools,
+                expected_gen=stale_gen,
+            )
+            assert (
+                rt.get_cached_mcp_tools(
+                    conn.connector_id,
+                    fingerprint="stale-fp",
+                    now_ts=clock.now().timestamp(),
+                )
+                is None
+            )
+
+            # Revoked secret blocks cached tools immediately
+            revoke_secret(rt, sec.secret_id)
+            assert (
+                await discover_visible_mcp_tools(rt, agent_id=alice.agent_id, mode="execute") == []
+            )
+
+        # 2) Graceful post-settlement drain: 1 closing LLM call allowed, 2nd call rejected,
+        #    active run finishes cleanly without kill; stalled run is killed after grace window.
+        llm_calls = 0
+
+        def _ok_llm(_m: str, _p: str, _b: bytes) -> tuple[int, str, bytes]:
+            nonlocal llm_calls
+            llm_calls += 1
+            return (
+                200,
+                "application/json",
+                b'{"id":"r","model":"gpt-4o-mini","usage":{"input_tokens":50,"output_tokens":20}}',
+            )
+
+        llm_srv, llm_base = _start_stub_http(_ok_llm)
+        try:
+            rt.llm_proxy = LlmBudgetProxy(
+                ssrf_policy=SsrfPolicy(is_production=False, allow_dev_loopback=True),
+                scrubber=rt.scrubber,
+                base_url_overrides={"openai": llm_base},
+            )
+            # Active scripted run that yields briefly, makes 1 closing LLM call, then exits 0
+            clean_evt = asyncio.Event()
+
+            async def _clean_script(_spec: WorkerRunSpec) -> WorkerRunResult:
+                await clean_evt.wait()
+                # Closing LLM call #1 succeeds during drain
+                r = await rt.llm_proxy.forward(
+                    bearer_token="drain-tok-1",
+                    provider="openai",
+                    inference_path="v1/responses",
+                    body_bytes=b'{"model":"gpt-4o-mini","input":"closing"}',
+                )
+                assert r.status_code == 200
+                # Call #2 during drain MUST be rejected with 401 run_draining
+                with pytest.raises(UnauthorizedError) as exc_d:
+                    await rt.llm_proxy.forward(
+                        bearer_token="drain-tok-1",
+                        provider="openai",
+                        inference_path="v1/responses",
+                        body_bytes=b'{"model":"gpt-4o-mini","input":"loop"}',
+                    )
+                assert exc_d.value.code == "run_draining"
+                return WorkerRunResult(
+                    exit_code=0,
+                    usage=r.usage,
+                    cost_micros=r.cost_micros,
+                    cost_basis="exact_proxy",
+                )
+
+            rt.llm_proxy.register_run(
+                RegisteredProxyGrant(
+                    token="drain-tok-1",
+                    run_id="run_drain_clean",
+                    work_id="wrk_dc",
+                    agent_id=alice.agent_id,
+                    provider="openai",
+                    model="gpt-4o-mini",
+                    secret_plaintext="sk-drain-1",
+                    budget_remaining_micros=1_000_000,
+                )
+            )
+            spec_clean = WorkerRunSpec(
+                run_id="run_drain_clean",
+                work_id="wrk_dc",
+                agent_id=alice.agent_id,
+                agent_slug="alice",
+                harness="scripted",
+                harness_options=(),
+                model="scripted-v1",
+                mode="execute",
+                prompt="clean-drain-test",
+                work_dir=tmp_path,
+                company_clone_dir=None,
+                worker_plane_url="http://127.0.0.1:4311",
+                mcp_token="mcp-drain-1",
+                llm_proxy_token="drain-tok-1",
+                llm_provider="openai",
+                log_path=tmp_path / "drain_clean.jsonl",
+                timeout_seconds=10,
+                trace_id="0" * 32,
+                writable=True,
+                internal_network="none",
+            )
+            with patch(
+                "sourdough.platform.harnesses.runner.execute_scripted_run",
+                new=_clean_script,
+            ):
+                run_task = asyncio.create_task(rt.worker.run(spec_clean))
+                await asyncio.sleep(0.02)
+                assert rt.worker.is_run_active("run_drain_clean")
+                rt.schedule_run_termination("run_drain_clean")
+                clean_evt.set()
+                res_clean = await asyncio.wait_for(run_task, timeout=2.0)
+                await asyncio.sleep(0.05)
+            assert res_clean.exit_code == 0
+            assert res_clean.killed is False
+            assert res_clean.usage.input_tokens == 50
+            assert llm_calls == 1
+            # After clean exit, LLM token is revoked
+            with pytest.raises(UnauthorizedError):
+                await rt.llm_proxy.forward(
+                    bearer_token="drain-tok-1",
+                    provider="openai",
+                    inference_path="v1/responses",
+                    body_bytes=b'{"model":"gpt-4o-mini"}',
+                )
+
+            # Stalled run exceeding settlement_grace_seconds is force-killed cleanly
+            async def _hang_script(_spec: WorkerRunSpec) -> WorkerRunResult:
+                await asyncio.sleep(30.0)
+                return WorkerRunResult(exit_code=0, usage=TokenUsage(), cost_micros=0)
+
+            rt.llm_proxy.register_run(
+                RegisteredProxyGrant(
+                    token="drain-tok-hang",
+                    run_id="run_drain_hang",
+                    work_id="wrk_dh",
+                    agent_id=alice.agent_id,
+                    provider="openai",
+                    model="gpt-4o-mini",
+                    secret_plaintext="sk-drain-2",
+                    budget_remaining_micros=1_000_000,
+                )
+            )
+            spec_hang = WorkerRunSpec(
+                run_id="run_drain_hang",
+                work_id="wrk_dh",
+                agent_id=alice.agent_id,
+                agent_slug="alice",
+                harness="scripted",
+                harness_options=(),
+                model="scripted-v1",
+                mode="execute",
+                prompt="hang-drain-test",
+                work_dir=tmp_path,
+                company_clone_dir=None,
+                worker_plane_url="http://127.0.0.1:4311",
+                mcp_token="mcp-drain-hang",
+                llm_proxy_token="drain-tok-hang",
+                llm_provider="openai",
+                log_path=tmp_path / "drain_hang.jsonl",
+                timeout_seconds=10,
+                trace_id="0" * 32,
+                writable=True,
+                internal_network="none",
+            )
+            with patch(
+                "sourdough.platform.harnesses.runner.execute_scripted_run",
+                new=_hang_script,
+            ):
+                hang_task = asyncio.create_task(rt.worker.run(spec_hang))
+                await asyncio.sleep(0.02)
+                rt.schedule_run_termination("run_drain_hang")
+                res_hang = await asyncio.wait_for(hang_task, timeout=2.0)
+                await asyncio.sleep(0.05)
+            assert res_hang.killed is True
+            assert res_hang.exit_code == -9
+        finally:
+            llm_srv.shutdown()
+            llm_srv.server_close()
     finally:
         rt.db.close()

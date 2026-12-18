@@ -1,24 +1,38 @@
-"""Thin `codex` CLI `HarnessDriver` (`codex exec --json`, allowlisted `harness_options`)."""
+"""Thin `codex` CLI `HarnessDriver` (`codex exec --json`, security-denylist `harness_options`)."""
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import pathlib
+import re
 import stat
 from typing import TYPE_CHECKING, Final
 
 from sourdough.domain.errors import ForbiddenError, ValidationError
-from sourdough.platform.harnesses.registry import HarnessInvocation
+from sourdough.platform.harnesses.registry import BASE_FORBIDDEN_OPTION_TOKENS, HarnessInvocation
 
 if TYPE_CHECKING:
     from sourdough.domain.types import GuestPaths, WorkerRunSpec
     from sourdough.platform.harnesses.usage import UsageAccumulator
 
-_ALLOWED_OPTION_KEYS: Final[frozenset[str]] = frozenset(
-    {"reasoning_effort", "code_mode", "verbosity"}
+_TOML_IDENT_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
+_FORBIDDEN_OPTION_PREFIXES: Final[tuple[str, ...]] = (
+    "mcp",
+    "sandbox",
+    "approval",
+    "hook",
+    "shell",
+    "openai_base_url",
+    "chatgpt_base_url",
+    "model_provider",
+    "experimental_use_",
 )
-_FORBIDDEN_OPTION_PREFIXES: Final[tuple[str, ...]] = ("mcp", "sandbox", "approval", "hook", "shell")
+_FORBIDDEN_OPTION_TOKENS: Final[frozenset[str]] = BASE_FORBIDDEN_OPTION_TOKENS | {"otel"}
+_FORBIDDEN_EXACT_KEYS: Final[frozenset[str]] = frozenset(
+    {"model", "profile", "profiles", "forced_login_method", "cli_auth_credentials_store"}
+)
 _MAX_AUTH_JSON_BYTES: Final[int] = 2 * 1024 * 1024
 _DIR_OPEN_FLAGS: Final[int] = (
     os.O_RDONLY
@@ -109,21 +123,74 @@ def _validate_toml_scalar(value: str, *, label: str) -> str:
     return json.dumps(value)
 
 
-def _validate_codex_options(options: tuple[tuple[str, object], ...]) -> dict[str, str | bool]:
-    validated: dict[str, str | bool] = {}
-    for key, val in options:
-        low = key.lower()
-        if low.startswith(_FORBIDDEN_OPTION_PREFIXES) or low not in _ALLOWED_OPTION_KEYS:
-            raise ForbiddenError(
-                "forbidden_harness_option",
-                f"Codex harness option {key!r} is not allowlisted.",
+def _format_toml_value(val: object, *, label: str) -> str:
+    if isinstance(val, bool):
+        return "true" if val else "false"
+    if isinstance(val, int):
+        return str(val)
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValidationError("invalid_harness_option", f"Option {label!r} must be finite.")
+        return repr(val)
+    if isinstance(val, str):
+        return _validate_toml_scalar(val, label=label)
+    raise ValidationError(
+        "invalid_harness_option", f"Option {label!r} must be str, bool, int, or float."
+    )
+
+
+def _is_forbidden_codex_part(part: str) -> bool:
+    return (
+        part in _FORBIDDEN_EXACT_KEYS
+        or part.startswith(_FORBIDDEN_OPTION_PREFIXES)
+        or part.endswith("base_url")
+        or bool(set(part.split("_")) & _FORBIDDEN_OPTION_TOKENS)
+    )
+
+
+def _resolve_codex_option_target(raw_key: str, val: object) -> tuple[str | None, str]:
+    low = raw_key.strip().lower()
+    parts = low.split(".")
+    if len(parts) not in {1, 2} or not all(_TOML_IDENT_RE.fullmatch(p) for p in parts):
+        raise ValidationError("invalid_harness_option", f"Invalid Codex option key {raw_key!r}.")
+    if low in _FORBIDDEN_EXACT_KEYS or any(_is_forbidden_codex_part(p) for p in parts):
+        raise ForbiddenError(
+            "forbidden_harness_option",
+            f"Codex harness option {raw_key!r} overrides a protected security boundary.",
+        )
+    if low == "reasoning_effort":
+        if not isinstance(val, str):
+            raise ValidationError("invalid_harness_option", "reasoning_effort must be a str.")
+        return None, "model_reasoning_effort"
+    if low == "code_mode":
+        if not isinstance(val, bool):
+            raise ValidationError("invalid_harness_option", "code_mode must be a bool.")
+        return "features", "code_mode"
+    return (parts[0], parts[1]) if len(parts) == 2 else (None, parts[0])
+
+
+def _validate_codex_options(
+    options: tuple[tuple[str, object], ...],
+) -> tuple[dict[str, str], dict[str, dict[str, str]]]:
+    top_level: dict[str, str] = {}
+    sections: dict[str, dict[str, str]] = {}
+    for raw_key, val in options:
+        target_sec, target_key = _resolve_codex_option_target(raw_key, val)
+        rendered = _format_toml_value(val, label=raw_key)
+        dest = top_level if target_sec is None else sections.setdefault(target_sec, {})
+        if target_key in dest:
+            full_name = target_key if target_sec is None else f"{target_sec}.{target_key}"
+            raise ValidationError(
+                "invalid_harness_option", f"Duplicate Codex option {full_name!r}."
             )
-        if not isinstance(val, (str, bool)):
-            raise ValidationError("invalid_harness_option", f"Option {key!r} must be str or bool.")
-        if isinstance(val, str) and any(ord(ch) < 32 for ch in val):
-            raise ValidationError("invalid_harness_option", f"Control chars forbidden in {key!r}.")
-        validated[low] = val
-    return validated
+        dest[target_key] = rendered
+    overlap = set(top_level) & set(sections)
+    if overlap:
+        raise ValidationError(
+            "invalid_harness_option",
+            f"Codex option key(s) collide with TOML section(s): {sorted(overlap)!r}.",
+        )
+    return top_level, sections
 
 
 class CodexHarnessDriver:
@@ -145,17 +212,13 @@ class CodexHarnessDriver:
         guest_paths: GuestPaths,
     ) -> HarnessInvocation:
         """Build `codex exec --json` argv, isolated `CODEX_HOME`, and Worker Plane `/mcp` config."""
-        opts = _validate_codex_options(spec.harness_options)
+        top_opts, section_opts = _validate_codex_options(spec.harness_options)
         mcp_url = f"{spec.worker_plane_url.rstrip('/')}/mcp"
         config_lines = [
             f"model = {_validate_toml_scalar(spec.model, label='model')}",
         ]
-        if "reasoning_effort" in opts:
-            effort = opts["reasoning_effort"]
-            if not isinstance(effort, str):
-                raise ValidationError("invalid_harness_option", "reasoning_effort must be a str.")
-            effort_toml = _validate_toml_scalar(effort, label="reasoning_effort")
-            config_lines.append(f"model_reasoning_effort = {effort_toml}")
+        for key, toml_val in top_opts.items():
+            config_lines.append(f"{key} = {toml_val}")
         proxy_base: str | None = None
         if spec.llm_proxy_token:
             proxy_base = f"{spec.worker_plane_url.rstrip('/')}/llm-proxy/openai/v1"
@@ -170,8 +233,10 @@ class CodexHarnessDriver:
                 'bearer_token_env_var = "SOURDOUGH_MCP_TOKEN"',
             ]
         )
-        if opts.get("code_mode") is True:
-            config_lines.extend(["[features]", "code_mode = true"])
+        for sec_name, sec_kv in sorted(section_opts.items()):
+            config_lines.append(f"[{sec_name}]")
+            for key, toml_val in sec_kv.items():
+                config_lines.append(f"{key} = {toml_val}")
 
         env_pairs: list[tuple[str, str]] = [
             ("SOURDOUGH_MCP_TOKEN", spec.mcp_token),

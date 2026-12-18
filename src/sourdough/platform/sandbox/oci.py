@@ -57,9 +57,9 @@ class OciSandboxProvider:
         docker_bin: str = "docker",
         runtime: str | None = None,
         user: str | None = None,
-        memory_limit: str = "1g",
-        cpu_limit: str = "2",
-        pids_limit: int = 256,
+        memory_limit: str = "4g",
+        cpu_limit: str = "4",
+        pids_limit: int = 1024,
     ) -> None:
         """Validate OCI runtime, limits, non-root user, and optional OCI runtime (e.g. `runsc`)."""
         resolved_bin = shutil.which(docker_bin)
@@ -133,7 +133,7 @@ class OciSandboxProvider:
             "--cpus",
             self._cpu_limit,
             "--tmpfs",
-            "/tmp:rw,noexec,nosuid,nodev,size=256m",
+            "/tmp:rw,nosuid,nodev,size=1g",
             "--label",
             "sourdough.managed=1",
             "--label",

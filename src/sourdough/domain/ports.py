@@ -97,8 +97,14 @@ class WorkerPort(Protocol):
     async def run(self, spec: WorkerRunSpec) -> WorkerRunResult:
         """Run one isolated agent invocation and return lossless token/cost telemetry."""
 
+    def is_run_active(self, run_id: str) -> bool:
+        """Return whether `run_id` is currently executing inside this worker."""
+
     async def kill_run(self, run_id: str) -> None:
         """Immediately terminate one active run by `run_id`."""
+
+    async def wait_or_kill_run(self, run_id: str, *, grace_seconds: float = 10.0) -> None:
+        """Wait up to `grace_seconds` for `run_id` to exit cleanly, then force-kill."""
 
     async def kill_all(self) -> None:
         """Immediately terminate all active runs (`0ms` Company Pause)."""

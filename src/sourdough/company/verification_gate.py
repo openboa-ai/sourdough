@@ -395,7 +395,7 @@ def _handle_noop_submit(
             detail={"summary": rt.scrubber.scrub_text(summary)},
             trace_id=ctx.trace_id,
         )
-    rt.mcp_tokens.revoke_run(ctx.run_id)
+    rt.schedule_run_termination(ctx.run_id)
     rt.events.publish("work.no_op", now, {"work_id": work.work_id})
     return {"status": "no_op", "work_id": work.work_id}
 
@@ -806,7 +806,7 @@ def _handle_zero_diff_submit(
             "changeset_id": None,
             "tier": tier,
         }
-    rt.mcp_tokens.revoke_run(ctx.run_id)
+    rt.schedule_run_termination(ctx.run_id)
     rt.events.publish("work.completed", now, {"work_id": work.work_id})
     return {"status": "done", "work_id": work.work_id, "changeset_id": None}
 
@@ -1257,7 +1257,7 @@ async def submit_work(
             close_work_done=(action == "complete"),
         )
         if action == "complete":
-            rt.mcp_tokens.revoke_run(ctx.run_id)
+            rt.schedule_run_termination(ctx.run_id)
         elif landed.merge_sha is not None:
             await sync_clone_non_overlapping_files(
                 repo_path,
@@ -1599,7 +1599,7 @@ async def _record_external_audit_verdict(
             evidence=evidence,
             now=now,
         )
-    rt.mcp_tokens.revoke_run(ctx.run_id)
+    rt.schedule_run_termination(ctx.run_id)
     rt.signal_wakeup()
     if stale_err is not None:
         raise stale_err
@@ -1735,15 +1735,19 @@ async def record_audit_verdict(
 
     rt.mcp_tokens.revoke_run(ctx.run_id)
     if outcome == "approved":
-        landed = await _land_approved_audit_changeset(
-            rt,
-            ctx=ctx,
-            chg=chg,
-            audited_changeset_id=audited_changeset_id,
-            submit_action=submit_action,
-        )
+        try:
+            landed = await _land_approved_audit_changeset(
+                rt,
+                ctx=ctx,
+                chg=chg,
+                audited_changeset_id=audited_changeset_id,
+                submit_action=submit_action,
+            )
+        finally:
+            rt.schedule_run_termination(ctx.run_id)
         rt.signal_wakeup()
         return finding, landed
+    rt.schedule_run_termination(ctx.run_id)
     rt.signal_wakeup()
     return finding, None
 
