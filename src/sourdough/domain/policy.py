@@ -78,13 +78,14 @@ def normalize_repo_path(raw: str) -> str:
 
 
 def normalize_scoped_glob(spec: str, *, default_workspace: str = "company") -> tuple[str, str]:
-    """Parse `<workspace_slug>:<glob>` (defaulting workspace to `default_workspace`)."""
+    """Parse `<workspace_slug>:<glob>` (supporting explicit `*:<glob>` cross-workspace opt-in)."""
     if not isinstance(spec, str) or not spec.strip():
         raise ValidationError("invalid_path_glob", "Path glob cannot be blank.")
     raw = spec.strip()
     if ":" in raw:
         ws_raw, glob_raw = raw.split(":", 1)
-        ws_slug = validate_slug(ws_raw.strip(), label="workspace_slug")
+        ws_clean = ws_raw.strip()
+        ws_slug = "*" if ws_clean == "*" else validate_slug(ws_clean, label="workspace_slug")
     else:
         ws_slug = validate_slug(default_workspace, label="workspace_slug")
         glob_raw = raw
@@ -143,7 +144,9 @@ def is_protected_path(workspace_slug: str, rel_path: str, policy: CompanyPolicy)
                 return True
     for raw_rule in policy.require_owner_approval_paths:
         rule_ws, rule_glob = normalize_scoped_glob(raw_rule)
-        if rule_ws == workspace_slug and matches_path_glob(norm, rule_glob, case_insensitive=True):
+        if rule_ws in {"*", workspace_slug} and matches_path_glob(
+            norm, rule_glob, case_insensitive=True
+        ):
             return True
     return False
 
@@ -153,7 +156,9 @@ def is_audit_required_path(workspace_slug: str, rel_path: str, policy: CompanyPo
     norm = normalize_repo_path(rel_path)
     for raw_rule in policy.audit_required_paths:
         rule_ws, rule_glob = normalize_scoped_glob(raw_rule)
-        if rule_ws == workspace_slug and matches_path_glob(norm, rule_glob, case_insensitive=True):
+        if rule_ws in {"*", workspace_slug} and matches_path_glob(
+            norm, rule_glob, case_insensitive=True
+        ):
             return True
     return False
 
@@ -163,16 +168,16 @@ def check_writable_paths(
     changed_paths: Sequence[str],
     writable_globs: Sequence[str],
 ) -> tuple[str, ...]:
-    """Return paths denied to an agent (`writable_globs == ()` means unrestricted)."""
+    """Return paths denied to an agent (`()` is fail-closed deny-all; `*:**` opts into all)."""
     normalized = tuple(normalize_repo_path(p) for p in changed_paths)
     if not writable_globs:
-        return ()
+        return normalized
     parsed_rules = tuple(normalize_scoped_glob(g) for g in writable_globs)
     return tuple(
         norm
         for norm in normalized
         if not any(
-            rule_ws == workspace_slug and matches_path_glob(norm, rule_glob)
+            rule_ws in {"*", workspace_slug} and matches_path_glob(norm, rule_glob)
             for rule_ws, rule_glob in parsed_rules
         )
     )

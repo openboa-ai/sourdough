@@ -145,6 +145,7 @@ class _VerificationGateHarness:
             mandate="Build",
             harness="scripted",
             model="scripted-v1",
+            writable_paths=("*:**",),
         )
         self.auditor = create_agent(
             self.rt,
@@ -153,6 +154,7 @@ class _VerificationGateHarness:
             mandate="Audit",
             harness="scripted",
             model="scripted-v1",
+            writable_paths=("*:**",),
             allowed_connectors=("obs_read",),
         )
         create_connector(

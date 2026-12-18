@@ -4619,6 +4619,7 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
             mandate="Operate",
             harness="scripted",
             model="scripted-v1",
+            writable_paths=("company:**",),
         )
         create_agent(
             rt,
@@ -4702,6 +4703,7 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
             mandate="Code",
             harness="scripted",
             model="scripted-v1",
+            writable_paths=("app:**",),
         )
         w_sd = create_work(
             rt,

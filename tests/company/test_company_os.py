@@ -328,6 +328,7 @@ async def test_init_dual_plane_and_open_board(
         mandate="Build product",
         harness="scripted",
         model="scripted-v1",
+        writable_paths=("*:**",),
     )
     eng2 = create_agent(
         runtime,
@@ -336,6 +337,7 @@ async def test_init_dual_plane_and_open_board(
         mandate="Review product",
         harness="scripted",
         model="scripted-v1",
+        writable_paths=("*:**",),
     )
 
     open_w = create_work(
@@ -1263,6 +1265,7 @@ async def test_composable_capabilities_lossless_ledger_and_sections_filter(
             mandate="Run ops",
             harness="scripted",
             model="scripted-v1",
+            writable_paths=("*:**",),
             allowed_connectors=("erp", "crm"),
         )
         rules = (
@@ -1677,6 +1680,32 @@ async def test_composable_capabilities_lossless_ledger_and_sections_filter(
             "Must also include audit requirement XYZ." in str(u["note"])
             for u in cast("list[dict[str, object]]", parent_work["updates"])
         )
+
+        # 8) Default empty `writable_paths=()` preserves fail-closed deny-all on git push
+        readonly_ag = create_agent(
+            rt,
+            slug="ro_ag",
+            name="Read Only",
+            mandate="Read only",
+            harness="scripted",
+            model="scripted-v1",
+        )
+        w_ro = create_work(
+            rt,
+            title="Attempt push with empty writable_paths",
+            instructions="Try pushing docs/no.md",
+            origin="founder",
+            trust_level="founder",
+            agent_id=readonly_ag.agent_id,
+        )
+        ro_ctx = await _make_running_ctx(
+            rt, work_id=w_ro.work_id, agent_id=readonly_ag.agent_id, agent_slug="ro_ag"
+        )
+        (ro_ctx.work_clone_dir / "docs").mkdir(exist_ok=True)
+        (ro_ctx.work_clone_dir / "docs" / "no.md").write_text("denied\n", encoding="utf-8")
+        with pytest.raises(ForbiddenError) as exc_ro:
+            await _push_clone(rt, ctx=ro_ctx, action="complete")
+        assert exc_ro.value.code == "path_not_writable"
     finally:
         server.shutdown()
         rt.db.close()

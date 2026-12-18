@@ -149,8 +149,16 @@ def test_policy_invariants_and_mcp_security() -> None:
     assert is_protected_path("company", ".Sourdough/checks.json", policy)
     assert is_protected_path("company", "memory/company/founder-decisions.md", policy)
     assert not is_protected_path("company", "skills/learning/SKILL.md", policy)
-    # Empty writable_paths defaults to unrestricted (while explicit globs still enforce allowlist)
-    assert check_writable_paths("company", ["memory/agents/bob/notes.md", "docs/a.md"], ()) == ()
+    # Empty writable_paths stays fail-closed deny-all; explicit `*:**` opts into all workspaces
+    assert check_writable_paths("company", ["memory/agents/bob/notes.md", "docs/a.md"], ()) == (
+        "memory/agents/bob/notes.md",
+        "docs/a.md",
+    )
+    assert (
+        check_writable_paths("company", ["memory/agents/bob/notes.md", "docs/a.md"], ("*:**",))
+        == ()
+    )
+    assert check_writable_paths("repo", ["src/app.py"], ("*:**",)) == ()
     assert check_writable_paths(
         "company",
         ["docs/a.md", "src/secret.py"],
