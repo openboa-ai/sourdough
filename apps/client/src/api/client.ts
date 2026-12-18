@@ -12,32 +12,17 @@ export class ControlPlaneError extends Error {
   }
 }
 
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
+function isRec(v: unknown): v is Record<string, unknown> {
+  return typeof v === "object" && v !== null && !Array.isArray(v);
 }
 
 function extractApiError(status: number, raw: unknown): ControlPlaneError {
-  if (isObject(raw) && isObject(raw.error)) {
+  if (isRec(raw) && isRec(raw.error)) {
     const code = typeof raw.error.code === "string" ? raw.error.code : `http_${status}`;
     const msg = typeof raw.error.message === "string" ? raw.error.message : `HTTP ${status}`;
     return new ControlPlaneError(status, code, msg);
   }
-  return new ControlPlaneError(
-    status,
-    `http_${status}`,
-    `Control Plane request failed (${status}).`,
-  );
-}
-
-function buildHeaders(token: string | null, hasJsonBody: boolean): Record<string, string> {
-  const headers: Record<string, string> = { Accept: "application/json" };
-  if (hasJsonBody) {
-    headers["Content-Type"] = "application/json";
-  }
-  if (token && token.trim().length > 0) {
-    headers.Authorization = `Bearer ${token.trim()}`;
-  }
-  return headers;
+  return new ControlPlaneError(status, `http_${status}`, `Control Plane error (${status}).`);
 }
 
 /** Shared JSON transport over loopback Control Plane `/api/v1` endpoints. */
@@ -50,18 +35,23 @@ export async function requestControlPlaneJson(
     readonly signal?: AbortSignal;
   },
 ): Promise<unknown> {
-  const init: RequestInit = {
-    method: options.method,
-    headers: buildHeaders(options.token, options.body !== undefined),
-  };
+  const headers: Record<string, string> = { Accept: "application/json" };
+  if (options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
+  }
+  const trimmed = options.token?.trim();
+  if (trimmed) {
+    headers.Authorization = `Bearer ${trimmed}`;
+  }
+  const init: RequestInit = { method: options.method, headers };
   if (options.body !== undefined) {
     init.body = JSON.stringify(options.body);
   }
   if (options.signal !== undefined) {
     init.signal = options.signal;
   }
-  const response = await fetch(path, init);
-  const text = await response.text();
+  const res = await fetch(path, init);
+  const text = await res.text();
   let parsed: unknown = null;
   if (text.trim().length > 0) {
     try {
@@ -70,8 +60,8 @@ export async function requestControlPlaneJson(
       parsed = null;
     }
   }
-  if (!response.ok) {
-    throw extractApiError(response.status, parsed);
+  if (!res.ok) {
+    throw extractApiError(res.status, parsed);
   }
   return parsed;
 }
@@ -98,8 +88,5 @@ export async function pauseCompany(token: string | null, reason: string): Promis
 
 /** Resume a paused company so scheduled work can proceed. */
 export async function resumeCompany(token: string | null): Promise<void> {
-  await requestControlPlaneJson("/api/v1/company/resume", {
-    method: "POST",
-    token,
-  });
+  await requestControlPlaneJson("/api/v1/company/resume", { method: "POST", token });
 }

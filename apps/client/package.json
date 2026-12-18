@@ -11,9 +11,11 @@
     "format": "biome format --write src tests vite.config.ts",
     "typecheck": "tsc --noEmit",
     "check:yogurt": "npx --no-install yogurt check",
+    "audit:deps": "node tests/check-deps.mjs",
     "test:arch": "node --test tests/architecture.test.mjs",
     "test:unit": "node --experimental-strip-types --test tests/money-and-parsers.test.ts",
-    "verify": "npm run lint && npm run typecheck && npm run check:yogurt && npm run test:arch && npm run test:unit && npm run build"
+    "test:browser": "node --test tests/boundary-and-browser.test.mjs",
+    "verify": "npm run lint && npm run typecheck && npm run check:yogurt && npm run audit:deps && npm run test:arch && npm run test:unit && npm run build && npm run test:browser"
   },
   "dependencies": {
     "@openboa/yogurt": "https://github.com/openboa-ai/yogurt/releases/download/v2.0.0/openboa-yogurt-2.0.0.tgz",

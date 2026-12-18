@@ -21,7 +21,7 @@ test("formatShortTimestamp formats valid ISO timestamps and preserves fallback",
   assert.equal(formatShortTimestamp("2026-12-18T16:32:40Z"), "2026-12-18 16:32 UTC");
 });
 
-test("boundary parsers validate Briefing snapshots including nullable proposal work_id", () => {
+test("boundary parsers validate canonical Briefing snapshots including nullable proposal work_id", () => {
   const briefing = parseBriefingSnapshot({
     company_id: "cmp_01",
     company_name: "Acme Autonomous",
@@ -32,6 +32,10 @@ test("boundary parsers validate Briefing snapshots including nullable proposal w
       {
         proposal_id: "prp_01",
         work_id: "wrk_01",
+        run_id: "run_01",
+        agent_id: "agt_01",
+        external_action_id: "act_01",
+        dedup_key: null,
         stop_kind: "financial_threshold",
         action_kind: "external_action",
         title: "Approve vendor wire",
@@ -39,12 +43,18 @@ test("boundary parsers validate Briefing snapshots including nullable proposal w
         payload_json: '{"amount_micros":250000000}',
         payload_sha256: "a".repeat(64),
         status: "pending",
+        resolution_note: null,
+        fulfillment_status: "none",
         created_at: "2026-12-18T16:00:00Z",
         resolved_at: null,
       },
       {
         proposal_id: "prp_02",
         work_id: null,
+        run_id: null,
+        agent_id: null,
+        external_action_id: null,
+        dedup_key: null,
         stop_kind: "authority_expansion",
         action_kind: "decision",
         title: "Raise monthly financial cap",
@@ -52,6 +62,8 @@ test("boundary parsers validate Briefing snapshots including nullable proposal w
         payload_json: '{"cap_micros":500000000}',
         payload_sha256: "b".repeat(64),
         status: "pending",
+        resolution_note: null,
+        fulfillment_status: "none",
         created_at: "2026-12-18T16:05:00Z",
         resolved_at: null,
       },

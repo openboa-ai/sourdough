@@ -14,6 +14,7 @@ from sourdough.api.auth import validate_loopback_host_and_origin, verify_host_be
 from sourdough.api.routes_ops import build_ops_router, to_json_dict
 from sourdough.api.schemas import (
     AttachWorkspaceRequest,
+    BriefingResponse,
     CreateAgentRequest,
     CreateTriggerRequest,
     InitCompanyRequest,
@@ -64,7 +65,7 @@ def _parse_last_event_id(request: Request) -> int | None:
 
 
 def _register_stream_routes(router: APIRouter, rt: CompanyRuntime) -> None:
-    @router.get("/briefing")
+    @router.get("/briefing", response_model=BriefingResponse)
     def _briefing() -> dict[str, object]:
         return get_briefing(rt)
 

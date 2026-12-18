@@ -33,9 +33,15 @@ cd apps/client
 npm run dev
 ```
 
-Run the full client verification suite (Biome lint/format, strict TypeScript, Yogurt SDK check, structural DAG tests, unit tests, and production Vite bundle):
+Run the full client verification suite (Biome lint/format, strict TypeScript, Yogurt SDK check, lockfile vulnerability scan, structural DAG tests, unit tests, production Vite bundle, and live headless Chrome public-boundary/a11y verification):
 
 ```sh
 cd apps/client
 npm run verify
+```
+
+Regenerate or check drift of `src/api/schema.generated.ts` from canonical server Pydantic models (`src/sourdough/api/schemas.py`):
+
+```sh
+python scripts/generate_client_schema.py --check
 ```
