@@ -37,7 +37,7 @@ from sourdough.platform.git_push_guard import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Iterator, Sequence
 
 __all__ = (
     "MAX_GIT_HTTP_BODY_BYTES",
@@ -165,9 +165,8 @@ def pkt_line(payload: bytes) -> bytes:
     return f"{len(payload) + 4:04x}".encode("ascii") + payload
 
 
-def _iter_pkt_lines(body: bytes) -> list[bytes]:
-    lines: list[bytes] = []
-    pos = 0
+def _iter_pkt_lines(body: bytes, *, max_lines: int | None = None) -> Iterator[bytes]:
+    pos, count = 0, 0
     while pos + 4 <= len(body):
         try:
             plen = int(body[pos : pos + 4].decode("ascii"), 16)
@@ -177,16 +176,18 @@ def _iter_pkt_lines(body: bytes) -> list[bytes]:
             break
         if plen < 4 or pos + plen > len(body):
             raise ValidationError("invalid_git_pkt", "Truncated Git pkt-line frame.")
-        lines.append(body[pos + 4 : pos + plen])
+        count += 1
+        if max_lines is not None and count > max_lines:
+            raise ValidationError("too_many_git_commands", "Too many Git pkt-line commands.")
+        yield body[pos + 4 : pos + plen]
         pos += plen
-    return lines
 
 
 def parse_receive_pack_commands(body: bytes) -> tuple[list[tuple[str, str, str]], frozenset[str]]:
     """Parse `(old_sha, new_sha, ref_name)` commands and capabilities from a `receive-pack` body."""
     commands: list[tuple[str, str, str]] = []
     caps: frozenset[str] = frozenset()
-    for line in _iter_pkt_lines(body):
+    for line in _iter_pkt_lines(body, max_lines=64):
         cmd_part = line
         if not commands and b"\x00" in line:
             cmd_part, cap_part = line.split(b"\x00", 1)

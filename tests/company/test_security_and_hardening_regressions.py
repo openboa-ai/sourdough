@@ -5290,7 +5290,13 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
             )
             assert r_unauth.status_code == 401
 
-            # Burn max_submit_attempts_per_run=2 with invalid receive-pack payloads (pre-unpack!)
+            # Burn max_submit_attempts_per_run=2 with malformed `0004` flood payloads (charged
+            # BEFORE parsing so malformed receive-pack bodies cannot bypass submit_attempts!)
+            from sourdough.platform.git_http import parse_receive_pack_commands
+
+            with pytest.raises(ValidationError) as exc_flood:
+                parse_receive_pack_commands(b"0004" * 1000)
+            assert exc_flood.value.code == "invalid_git_command"
             w_cap = create_work(
                 rt,
                 title="Submit cap test",
@@ -5303,14 +5309,18 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
                 rt, work_id=w_cap.work_id, agent_id=ops.agent_id, agent_slug="ops"
             )
             hdr = {"Authorization": f"Bearer {ctx_cap.token}"}
-            for _ in range(2):
-                r_bad = await wclient.post(
-                    "/git/company.git/git-receive-pack", headers=hdr, content=b"0000"
-                )
-                assert r_bad.status_code == 200
-                assert "single_ref_push_only" in r_bad.text
-            r_third = await wclient.post(
+            r_bad1 = await wclient.post(
+                "/git/company.git/git-receive-pack", headers=hdr, content=b"0004" * 100
+            )
+            assert r_bad1.status_code == 200
+            assert "invalid_git_command" in r_bad1.text
+            r_bad2 = await wclient.post(
                 "/git/company.git/git-receive-pack", headers=hdr, content=b"0000"
+            )
+            assert r_bad2.status_code == 200
+            assert "single_ref_push_only" in r_bad2.text
+            r_third = await wclient.post(
+                "/git/company.git/git-receive-pack", headers=hdr, content=b"0004" * 100
             )
             assert r_third.status_code == 200
             assert "submit_attempts_exceeded" in r_third.text

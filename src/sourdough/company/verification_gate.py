@@ -1294,16 +1294,36 @@ def _format_git_push_error_messages(exc: SourdoughError) -> tuple[str, ...]:
     return tuple(msgs)
 
 
+def _peek_first_receive_pack_meta(body: bytes, default_ref: str) -> tuple[bool, str]:
+    """O(1) single-frame peek of sideband capability & ref without parsing the full pkt stream."""
+    if len(body) < 4:
+        return False, default_ref
+    try:
+        plen = int(body[:4].decode("ascii"), 16)
+    except ValueError, UnicodeDecodeError:
+        return False, default_ref
+    if plen < 4 or plen > min(len(body), 8192):
+        return False, default_ref
+    head, sep, cap_part = body[4:plen].partition(b"\x00")
+    caps = frozenset(cap_part.decode("utf-8", errors="replace").strip().split()) if sep else set()
+    parts = head.decode("utf-8", errors="replace").rstrip("\r\n").split(" ")
+    ref = parts[2] if len(parts) == 3 and parts[2].startswith("refs/") else default_ref
+    return ("side-band-64k" in caps or "side-band" in caps), ref
+
+
 async def _handle_receive_pack(
     rt: CompanyRuntime, ctx: ActiveRunContext, target_ws: WorkspaceRecord, body: bytes
 ) -> bytes:
-    cmds, caps = parse_receive_pack_commands(body)
-    sideband = "side-band-64k" in caps or "side-band" in caps
-    fallback_ref = cmds[0][2] if cmds else f"refs/heads/{target_ws.default_branch}"
+    default_ref = f"refs/heads/{target_ws.default_branch}"
+    sideband, fallback_ref = False, default_ref
     repo_path, staged = pathlib.Path(target_ws.root_path), None
     try:
         _load_submit_context(rt, ctx=ctx, workspace_slug=target_ws.slug, charge_attempt=True)
-        pinned_main_sha = await resolve_ref_sha(repo_path, f"refs/heads/{target_ws.default_branch}")
+        cmds, caps = parse_receive_pack_commands(body)
+        sideband = "side-band-64k" in caps or "side-band" in caps
+        if cmds:
+            fallback_ref = cmds[0][2]
+        pinned_main_sha = await resolve_ref_sha(repo_path, default_ref)
         staged = await stage_receive_pack_push(
             repo_path,
             rt.staging_dir,
@@ -1336,6 +1356,9 @@ async def _handle_receive_pack(
             attempt_charged=True,
         )
     except SourdoughError as exc:
+        if not sideband:
+            sideband, peek_ref = _peek_first_receive_pack_meta(body, fallback_ref)
+            fallback_ref = peek_ref
         ref = staged.ref_name if staged is not None else fallback_ref
         wire_msg = (
             f"{exc.code}: internal Git staging error."
