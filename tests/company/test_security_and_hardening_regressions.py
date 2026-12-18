@@ -3517,14 +3517,43 @@ async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_an
 ) -> None:
     """Lock v1->v2 SQLite migration, delegated untrusted trigger block, and >4MiB charter append."""
     import sqlite3
+    import subprocess
 
     from sourdough.company.mcp_tools import _handle_trigger_tool
     from sourdough.company.proposals import _mirror_founder_resolution_note
     from sourdough.platform.db import SCHEMA_VERSION, CompanyDatabase
 
-    # 1. Real v1 SQLite database upgrades atomically to v2 without OperationalError/IntegrityError
+    # 1. Real v1 SQLite database + bare company.git upgrades atomically to v2
+
     v1_dir = tmp_path / "v1_upgrade_co"
     v1_dir.mkdir(parents=True)
+    seed_src = tmp_path / "v1_company_seed"
+    (seed_src / "memory").mkdir(parents=True)
+    (seed_src / "skills").mkdir(parents=True)
+    (seed_src / "COMPANY.md").write_text("# Legacy Charter\n", encoding="utf-8")
+    (seed_src / "memory" / "founder-decisions.md").write_text(
+        "# Legacy Decisions\n", encoding="utf-8"
+    )
+    (seed_src / "memory" / "playbook.md").write_text("Keep shipping\n", encoding="utf-8")
+    (seed_src / "skills" / "deploy.md").write_text("Run tests first\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-b", "main", str(seed_src)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(seed_src), "config", "user.name", "Seed"], check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "-C", str(seed_src), "config", "user.email", "seed@local"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "-C", str(seed_src), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(seed_src), "commit", "-m", "seed"], check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "clone", "--bare", str(seed_src), str(v1_dir / "company.git")],
+        check=True,
+        capture_output=True,
+    )
     db_path = v1_dir / "state.db"
     now = "2026-06-01T00:00:00.000000Z"
     raw = sqlite3.connect(str(db_path))
@@ -3667,18 +3696,23 @@ async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_an
         );
         INSERT INTO work VALUES (
             'wrk_1', NULL, 'wrk_1', 'agt_1', NULL, 'ws_git', 'Legacy work', 'Do it', 'founder',
-            'founder', 'execute', 'done', 'p1', 2, '{now}', NULL, NULL, '[]', '[]', NULL, NULL,
-            NULL, NULL, '[]', 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, '{now}', '{now}', '{now}'
+            'founder', 'execute', 'blocked', 'p1', 2, '{now}', NULL, NULL, '[]', '[]', NULL, NULL,
+            NULL, NULL, '[]', 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, '{now}', '{now}', NULL
+        );
+        INSERT INTO work VALUES (
+            'wrk_dec', NULL, 'wrk_dec', 'agt_1', NULL, 'ws_git', 'Decision work', 'Wait', 'founder',
+            'founder', 'execute', 'blocked', 'p2', 2, '{now}', NULL, NULL, '[]', '[]', NULL, NULL,
+            NULL, NULL, '[]', 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, '{now}', '{now}', NULL
         );
         INSERT INTO proposals VALUES (
             'prp_old', 'wrk_1', NULL, 'agt_1', 'chg_1', NULL, NULL, 'authority_expansion',
-            'gated_changeset', 'Old CS', 'Old', 'sha0', 'sha1', '{{}}', 'approved', NULL,
-            'completed', '{now}', '{now}'
+            'gated_changeset', 'Old CS', 'Old', 'sha0', 'sha1', '{{}}', 'pending', NULL,
+            'none', '{now}', NULL
         );
         INSERT INTO proposals VALUES (
-            'prp_keep', 'wrk_1', NULL, 'agt_1', NULL, NULL, 'dk1', 'unresolvable_deadlock',
-            'decision', 'Keep decision', 'Still valid', NULL, 'sha2', '{{}}', 'approved', NULL,
-            'none', '{now}', '{now}'
+            'prp_keep', 'wrk_dec', NULL, 'agt_1', NULL, NULL, 'dk1', 'unresolvable_deadlock',
+            'decision', 'Keep decision', 'Still valid', NULL, 'sha2', '{{}}', 'pending', NULL,
+            'none', '{now}', NULL
         );
         INSERT INTO budget_windows VALUES (
             'audit_daily', 'cmp_1', '2026-06-01', 10, 0, 1, '{now}'
@@ -3702,6 +3736,24 @@ async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_an
         ws_co_row = upgraded_db.fetchone("SELECT root_path FROM workspaces WHERE slug = 'company'")
         assert ws_co_row is not None
         assert str(ws_co_row["root_path"]) == str((v1_dir / "company").resolve())
+        assert (v1_dir / "charter" / "COMPANY.md").read_text(encoding="utf-8") == (
+            "# Legacy Charter\n"
+        )
+        assert (v1_dir / "charter" / "founder-decisions.md").read_text(encoding="utf-8") == (
+            "# Legacy Decisions\n"
+        )
+        assert (v1_dir / "company" / "memory" / "playbook.md").read_text(encoding="utf-8") == (
+            "Keep shipping\n"
+        )
+        assert (v1_dir / "company" / "skills" / "deploy.md").read_text(encoding="utf-8") == (
+            "Run tests first\n"
+        )
+        w_gated = upgraded_db.fetchone("SELECT status FROM work WHERE work_id = 'wrk_1'")
+        w_dec = upgraded_db.fetchone("SELECT status FROM work WHERE work_id = 'wrk_dec'")
+        assert w_gated is not None
+        assert str(w_gated["status"]) == "queued"
+        assert w_dec is not None
+        assert str(w_dec["status"]) == "blocked"
         assert (
             upgraded_db.fetchone(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='changesets'"

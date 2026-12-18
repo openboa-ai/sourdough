@@ -394,33 +394,23 @@ def _build_exception_run_result(
 def _read_charter_context(charter_dir: pathlib.Path | None) -> str:
     if charter_dir is None or not charter_dir.is_dir():
         return ""
-    max_prompt_chars = 32_768
-    sections: list[str] = []
-    for rel, heading, keep_tail in (
+    limit, sections = 32_768, []
+    for rel, heading, tail in (
         ("COMPANY.md", "# Company Charter (Read-Only)", False),
         ("founder-decisions.md", "# Founder Taste Anchors (Read-Only)", True),
     ):
         try:
             raw = read_relpath_nofollow(
-                charter_dir,
-                rel,
-                max_bytes=max_prompt_chars + 1,
-                truncate=True,
-                from_tail=keep_tail,
+                charter_dir, rel, max_bytes=limit + 1, truncate=True, from_tail=tail
             )
         except NotFoundError:
             continue
-        truncated = len(raw) > max_prompt_chars
-        text = (
-            (raw[-max_prompt_chars:] if keep_tail else raw[:max_prompt_chars])
-            .decode("utf-8", errors="replace")
-            .strip()
-        )
-        if not text:
-            continue
-        if truncated:
-            text = f"...[truncated]\n{text}" if keep_tail else f"{text}\n...[truncated]"
-        sections.append(f"{heading}\n{text}\n")
+        clipped = len(raw) > limit
+        text = (raw[-limit:] if tail else raw[:limit]).decode("utf-8", errors="replace").strip()
+        if text:
+            if clipped:
+                text = f"...[truncated]\n{text}" if tail else f"{text}\n...[truncated]"
+            sections.append(f"{heading}\n{text}\n")
     return "\n".join(sections) + ("\n" if sections else "")
 
 
@@ -513,33 +503,28 @@ async def _prepare_work_sandbox(
 
 async def _settle_run_sandbox(rt: CompanyRuntime, *, work_id: str) -> None:
     w_row = rt.db.fetchone(
-        """
-        SELECT w.status, ws.kind AS ws_kind
-        FROM work w
-        JOIN workspaces ws ON ws.workspace_id = w.workspace_id
-        WHERE w.work_id = ?
-        """,
+        "SELECT w.status, ws.kind AS ws_kind FROM work w "
+        "JOIN workspaces ws ON ws.workspace_id = w.workspace_id WHERE w.work_id = ?",
         (work_id,),
     )
     if w_row is None or str(w_row["status"]) in TERMINAL_WORK_STATUSES:
-        preserve_repo = (
+        keep_repo = (
             w_row is not None and str(w_row["status"]) == "done" and str(w_row["ws_kind"]) == "git"
         )
-        await destroy_work_sandbox(rt, work_id, preserve_git_repo=preserve_repo)
-        if preserve_repo:
-            repo_dir = rt.sandboxes_dir / work_id / "repo"
-            if repo_dir.is_dir() and not repo_dir.is_symlink():
-                with rt.db.write_tx() as tx:
-                    write_audit(
-                        rt,
-                        tx,
-                        actor_type="system",
-                        actor_id="scheduler",
-                        event_type="work.git_artifact_retained",
-                        resource_type="work",
-                        resource_id=work_id,
-                        detail={"repo_path": str(repo_dir)},
-                    )
+        await destroy_work_sandbox(rt, work_id, preserve_git_repo=keep_repo)
+        repo_dir = rt.sandboxes_dir / work_id / "repo"
+        if keep_repo and repo_dir.is_dir() and not repo_dir.is_symlink():
+            with rt.db.write_tx() as tx:
+                write_audit(
+                    rt,
+                    tx,
+                    actor_type="system",
+                    actor_id="scheduler",
+                    event_type="work.git_artifact_retained",
+                    resource_type="work",
+                    resource_id=work_id,
+                    detail={"repo_path": str(repo_dir)},
+                )
     else:
         await rt.sandbox.hibernate_sandbox(work_id)
 

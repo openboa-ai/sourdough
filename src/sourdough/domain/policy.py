@@ -100,7 +100,8 @@ def _glob_to_regex(pattern: str, *, case_insensitive: bool) -> re.Pattern[str]:
 
 def matches_path_glob(path: str, pattern: str, *, case_insensitive: bool = False) -> bool:
     """Return True if normalized `path` matches POSIX glob `pattern` (`**`, `*`, `?`)."""
-    return _glob_to_regex(pattern, case_insensitive=case_insensitive).fullmatch(path) is not None
+    compiled = _glob_to_regex(pattern, case_insensitive=case_insensitive)
+    return compiled.fullmatch(path) is not None
 
 
 def is_connector_allowed_for_agent(

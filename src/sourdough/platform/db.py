@@ -6,10 +6,12 @@ import contextlib
 import fcntl
 import pathlib
 import sqlite3
+import subprocess
 import threading
 from typing import TYPE_CHECKING, Final
 
 from sourdough.domain.errors import ConflictError, InvariantError
+from sourdough.platform.host_files import write_relpath_nofollow
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -24,6 +26,9 @@ _V1_REBUILD_TABLES: Final[tuple[str, ...]] = (
     "proposals",
     "budget_windows",
 )
+_V1_BUDGET_WHERE: Final[str] = (
+    "WHERE window_kind IN ('company_daily','company_monthly','agent_daily','connector_window')"
+)
 SqlParam = str | int | float | bytes | None
 
 
@@ -34,110 +39,81 @@ def _split_sql_statements(sql: str) -> list[str]:
         if not buf and (not line.strip() or line.lstrip().startswith("--")):
             continue
         buf.append(line)
-        joined = "".join(buf)
-        if sqlite3.complete_statement(joined):
+        if sqlite3.complete_statement(joined := "".join(buf)):
             if joined.strip():
                 stmts.append(joined)
             buf.clear()
-    if buf and "".join(buf).strip():
-        stmts.append("".join(buf))
-    return stmts
+    return [*stmts, "".join(buf)] if buf and "".join(buf).strip() else stmts
+
+
+def _extract_legacy_company_git(company_dir: pathlib.Path) -> None:
+    charter_dir, ws_dir = company_dir / "charter", company_dir / "company"
+    charter_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    legacy_git = company_dir / "company.git"
+    if not legacy_git.is_dir() or legacy_git.is_symlink():
+        return
+    git_cmd = ["git", "--git-dir", str(legacy_git)]
+    listed = subprocess.run(
+        [*git_cmd, "ls-tree", "-r", "-z", "HEAD"], capture_output=True, check=False, timeout=15
+    )
+    if listed.returncode != 0:
+        return
+    charter_map = {
+        "COMPANY.md": "COMPANY.md",
+        "memory/founder-decisions.md": "founder-decisions.md",
+    }
+    for entry in listed.stdout.split(b"\x00"):
+        if b"\t" not in entry:
+            continue
+        meta, raw_rel = entry.split(b"\t", 1)
+        if meta.split(b" ", 1)[0] not in {b"100644", b"100755"}:
+            continue
+        rel = raw_rel.decode("utf-8")
+        dst_root, dst_rel = (charter_dir, charter_map[rel]) if rel in charter_map else (ws_dir, rel)
+        if (dst_root / dst_rel).exists():
+            continue
+        blob = subprocess.run(
+            [*git_cmd, "cat-file", "blob", f"HEAD:{rel}"],
+            capture_output=True,
+            check=True,
+            timeout=15,
+        )
+        write_relpath_nofollow(
+            dst_root, dst_rel, blob.stdout, mode=0o600 if dst_root == charter_dir else 0o644
+        )
+
+
+def _copy_shared_cols(conn: sqlite3.Connection, tbl: str, where: str = "") -> None:
+    new_cols = [str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
+    old_cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info(_v1_{tbl})").fetchall()}
+    cols = ", ".join(c for c in new_cols if c in old_cols)
+    conn.execute(f"INSERT INTO {tbl} ({cols}) SELECT {cols} FROM _v1_{tbl} {where}")
 
 
 def _copy_v1_tables_to_v2(conn: sqlite3.Connection, company_dir: pathlib.Path) -> None:
-    company_ws_root = str((company_dir / "company").resolve())
     conn.execute(
-        """
-        INSERT INTO workspaces
-          (workspace_id, slug, kind, root_path, default_branch, enabled, created_at, updated_at)
-        SELECT
-          workspace_id,
-          slug,
-          CASE WHEN kind = 'attached_git' THEN 'git' ELSE kind END,
-          CASE WHEN kind = 'company' AND root_path LIKE '%company.git' THEN ? ELSE root_path END,
-          default_branch, enabled, created_at, updated_at
-        FROM _v1_workspaces
-        """,
-        (company_ws_root,),
+        "INSERT INTO workspaces (workspace_id, slug, kind, root_path, default_branch, enabled, "
+        "created_at, updated_at) SELECT workspace_id, slug, "
+        "CASE WHEN kind = 'attached_git' THEN 'git' ELSE kind END, "
+        "CASE WHEN kind = 'company' AND root_path LIKE '%company.git' THEN ? ELSE root_path END, "
+        "default_branch, enabled, created_at, updated_at FROM _v1_workspaces",
+        (str((company_dir / "company").resolve()),),
     )
+    for tbl, where in (
+        ("agents", ""),
+        ("work", ""),
+        ("runs", ""),
+        ("proposals", "WHERE action_kind IN ('external_action', 'decision')"),
+        ("budget_windows", _V1_BUDGET_WHERE),
+    ):
+        _copy_shared_cols(conn, tbl, where)
     conn.execute(
-        """
-        INSERT INTO agents
-          (agent_id, slug, name, mandate, harness, harness_options_json, model,
-           allowed_connectors_json, daily_budget_micros, max_concurrent_runs,
-           status, created_at, updated_at)
-        SELECT
-          agent_id, slug, name, mandate, harness, harness_options_json, model,
-          allowed_connectors_json, daily_budget_micros, max_concurrent_runs,
-          status, created_at, updated_at
-        FROM _v1_agents
-        """
-    )
-    v1_work_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(_v1_work)").fetchall()}
-    hs_id = "harness_session_id" if "harness_session_id" in v1_work_cols else "NULL"
-    hs_har = "harness_session_harness" if "harness_session_harness" in v1_work_cols else "NULL"
-    hs_agt = "harness_session_agent_id" if "harness_session_agent_id" in v1_work_cols else "NULL"
-    hs_seq = "harness_session_update_seq" if "harness_session_update_seq" in v1_work_cols else "0"
-    conn.execute(
-        f"""
-        INSERT INTO work
-          (work_id, parent_work_id, root_work_id, agent_id, trigger_id, workspace_id,
-           title, instructions, origin, trust_level, status, partition_key, priority,
-           available_at, lease_until, claim_key, depends_on_json, wait_connector_id,
-           wait_correlation_key, wait_since_at, updates_json, latest_update_seq,
-           failure_retries, max_tree_cost_micros, harness_session_id,
-           harness_session_harness, harness_session_agent_id, harness_session_update_seq,
-           created_at, updated_at, completed_at)
-        SELECT
-          work_id, parent_work_id, root_work_id, agent_id, trigger_id, workspace_id,
-          title, instructions, origin, trust_level, status, partition_key, priority,
-          available_at, lease_until, claim_key, depends_on_json, wait_connector_id,
-          wait_correlation_key, wait_since_at, updates_json, latest_update_seq,
-          failure_retries, max_tree_cost_micros, {hs_id}, {hs_har}, {hs_agt}, {hs_seq},
-          created_at, updated_at, completed_at
-        FROM _v1_work
-        """
-    )
-    conn.execute(
-        """
-        INSERT INTO runs
-          (run_id, work_id, agent_id, harness, model, status, sandbox_id, trace_id,
-           started_at, finished_at, input_tokens, cached_input_tokens, output_tokens,
-           cost_micros, cost_basis, exit_code, log_path, summary)
-        SELECT
-          run_id, work_id, agent_id, harness, model, status, sandbox_id, trace_id,
-          started_at, finished_at, input_tokens, cached_input_tokens, output_tokens,
-          cost_micros, cost_basis, exit_code, log_path, summary
-        FROM _v1_runs
-        """
-    )
-    conn.execute(
-        """
-        INSERT INTO proposals
-          (proposal_id, work_id, run_id, agent_id, external_action_id, dedup_key,
-           stop_kind, action_kind, title, summary, payload_sha256, payload_json,
-           status, resolution_note, fulfillment_status, created_at, resolved_at)
-        SELECT
-          proposal_id, work_id, run_id, agent_id, external_action_id, dedup_key,
-          stop_kind, action_kind, title, summary, payload_sha256, payload_json,
-          status, resolution_note, fulfillment_status, created_at, resolved_at
-        FROM _v1_proposals
-        WHERE action_kind IN ('external_action', 'decision')
-        """
-    )
-    conn.execute(
-        """
-        INSERT INTO budget_windows
-          (window_kind, scope_ref, window_key, spent_micros,
-           financial_committed_micros, call_count, updated_at)
-        SELECT
-          window_kind, scope_ref, window_key, spent_micros,
-          financial_committed_micros, call_count, updated_at
-        FROM _v1_budget_windows
-        WHERE window_kind IN (
-          'company_daily', 'company_monthly', 'agent_daily', 'connector_window'
-        )
-        """
+        "UPDATE work SET status = 'queued', lease_until = NULL WHERE status = 'blocked' "
+        "AND work_id IN (SELECT work_id FROM _v1_proposals WHERE action_kind = 'gated_changeset' "
+        "AND status = 'pending' AND work_id IS NOT NULL) "
+        "AND work_id NOT IN (SELECT work_id FROM proposals WHERE status = 'pending' "
+        "AND work_id IS NOT NULL)"
     )
 
 
@@ -145,6 +121,7 @@ def _migrate_v1_to_v2(conn: sqlite3.Connection, company_dir: pathlib.Path, sql: 
     stmts = _split_sql_statements(sql)
     table_stmts = [s for s in stmts if s.lstrip().upper().startswith("CREATE TABLE")]
     other_stmts = [s for s in stmts if not s.lstrip().upper().startswith("CREATE TABLE")]
+    _extract_legacy_company_git(company_dir)
     conn.execute("PRAGMA foreign_keys = OFF")
     conn.execute("PRAGMA legacy_alter_table = ON")
     try:
@@ -169,10 +146,8 @@ def _migrate_v1_to_v2(conn: sqlite3.Connection, company_dir: pathlib.Path, sql: 
     finally:
         conn.execute("PRAGMA legacy_alter_table = OFF")
         conn.execute("PRAGMA foreign_keys = ON")
-    fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
-    if fk_errors:
+    if fk_errors := conn.execute("PRAGMA foreign_key_check").fetchall():
         raise InvariantError("migration_fk_violation", f"v1->v2 FK violations: {fk_errors[:5]}")
-    (company_dir / "company").mkdir(parents=True, exist_ok=True)
 
 
 class WriteTransaction:

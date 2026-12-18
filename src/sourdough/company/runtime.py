@@ -362,25 +362,21 @@ async def sweep_terminal_sandboxes(rt: CompanyRuntime) -> int:
             swept += 1
             continue
         row = rt.db.fetchone(
-            """
-            SELECT w.status, ws.kind AS ws_kind
-            FROM work w
-            JOIN workspaces ws ON ws.workspace_id = w.workspace_id
-            WHERE w.work_id = ?
-            """,
+            "SELECT w.status, ws.kind AS ws_kind FROM work w "
+            "JOIN workspaces ws ON ws.workspace_id = w.workspace_id WHERE w.work_id = ?",
             (wid,),
         )
         if row is None or str(row["status"]) in TERMINAL_WORK_STATUSES:
-            preserve_repo = (
+            keep = (
                 row is not None
                 and str(row["status"]) == "done"
                 and str(row["ws_kind"]) == "git"
                 and child.is_dir()
                 and not child.is_symlink()
             )
-            if preserve_repo and not any(e.name != "repo" for e in child.iterdir()):
+            if keep and not any(e.name != "repo" for e in child.iterdir()):
                 continue
-            await destroy_work_sandbox(rt, wid, preserve_git_repo=preserve_repo)
+            await destroy_work_sandbox(rt, wid, preserve_git_repo=keep)
             swept += 1
     return swept
 

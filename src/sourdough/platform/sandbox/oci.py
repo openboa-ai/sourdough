@@ -95,6 +95,11 @@ class OciSandboxProvider:
             tmp_dir="/tmp",
         )
 
+    def _safe_path(self, path: pathlib.Path) -> pathlib.Path:
+        if self._company_dir is not None:
+            return assert_safe_sandbox_path(self._company_dir, path)
+        return path.resolve()
+
     def build_run_argv(
         self,
         *,
@@ -114,18 +119,10 @@ class OciSandboxProvider:
         cmd = clean_argv(command)
         cname = validate_oci_token(container_name, "container_name")
         net = validate_oci_network(network)
-        if self._company_dir is not None:
-            work_dir = assert_safe_sandbox_path(self._company_dir, work_dir)
-            if company_clone_dir is not None:
-                company_clone_dir = assert_safe_sandbox_path(self._company_dir, company_clone_dir)
-            extra_ro_mounts = tuple(
-                (assert_safe_sandbox_path(self._company_dir, src), dst)
-                for src, dst in extra_ro_mounts
-            )
-            extra_rw_mounts = tuple(
-                (assert_safe_sandbox_path(self._company_dir, src), dst)
-                for src, dst in extra_rw_mounts
-            )
+        work_dir = self._safe_path(work_dir)
+        company_clone_dir = self._safe_path(company_clone_dir) if company_clone_dir else None
+        extra_ro_mounts = tuple((self._safe_path(src), dst) for src, dst in extra_ro_mounts)
+        extra_rw_mounts = tuple((self._safe_path(src), dst) for src, dst in extra_rw_mounts)
         argv = [
             self._docker_bin,
             "run",
@@ -180,34 +177,12 @@ class OciSandboxProvider:
 
     async def spawn_worker(self, spec: SandboxLaunchSpec) -> SandboxProcess:
         """Spawn a hardened OCI container running the worker harness."""
-        work_dir = (
-            assert_safe_sandbox_path(self._company_dir, spec.work_dir)
-            if self._company_dir is not None
-            else spec.work_dir.resolve()
-        )
+        work_dir = self._safe_path(spec.work_dir)
         company_dir_mount = (
-            assert_safe_sandbox_path(self._company_dir, spec.company_clone_dir)
-            if (self._company_dir is not None and spec.company_clone_dir is not None)
-            else (spec.company_clone_dir.resolve() if spec.company_clone_dir is not None else None)
+            self._safe_path(spec.company_clone_dir) if spec.company_clone_dir is not None else None
         )
-        extra_ro = tuple(
-            (
-                assert_safe_sandbox_path(self._company_dir, src)
-                if self._company_dir is not None
-                else src.resolve(),
-                dst,
-            )
-            for src, dst in spec.extra_ro_mounts
-        )
-        extra_rw = tuple(
-            (
-                assert_safe_sandbox_path(self._company_dir, src)
-                if self._company_dir is not None
-                else src.resolve(),
-                dst,
-            )
-            for src, dst in spec.extra_rw_mounts
-        )
+        extra_ro = tuple((self._safe_path(src), dst) for src, dst in spec.extra_ro_mounts)
+        extra_rw = tuple((self._safe_path(src), dst) for src, dst in spec.extra_rw_mounts)
         if os.geteuid() == 0 and (uid_gid := parse_numeric_uid_gid(self._user)) is not None:
             uid, gid = uid_gid
             prepare_tree_nofollow(work_dir, uid=uid, gid=gid, writable=spec.writable)
@@ -262,11 +237,7 @@ class OciSandboxProvider:
         env: Mapping[str, str] | None = None,
     ) -> SandboxCommandResult:
         """Execute a trigger precheck inside an unconditionally `--network=none` container."""
-        safe_work_dir = (
-            assert_safe_sandbox_path(self._company_dir, work_dir)
-            if self._company_dir is not None
-            else work_dir.resolve()
-        )
+        safe_work_dir = self._safe_path(work_dir)
         if os.geteuid() == 0 and (uid_gid := parse_numeric_uid_gid(self._user)) is not None:
             uid, gid = uid_gid
             prepare_tree_nofollow(safe_work_dir, uid=uid, gid=gid, writable=True)
