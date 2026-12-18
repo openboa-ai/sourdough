@@ -141,10 +141,14 @@ class ClaudeHarnessDriver:
                 acc.session_id = parsed_sid
         usage = event.get("usage")
         if isinstance(usage, dict):
+            uncached = max(0, int(usage.get("input_tokens") or 0))
+            cached_read = max(0, int(usage.get("cache_read_input_tokens") or 0))
+            cached_write = max(0, int(usage.get("cache_creation_input_tokens") or 0))
             acc.set_totals(
-                input_tokens=int(usage.get("input_tokens") or 0),
-                cached_input_tokens=int(usage.get("cache_read_input_tokens") or 0),
-                output_tokens=int(usage.get("output_tokens") or 0),
+                input_tokens=uncached + cached_read + cached_write,
+                cached_input_tokens=cached_read,
+                output_tokens=max(0, int(usage.get("output_tokens") or 0)),
+                cache_write_tokens=cached_write,
             )
         result = event.get("result")
         if isinstance(result, str) and result.strip():

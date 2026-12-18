@@ -373,7 +373,7 @@ async def test_llm_proxy_zero_budget_model_pinning_and_sse_streaming_metering(
             body_bytes=b'{"model":"claude-sonnet-4-5","stream":true}',
         )
         assert resp_multi.status_code == 200
-        assert resp_multi.usage.input_tokens == 500
+        assert resp_multi.usage.input_tokens == 600
         assert resp_multi.usage.output_tokens == 250
 
         # 3) SSE stream response meters exact tokens from message_start + message_delta
@@ -383,9 +383,12 @@ async def test_llm_proxy_zero_budget_model_pinning_and_sse_streaming_metering(
             inference_path="v1/messages",
             body_bytes=b'{"model":"claude-3-5-haiku-latest","stream":true}',
         )
-        assert resp.usage.input_tokens == 500
+        assert resp.usage.input_tokens == 600
         assert resp.usage.cached_input_tokens == 100
         assert resp.usage.output_tokens == 250
+        assert resp.cost_basis == "exact_proxy"
+        assert resp.cost_micros is not None
+        assert resp.cost_micros > 0
 
         # 4) 200 JSON without usage never bills fake $0 exact_proxy
         proxy.register_run(
@@ -408,6 +411,97 @@ async def test_llm_proxy_zero_budget_model_pinning_and_sse_streaming_metering(
         )
         assert resp_nu.cost_micros is None
         assert resp_nu.cost_basis == "unpriced_tokens"
+
+        # 4b) Anthropic cache hit (`cache_read_input_tokens > input_tokens`) prices accurately
+        #     and deducts both run and shared-scope budgets; malformed usage blocks further calls.
+        def _handle_cache(_method: str, path: str, _raw: bytes) -> tuple[int, str, bytes]:
+            if path.endswith("v1/messages"):
+                sse = (
+                    b'data: {"type":"message_start","message":{"usage":'
+                    b'{"input_tokens":100,"cache_read_input_tokens":50000,'
+                    b'"cache_creation_input_tokens":2000}}}\n\n'
+                    b'data: {"type":"message_delta","usage":{"output_tokens":250}}\n\n'
+                    b"data: [DONE]\n\n"
+                )
+                return 200, "text/event-stream", sse
+            bad_json = (
+                b'{"model":"gpt-4o","usage":{"input_tokens":10,"output_tokens":5,'
+                b'"input_tokens_details":{"cached_tokens":500}}}'
+            )
+            return 200, "application/json", bad_json
+
+        cache_srv, cache_url = _start_stub_http(_handle_cache)
+        try:
+            cache_proxy = LlmBudgetProxy(
+                ssrf_policy=SsrfPolicy(is_production=False, allow_dev_loopback=True),
+                scrubber=scrubber,
+                base_url_overrides={"anthropic": cache_url, "openai": cache_url},
+            )
+            cache_proxy.register_run(
+                RegisteredProxyGrant(
+                    token="tok-cache",
+                    run_id="run_cache",
+                    work_id="wrk_c",
+                    agent_id="agt_1",
+                    provider="anthropic",
+                    model="claude-3-5-haiku-latest",
+                    secret_plaintext="sk-cache",
+                    budget_remaining_micros=7_000,
+                    shared_scopes=(("company_daily:2026-12-19", 100_000, 0),),
+                )
+            )
+            c_resp = await cache_proxy.forward(
+                bearer_token="tok-cache",
+                provider="anthropic",
+                inference_path="v1/messages",
+                body_bytes=b'{"model":"claude-3-5-haiku-latest","stream":true}',
+            )
+            assert c_resp.usage.input_tokens == 52_100
+            assert c_resp.usage.cached_input_tokens == 50_000
+            assert c_resp.usage.output_tokens == 250
+            assert c_resp.cost_basis == "exact_proxy"
+            assert c_resp.cost_micros == 7_080
+            assert cache_proxy.unsettled_scope_committed("company_daily:2026-12-19") == 7_080
+            with pytest.raises(BudgetExceededError) as exc_cap:
+                await cache_proxy.forward(
+                    bearer_token="tok-cache",
+                    provider="anthropic",
+                    inference_path="v1/messages",
+                    body_bytes=b'{"model":"claude-3-5-haiku-latest","stream":true}',
+                )
+            assert exc_cap.value.code == "run_budget_exhausted"
+
+            cache_proxy.register_run(
+                RegisteredProxyGrant(
+                    token="tok-bad-shape",
+                    run_id="run_bad_shape",
+                    work_id="wrk_b",
+                    agent_id="agt_1",
+                    provider="openai",
+                    model="gpt-4o",
+                    secret_plaintext="sk-bad",
+                    budget_remaining_micros=5_000_000,
+                )
+            )
+            bad_resp = await cache_proxy.forward(
+                bearer_token="tok-bad-shape",
+                provider="openai",
+                inference_path="v1/responses",
+                body_bytes=b'{"model":"gpt-4o"}',
+            )
+            assert bad_resp.cost_micros is None
+            assert bad_resp.cost_basis == "unpriced_tokens"
+            with pytest.raises(BudgetExceededError) as exc_blk:
+                await cache_proxy.forward(
+                    bearer_token="tok-bad-shape",
+                    provider="openai",
+                    inference_path="v1/responses",
+                    body_bytes=b'{"model":"gpt-4o"}',
+                )
+            assert exc_blk.value.code == "unpriceable_usage_blocked"
+        finally:
+            cache_srv.shutdown()
+            cache_srv.server_close()
 
         # 5) Scheduler denies dispatching agent with daily_budget_micros == 0
         rt, _ = make_mbt_runtime(tmp_path)

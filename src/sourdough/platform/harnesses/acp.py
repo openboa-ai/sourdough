@@ -240,26 +240,42 @@ def _non_neg_int(val: object) -> int | None:
     return None
 
 
-def _record_prompt_usage(acc: UsageAccumulator, prompt_resp: object) -> None:
+def _record_prompt_usage(
+    acc: UsageAccumulator,
+    prompt_resp: object,
+    *,
+    resumed: bool = False,
+) -> None:
     usage = getattr(prompt_resp, "usage", None)
     if usage is None:
         return
     in_tok = _non_neg_int(getattr(usage, "input_tokens", None))
     out_tok = _non_neg_int(getattr(usage, "output_tokens", None))
-    cached_tok = _non_neg_int(getattr(usage, "cached_read_tokens", None))
+    cached_read_tok = _non_neg_int(getattr(usage, "cached_read_tokens", None))
+    cached_write_tok = _non_neg_int(getattr(usage, "cached_write_tokens", None))
     thought_tok = _non_neg_int(getattr(usage, "thought_tokens", None))
     raw_in = in_tok or 0
-    cached = cached_tok or 0
+    cached_read = cached_read_tok or 0
+    cached_write = cached_write_tok or 0
     out = (out_tok or 0) + (thought_tok or 0)
-    # Normalize disjoint providers where `inputTokens` excludes `cachedReadTokens`.
-    effective_in = raw_in + cached if cached > raw_in else raw_in
-    if effective_in == 0 and cached == 0 and out == 0:
+    if raw_in == 0 and cached_read == 0 and cached_write == 0 and out == 0:
+        return
+    if resumed:
+        # ACP does not specify whether `load_session` + `prompt` reports per-turn delta or
+        # cumulative session usage; refuse to double-count or fabricate cost (LlmBudgetProxy stays
+        # authoritative whenever configured).
+        acc.usage_priceable = False
         return
     acc.set_totals(
-        input_tokens=effective_in,
-        cached_input_tokens=cached,
+        input_tokens=raw_in,
+        cached_input_tokens=cached_read,
         output_tokens=out,
+        cache_write_tokens=cached_write,
     )
+    if cached_read > 0 or cached_write > 0:
+        # ACP `Usage` does not declare whether `input_tokens` is inclusive of or disjoint from
+        # `cached_read_tokens` / `cached_write_tokens`; keep raw counts lossless and mark unpriced.
+        acc.usage_priceable = False
 
 
 async def run_acp_session(
@@ -318,7 +334,7 @@ async def run_acp_session(
             session_id=active_session_id,
             prompt=[schema.TextContentBlock(text=spec.prompt)],
         )
-        _record_prompt_usage(acc, prompt_resp)
+        _record_prompt_usage(acc, prompt_resp, resumed=bool(spec.resume_session_id))
     finally:
         with_close = getattr(conn, "close", None)
         if callable(with_close):

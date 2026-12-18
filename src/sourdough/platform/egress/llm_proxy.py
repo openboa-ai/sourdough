@@ -167,61 +167,96 @@ def _resolve_requested_model(
     return req_model
 
 
-def _merge_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage:
-    return TokenUsage(
-        input_tokens=max(a.input_tokens, b.input_tokens),
-        cached_input_tokens=max(a.cached_input_tokens, b.cached_input_tokens),
-        output_tokens=max(a.output_tokens, b.output_tokens),
+def _merge_usage(
+    a: TokenUsage,
+    a_cache_write: int,
+    b: TokenUsage,
+    b_cache_write: int,
+) -> tuple[TokenUsage, int]:
+    if b.input_tokens > a.input_tokens or (
+        b.input_tokens == a.input_tokens
+        and (b.cached_input_tokens + b_cache_write) > (a.cached_input_tokens + a_cache_write)
+    ):
+        in_tok, cached_tok, cw_tok = b.input_tokens, b.cached_input_tokens, b_cache_write
+    else:
+        in_tok, cached_tok, cw_tok = a.input_tokens, a.cached_input_tokens, a_cache_write
+    return (
+        TokenUsage(
+            input_tokens=in_tok,
+            cached_input_tokens=cached_tok,
+            output_tokens=max(a.output_tokens, b.output_tokens),
+        ),
+        cw_tok,
     )
 
 
-def _extract_usage_and_model(payload: object) -> tuple[TokenUsage, str | None]:
+def _extract_usage_and_model(
+    payload: object,
+    *,
+    provider: str | None = None,
+) -> tuple[TokenUsage, int, str | None]:
     if isinstance(payload, list):
         merged = TokenUsage()
+        merged_cw = 0
         found_model: str | None = None
         for item in payload:
-            u, m = _extract_usage_and_model(item)
-            merged = _merge_usage(merged, u)
+            u, cw, m = _extract_usage_and_model(item, provider=provider)
+            merged, merged_cw = _merge_usage(merged, merged_cw, u, cw)
             if m:
                 found_model = m
-        return merged, found_model
+        return merged, merged_cw, found_model
     if not isinstance(payload, dict):
-        return TokenUsage(), None
+        return TokenUsage(), 0, None
     merged = TokenUsage()
+    merged_cw = 0
     raw_model = payload.get("model")
     found_model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
     for nested_key in ("response", "message"):
         nested = payload.get(nested_key)
         if isinstance(nested, dict):
-            u, m = _extract_usage_and_model(nested)
-            merged = _merge_usage(merged, u)
+            u, cw, m = _extract_usage_and_model(nested, provider=provider)
+            merged, merged_cw = _merge_usage(merged, merged_cw, u, cw)
             if m and not found_model:
                 found_model = m
     usage = payload.get("usage") or payload.get("usageMetadata")
     if not isinstance(usage, dict):
-        return merged, found_model
-    inp = int(
-        usage.get("input_tokens")
-        or usage.get("prompt_tokens")
-        or usage.get("promptTokenCount")
-        or 0
+        return merged, merged_cw, found_model
+    inp = max(
+        0,
+        int(
+            usage.get("input_tokens")
+            or usage.get("prompt_tokens")
+            or usage.get("promptTokenCount")
+            or 0
+        ),
     )
-    out = int(
-        usage.get("output_tokens")
-        or usage.get("completion_tokens")
-        or usage.get("candidatesTokenCount")
-        or 0
+    out = max(
+        0,
+        int(
+            usage.get("output_tokens")
+            or usage.get("completion_tokens")
+            or usage.get("candidatesTokenCount")
+            or 0
+        ),
     )
-    cached = int(usage.get("cache_read_input_tokens") or usage.get("cachedContentTokenCount") or 0)
+    cached = max(
+        0,
+        int(usage.get("cache_read_input_tokens") or usage.get("cachedContentTokenCount") or 0),
+    )
+    cache_write = max(0, int(usage.get("cache_creation_input_tokens") or 0))
     details = usage.get("input_tokens_details") or usage.get("prompt_tokens_details")
     if isinstance(details, dict) and cached == 0:
-        cached = int(details.get("cached_tokens") or 0)
+        cached = max(0, int(details.get("cached_tokens") or 0))
+    # Anthropic Messages API reports `input_tokens` disjoint from cache read/creation tokens;
+    # normalize to total input tokens so `genai-prices` prices cache hits accurately.
+    total_in = inp + cached + cache_write if provider == "anthropic" else inp
     direct = TokenUsage(
-        input_tokens=max(0, inp),
-        cached_input_tokens=max(0, cached),
-        output_tokens=max(0, out),
+        input_tokens=total_in,
+        cached_input_tokens=cached,
+        output_tokens=out,
     )
-    return _merge_usage(merged, direct), found_model
+    final_usage, final_cw = _merge_usage(merged, merged_cw, direct, cache_write)
+    return final_usage, final_cw, found_model
 
 
 _TERMINAL_SSE_TYPES: Final[frozenset[str]] = frozenset(
@@ -232,12 +267,14 @@ _TERMINAL_SSE_TYPES: Final[frozenset[str]] = frozenset(
 class _StreamUsageTap:
     """Passive zero-buffering Stream-Tee extracting authoritative usage & model in flight."""
 
-    def __init__(self, *, is_sse: bool) -> None:
+    def __init__(self, *, is_sse: bool, provider: str) -> None:
         self._is_sse = is_sse
+        self._provider = provider
         self._sse_buf = bytearray()
         self._json_buf = bytearray()
         self._json_overflow = False
         self.usage = TokenUsage()
+        self.cache_write_tokens = 0
         self.model: str | None = None
         self.saw_terminal_event = False
 
@@ -282,12 +319,14 @@ class _StreamUsageTap:
             return
         if isinstance(frame, dict) and frame.get("type") in _TERMINAL_SSE_TYPES:
             self.saw_terminal_event = True
-        u, m = _extract_usage_and_model(frame)
-        self.usage = _merge_usage(self.usage, u)
+        u, cw, m = _extract_usage_and_model(frame, provider=self._provider)
+        self.usage, self.cache_write_tokens = _merge_usage(
+            self.usage, self.cache_write_tokens, u, cw
+        )
         if m:
             self.model = m
 
-    def finalize(self) -> tuple[TokenUsage, str | None, bool]:
+    def finalize(self) -> tuple[TokenUsage, int, str | None, bool]:
         if self._is_sse:
             if self._sse_buf:
                 self._parse_sse_line(bytes(self._sse_buf))
@@ -298,8 +337,10 @@ class _StreamUsageTap:
             except json.JSONDecodeError:
                 pass
             else:
-                u, m = _extract_usage_and_model(parsed)
-                self.usage = _merge_usage(self.usage, u)
+                u, cw, m = _extract_usage_and_model(parsed, provider=self._provider)
+                self.usage, self.cache_write_tokens = _merge_usage(
+                    self.usage, self.cache_write_tokens, u, cw
+                )
                 if m:
                     self.model = m
             self._json_buf.clear()
@@ -307,8 +348,9 @@ class _StreamUsageTap:
             self.usage.input_tokens > 0
             or self.usage.output_tokens > 0
             or self.usage.cached_input_tokens > 0
+            or self.cache_write_tokens > 0
         )
-        return self.usage, self.model, has_usage
+        return self.usage, self.cache_write_tokens, self.model, has_usage
 
 
 def _sanitize_query_string(query_string: str) -> str:
@@ -402,6 +444,7 @@ class LlmBudgetProxy:
         self._token_by_run: dict[str, str] = {}
         self._spent_by_run: dict[str, int] = {}
         self._unpriced_by_run: dict[str, bool] = {}
+        self._blocked_unpriceable_runs: set[str] = set()
         self._usage_by_run: dict[str, TokenUsage] = {}
         self._drain_remaining_by_run: dict[str, int] = {}
         self._inflight_tasks: dict[str, set[asyncio.Task[object]]] = {}
@@ -419,6 +462,7 @@ class LlmBudgetProxy:
             self._token_by_run[grant.run_id] = grant.token
             self._spent_by_run[grant.run_id] = 0
             self._unpriced_by_run[grant.run_id] = False
+            self._blocked_unpriceable_runs.discard(grant.run_id)
             self._usage_by_run[grant.run_id] = TokenUsage()
             self._drain_remaining_by_run.pop(grant.run_id, None)
             scope_keys: list[str] = []
@@ -459,6 +503,7 @@ class LlmBudgetProxy:
             if token is not None:
                 self._grants_by_token.pop(token, None)
             self._drain_remaining_by_run.pop(run_id, None)
+            self._blocked_unpriceable_runs.discard(run_id)
             tasks = tuple(self._inflight_tasks.get(run_id, ()))
             unstarted = tuple(self._unstarted_closes.pop(run_id, ()))
         for task in tasks:
@@ -471,6 +516,7 @@ class LlmBudgetProxy:
             self._grants_by_token.clear()
             self._token_by_run.clear()
             self._drain_remaining_by_run.clear()
+            self._blocked_unpriceable_runs.clear()
             tasks = [t for group in self._inflight_tasks.values() for t in group]
             unstarted = tuple(cb for group in self._unstarted_closes.values() for cb in group)
             self._unstarted_closes.clear()
@@ -529,6 +575,11 @@ class LlmBudgetProxy:
                     self._drain_remaining_by_run[grant.run_id] = rem_calls - 1
             if is_token_count:
                 return
+            if grant.run_id in self._blocked_unpriceable_runs:
+                raise BudgetExceededError(
+                    "unpriceable_usage_blocked",
+                    "Run blocked after unpriceable usage prevented budget deduction.",
+                )
             spent = self._spent_by_run.get(grant.run_id, 0)
             available = grant.budget_remaining_micros - spent
             for scope_key in self._run_scopes.get(grant.run_id, ()):
@@ -545,6 +596,7 @@ class LlmBudgetProxy:
         grant: RegisteredProxyGrant,
         *,
         usage: TokenUsage,
+        cache_write_tokens: int = 0,
         has_usage: bool,
         model_for_pricing: str,
         status_code: int,
@@ -553,15 +605,24 @@ class LlmBudgetProxy:
     ) -> tuple[TokenUsage, int | None, CostBasis]:
         if is_token_count:
             return TokenUsage(), 0, "exact_proxy"
+        unpriceable_shape = False
         if (incomplete_stream or not has_usage) and 200 <= status_code < 300:
             cost_micros: int | None = None
             basis: CostBasis = "unpriced_tokens"
         elif not has_usage:
             cost_micros, basis = 0, "exact_proxy"
         else:
-            cost_micros, basis = calculate_cost_micros(
-                model=model_for_pricing, provider=grant.provider, usage=usage, exact_source=True
-            )
+            try:
+                cost_micros, basis = calculate_cost_micros(
+                    model=model_for_pricing,
+                    provider=grant.provider,
+                    usage=usage,
+                    cache_write_tokens=cache_write_tokens,
+                    exact_source=True,
+                )
+            except ValueError:
+                cost_micros, basis = None, "unpriced_tokens"
+                unpriceable_shape = True
         with self._lock:
             prev = self._usage_by_run.get(grant.run_id, TokenUsage())
             self._usage_by_run[grant.run_id] = TokenUsage(
@@ -579,6 +640,8 @@ class LlmBudgetProxy:
                     )
             else:
                 self._unpriced_by_run[grant.run_id] = True
+                if unpriceable_shape:
+                    self._blocked_unpriceable_runs.add(grant.run_id)
         if self._on_usage is not None and (has_usage or cost_micros is None):
             self._on_usage(grant.run_id, usage, cost_micros, basis)
         return usage, cost_micros, basis
@@ -684,7 +747,10 @@ class LlmBudgetProxy:
     ) -> AsyncIterator[bytes]:
         status_code = resp.status_code
         content_type = resp.headers.get("content-type", "application/json")
-        tap = _StreamUsageTap(is_sse=("text/event-stream" in content_type.lower()))
+        tap = _StreamUsageTap(
+            is_sse=("text/event-stream" in content_type.lower()),
+            provider=grant.provider,
+        )
 
         async def _iter_chunks() -> AsyncIterator[bytes]:
             task = asyncio.current_task()
@@ -709,10 +775,11 @@ class LlmBudgetProxy:
             finally:
                 if not settled_done:
                     settled_done = True
-                    usage, resp_model, has_usage = tap.finalize()
+                    usage, cache_write_tokens, resp_model, has_usage = tap.finalize()
                     settled = self._settle_stream_usage(
                         grant,
                         usage=usage,
+                        cache_write_tokens=cache_write_tokens,
                         has_usage=has_usage,
                         model_for_pricing=resp_model or req_model or grant.model,
                         status_code=status_code,

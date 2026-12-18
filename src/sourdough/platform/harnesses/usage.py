@@ -13,10 +13,12 @@ class UsageAccumulator:
 
     input_tokens: int = 0
     cached_input_tokens: int = 0
+    cache_write_tokens: int = 0
     output_tokens: int = 0
     last_summary: str | None = None
     session_id: str | None = None
     saw_usage_event: bool = False
+    usage_priceable: bool = True
 
     def add(
         self, *, input_tokens: int = 0, cached_input_tokens: int = 0, output_tokens: int = 0
@@ -28,11 +30,24 @@ class UsageAccumulator:
         self.saw_usage_event = True
 
     def set_totals(
-        self, *, input_tokens: int = 0, cached_input_tokens: int = 0, output_tokens: int = 0
+        self,
+        *,
+        input_tokens: int = 0,
+        cached_input_tokens: int = 0,
+        output_tokens: int = 0,
+        cache_write_tokens: int = 0,
     ) -> None:
         """Record cumulative total token counts reported by a harness."""
-        self.input_tokens = max(self.input_tokens, 0, input_tokens)
-        self.cached_input_tokens = max(self.cached_input_tokens, 0, cached_input_tokens)
+        in_val = max(0, input_tokens)
+        cached_val = max(0, cached_input_tokens)
+        cw_val = max(0, cache_write_tokens)
+        if in_val > self.input_tokens or (
+            in_val == self.input_tokens
+            and (cached_val + cw_val) > (self.cached_input_tokens + self.cache_write_tokens)
+        ):
+            self.input_tokens = in_val
+            self.cached_input_tokens = cached_val
+            self.cache_write_tokens = cw_val
         self.output_tokens = max(self.output_tokens, 0, output_tokens)
         self.saw_usage_event = True
 
