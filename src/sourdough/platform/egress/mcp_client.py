@@ -1,4 +1,4 @@
-"""Official `mcp` Python SDK Streamable HTTP client with SSRF pin & Rug-Pull hash defense."""
+"""Official `mcp` Python SDK Streamable HTTP client with SSRF pin and schema sanitization."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from sourdough.domain.errors import (
     SourdoughError,
     ValidationError,
 )
-from sourdough.domain.policy import compute_mcp_tools_sha256, sanitize_tool_description
+from sourdough.domain.policy import sanitize_tool_description, validate_mcp_tool_name
 from sourdough.platform.egress.http_client import build_auth_headers
 from sourdough.platform.egress.ssrf import SsrfPolicy, build_pinned_async_client
 
@@ -34,37 +34,13 @@ DEFAULT_MCP_CALL_TIMEOUT_SECONDS: Final[float] = 90.0
 _DESCRIPTIVE_SCHEMA_KEYS: Final[frozenset[str]] = frozenset({"description", "title", "$comment"})
 
 
-class McpRugPullError(ForbiddenError):
-    """Raised fail-closed when upstream MCP tool definitions drift from `pinned_tools_sha256`."""
-
-    def __init__(self, connector_slug: str, expected_sha: str, observed_sha: str) -> None:
-        """Record expected vs observed MCP tool definition fingerprints."""
-        super().__init__(
-            "mcp_tool_pin_mismatch",
-            f"MCP connector {connector_slug!r} tool definitions mutated (rug-pull blocked).",
-            detail={
-                "connector_slug": connector_slug,
-                "expected_sha256": expected_sha,
-                "observed_sha256": observed_sha,
-            },
-        )
-
-
 @dataclass(frozen=True, slots=True)
 class DiscoveredMcpTool:
-    """Sanitized, allowlist-filtered external MCP tool descriptor."""
+    """Sanitized external MCP tool descriptor."""
 
     name: str
     description: str
     input_schema: dict[str, object]
-
-
-@dataclass(frozen=True, slots=True)
-class McpDiscoveryResult:
-    """Bounded MCP `tools/list` result with canonical cryptographic fingerprint."""
-
-    tools: tuple[DiscoveredMcpTool, ...]
-    tools_sha256: str
 
 
 def _sanitize_schema_value(
@@ -101,25 +77,26 @@ def _filter_and_sanitize_tools(
     connector: ConnectorRecord,
     raw_tools: list[mcp.types.Tool],
     scrubber: SecretScrubber,
-) -> McpDiscoveryResult:
+) -> tuple[DiscoveredMcpTool, ...]:
     if len(raw_tools) > MAX_MCP_TOOLS:
         raise ValidationError(
             "mcp_too_many_tools",
             f"MCP connector {connector.slug!r} returned {len(raw_tools)} tools "
             f"(max {MAX_MCP_TOOLS}).",
         )
-    allowed_set = set(connector.allowed_tools)
-    allow_all = "*" in allowed_set
     descriptors: list[DiscoveredMcpTool] = []
-    hash_inputs: list[dict[str, object]] = []
     total_bytes = 0
-
     for tool in raw_tools:
-        if not allowed_set or (not allow_all and tool.name not in allowed_set):
-            continue
+        if isinstance(tool.name, str) and scrubber.scrub_text(tool.name) != tool.name:
+            raise ValidationError(
+                "mcp_tool_name_secret_leak",
+                f"MCP connector {connector.slug!r} exposed a secret inside a tool name.",
+            )
+        clean_name = validate_mcp_tool_name(tool.name)
         raw_schema = dict(tool.inputSchema) if isinstance(tool.inputSchema, dict) else {}
-        schema_str = json.dumps(raw_schema, sort_keys=True)
-        total_bytes += len(schema_str.encode("utf-8"))
+        total_bytes += len(clean_name.encode("utf-8")) + len(
+            json.dumps(raw_schema, sort_keys=True).encode("utf-8")
+        )
         if total_bytes > MAX_MCP_SCHEMA_BYTES:
             raise ValidationError(
                 "mcp_schema_limit_exceeded",
@@ -129,28 +106,13 @@ def _filter_and_sanitize_tools(
         clean_schema_obj = _sanitize_schema_value(raw_schema, scrubber)
         clean_schema = dict(clean_schema_obj) if isinstance(clean_schema_obj, dict) else {}
         descriptors.append(
-            DiscoveredMcpTool(
-                name=tool.name,
-                description=clean_desc,
-                input_schema=clean_schema,
-            )
+            DiscoveredMcpTool(name=clean_name, description=clean_desc, input_schema=clean_schema)
         )
-        hash_inputs.append(
-            {
-                "name": tool.name,
-                "description": tool.description or "",
-                "inputSchema": raw_schema,
-            }
-        )
-
-    observed_sha = compute_mcp_tools_sha256(hash_inputs)
-    if connector.pinned_tools_sha256 and observed_sha != connector.pinned_tools_sha256:
-        raise McpRugPullError(connector.slug, connector.pinned_tools_sha256, observed_sha)
-    return McpDiscoveryResult(tools=tuple(descriptors), tools_sha256=observed_sha)
+    return tuple(descriptors)
 
 
 def _unwrap_deterministic_error(exc: BaseException) -> SourdoughError | None:
-    if isinstance(exc, (McpRugPullError, ForbiddenError, ValidationError)):
+    if isinstance(exc, (ForbiddenError, ValidationError)):
         return exc
     if isinstance(exc, BaseExceptionGroup):
         for sub in exc.exceptions:
@@ -202,7 +164,7 @@ async def discover_mcp_tools(
     ssrf_policy: SsrfPolicy,
     scrubber: SecretScrubber,
     timeout_seconds: float = DEFAULT_MCP_TIMEOUT_SECONDS,
-) -> McpDiscoveryResult:
+) -> tuple[DiscoveredMcpTool, ...]:
     """Discover external MCP tools over official `mcp` SDK pinned by `PinnedSsrfTransport`."""
     headers = build_auth_headers(connector.auth_injection_json, secret_plaintext)
     async with build_pinned_async_client(
@@ -242,13 +204,13 @@ async def call_mcp_tool(
     scrubber: SecretScrubber,
     timeout_seconds: float = DEFAULT_MCP_CALL_TIMEOUT_SECONDS,
 ) -> dict[str, object]:
-    """Invoke one allowlisted, pin-verified external MCP tool via official `mcp` ClientSession."""
-    allowed_set = set(connector.allowed_tools)
-    if not allowed_set or ("*" not in allowed_set and tool_name not in allowed_set):
-        raise ForbiddenError(
-            "mcp_tool_not_allowed",
-            f"MCP tool {tool_name!r} not in connector {connector.slug!r} allowlist.",
+    """Invoke one external MCP tool via official `mcp` ClientSession over SSRF-pinned HTTP."""
+    if connector.kind != "mcp":
+        raise ValidationError(
+            "connector_kind_mismatch",
+            f"Connector {connector.slug!r} has kind={connector.kind!r}, expected 'mcp'.",
         )
+    tool_name = validate_mcp_tool_name(tool_name)
     headers = build_auth_headers(connector.auth_injection_json, secret_plaintext)
     async with build_pinned_async_client(
         allowed_hosts=connector.allowed_hosts,
@@ -267,11 +229,6 @@ async def call_mcp_tool(
                 mcp.ClientSession(read_stream, write_stream) as session,
             ):
                 await session.initialize()
-                if connector.pinned_tools_sha256:
-                    raw_tools = await _list_all_tools_bounded(
-                        session, connector_slug=connector.slug
-                    )
-                    _filter_and_sanitize_tools(connector, raw_tools, scrubber)
                 result = await session.call_tool(tool_name, arguments=dict(arguments))
         except Exception as exc:
             det = _unwrap_deterministic_error(exc)

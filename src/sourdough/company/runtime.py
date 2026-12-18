@@ -34,7 +34,6 @@ from sourdough.domain.types import (
     ProposalActionKind,
     ProposalRecord,
     ProposalStatus,
-    RateLimitPolicy,
     ReconcileProbeStatus,
     ReconcileRule,
     RunRecord,
@@ -53,6 +52,7 @@ from sourdough.domain.types import (
     WorkspaceRecord,
     WorkStatus,
     WorkUpdate,
+    WritePolicy,
 )
 from sourdough.platform.host_files import rmtree_nofollow_force
 
@@ -643,31 +643,15 @@ def row_to_connector(row: Mapping[str, object]) -> ConnectorRecord:
         for r in raw_rec
         if isinstance(r, dict)
     )
-    rl_raw = row["rate_limit_policy_json"]
-    rl_parsed = json.loads(str(rl_raw)) if rl_raw is not None else None
-    rate_limit = (
-        RateLimitPolicy(
-            window_seconds=int(rl_parsed.get("window_seconds", 3600)),
-            max_calls=int(rl_parsed.get("max_calls", 100)),
-        )
-        if isinstance(rl_parsed, dict)
-        else None
-    )
     return ConnectorRecord(
         connector_id=str(row["connector_id"]),
         slug=str(row["slug"]),
         kind=cast("ConnectorKind", str(row["kind"])),
         base_url=str(row["base_url"]),
         allowed_hosts=tuple(str(x) for x in json.loads(str(row["allowed_hosts_json"] or "[]"))),
-        allowed_methods=tuple(str(x) for x in json.loads(str(row["allowed_methods_json"] or "[]"))),
-        allowed_paths=tuple(str(x) for x in json.loads(str(row["allowed_paths_json"] or "[]"))),
-        allowed_tools=tuple(str(x) for x in json.loads(str(row["allowed_tools_json"] or "[]"))),
-        pinned_tools_sha256=(
-            str(row["pinned_tools_sha256"]) if row["pinned_tools_sha256"] is not None else None
-        ),
+        default_write_policy=cast("WritePolicy", str(row.get("default_write_policy") or "approve")),
         operation_rules=op_rules,
         reconcile_rules=rec_rules,
-        rate_limit_policy=rate_limit,
         secret_id=str(row["secret_id"]) if row["secret_id"] is not None else None,
         webhook_secret_id=(
             str(row["webhook_secret_id"]) if row["webhook_secret_id"] is not None else None

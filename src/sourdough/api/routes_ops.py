@@ -1,4 +1,4 @@
-"""Control Plane operational routes: Work, Runs, Changesets, Proposals, Findings, External."""
+"""Control Plane operational routes: Work, Runs, Proposals, Secrets, Connectors, and External."""
 
 from __future__ import annotations
 
@@ -154,13 +154,9 @@ def _register_secrets_connectors_routes(router: APIRouter, rt: CompanyRuntime) -
                 kind=body.kind,
                 base_url=body.base_url,
                 allowed_hosts=body.allowed_hosts,
-                allowed_methods=body.allowed_methods,
-                allowed_paths=body.allowed_paths,
-                allowed_tools=body.allowed_tools,
-                pinned_tools_sha256=body.pinned_tools_sha256,
+                default_write_policy=body.default_write_policy,
                 operation_rules=body.operation_rules,
                 reconcile_rules=body.reconcile_rules,
-                rate_limit_policy=body.rate_limit_policy,
                 secret_slug=body.secret_slug,
                 webhook_secret_slug=body.webhook_secret_slug,
                 auth_injection=body.auth_injection,
@@ -174,7 +170,7 @@ def _register_secrets_connectors_routes(router: APIRouter, rt: CompanyRuntime) -
                 rt,
                 connector_id,
                 enabled=body.enabled,
-                pinned_tools_sha256=body.pinned_tools_sha256,
+                default_write_policy=body.default_write_policy,
             )
         )
 

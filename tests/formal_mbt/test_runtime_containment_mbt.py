@@ -133,8 +133,6 @@ class _ContainmentHarness:
             slug="scope_check",
             kind="http",
             base_url="https://api.scope.example",
-            allowed_methods=("GET",),
-            allowed_paths=("/v1/**",),
         )
         # Binding an llm_provider secret to a connector must fail closed
         llm_row = self.rt.db.fetchone(

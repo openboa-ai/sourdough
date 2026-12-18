@@ -477,7 +477,7 @@ async def test_live_server_and_cli_roundtrip(
         assert sec_out["slug"] == "openai"
         assert sec_out["scope"] == "llm_provider"
 
-        # HTTP connector CLI exposes and forwards --allow-method and --allow-path
+        # HTTP connector CLI exposes and forwards --default-write-policy
         rc_conn = await asyncio.to_thread(
             cli_main,
             [
@@ -492,16 +492,13 @@ async def test_live_server_and_cli_roundtrip(
                 "https://api.example.com",
                 "--allow-host",
                 "api.example.com",
-                "--allow-method",
-                "GET",
-                "--allow-path",
-                "/v1/**",
+                "--default-write-policy",
+                "allow",
             ],
         )
         assert rc_conn == 0
         conn_out = json.loads(capsys.readouterr().out)
-        assert conn_out["allowed_methods"] == ["GET"]
-        assert conn_out["allowed_paths"] == ["/v1/**"]
+        assert conn_out["default_write_policy"] == "allow"
 
         rc_pa = await asyncio.to_thread(cli_main, [*base_args, "pause", "--reason", "Lunch"])
         assert rc_pa == 0
@@ -632,7 +629,6 @@ async def test_worker_plane_ext_mcp_unwraps_clean_content_and_propagates_errors(
             kind="mcp",
             base_url="https://mcp.example.com/mcp",
             allowed_hosts=("mcp.example.com",),
-            allowed_tools=("query", "approve_write"),
             operation_rules=(
                 {"tool_name": "query", "action_risk": "read", "requires_approval": False},
                 {

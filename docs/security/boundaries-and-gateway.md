@@ -24,19 +24,19 @@ Real organizational autonomy is only possible where hard boundaries execute dete
 
 Split cleanly into HTTP egress (`http_client.py`), MCP client mediation (`mcp_client.py`), and `LlmBudgetProxy` (`llm_proxy.py`), every external `Action` passes five deterministic controls:
 
-1. **Per-Agent Scope, Connector Allowlist, MCP Tool Pinning & Server-Owned Risk Classification (Fail-Closed):**
+1. **Per-Agent Scope, Host Containment & Server-Owned Risk Classification:**
    - Enforces `agents.allowed_connectors_json` (`NULL` = all enabled company connectors, `[]` = none, `["slug", ...]` = explicit allowlist)—re-checked on proposal approval and applied to MCP `ext__*` discovery (`403 connector_not_permitted_for_agent`). Untrusted external signal runs cannot create recurring triggers.
-   - Validates scheme (`https://` in `ENV=production`; explicit non-production `--allow-dev-loopback` / `--allow-private-hosts` opt-ins still unconditionally block cloud metadata and public plain HTTP), exact host, HTTP method, path prefix/glob, or MCP `tool_name`.
-   - For `kind = 'mcp'` connectors using `mcp.client.streamable_http` over the shared SSRF transport, sanitizes tool descriptions (stripping control characters and bounding length) and validates `connectors.pinned_tools_sha256` when configured—failing closed and recording an `audit_log` event if upstream tool definitions silently mutate until explicitly re-pinned by the founder.
-   - Classifies `action_risk` (`read | external_write | financial`), `requires_approval`, and integer `amount_micros >= 0` strictly from server-owned `connectors.operation_rules_json` (validated via Pydantic v2 models)—never trusting agent-claimed risk downgrades. Unclassified mutating calls fail closed to `external_write` + `Proposal`.
+   - Validates scheme (`https://` in `ENV=production`; explicit non-production `--allow-dev-loopback` / `--allow-private-hosts` opt-ins still unconditionally block cloud metadata and public plain HTTP), exact host allowlist, standard HTTP methods (`GET`, `HEAD`, `OPTIONS`, `POST`, `PUT`, `PATCH`, `DELETE`, rejecting `TRACE`/`CONNECT`), and normalized origin-pinned paths.
+   - For `kind = 'mcp'` connectors using `mcp.client.streamable_http` over the shared SSRF transport, discovers upstream tools within hard count/byte caps (`256` tools / `256 KiB` schemas), sanitizes tool descriptions (stripping control characters and bounding length), and scrubs secrets across schemas and responses.
+   - Classifies `action_risk` (`read | external_write | financial`), `requires_approval`, and integer `amount_micros >= 0` strictly from server-owned `connectors.operation_rules_json` (validated via Pydantic v2 models)—never trusting agent-claimed risk downgrades. Unclassified HTTP `GET`/`HEAD`/`OPTIONS` calls are open-by-default (`read`, no approval); unclassified mutating HTTP/MCP calls fall back to `connectors.default_write_policy` (`'approve'` fail-closed to `Proposal` by default, or `'allow'` for autonomous writes while explicit `operation_rules` and financial limits still hold).
 2. **SSRF DNS-Pinning:** Resolves hostname once on host, unwraps IPv6-mapped IPv4 addresses, rejects loopback, private RFC 1918, link-local/metadata, CGNAT, unspecified, and multicast ranges (except explicit non-production opt-ins), enforces `follow_redirects = False`, connects to the pinned IP with TLS SNI and `Host` pinned to the validated hostname, and bounds timeouts and response size.
 3. **Work-Scoped Idempotency & `read` vs. Write Failure Separation:**
    - Computes `idempotency_key = sha256(work_id + connector_id + client_call_id)` and `request_sha256` (exact duplicates return stored receipts; payload mismatches return `409 idempotency_conflict`).
    - **`read` Actions:** Network timeouts, 5xx responses, pause kills, or crashes transition `read` actions to **`failed`** (cleanly retryable by the agent). **`read` actions NEVER enter `unknown`, NEVER trip the write circuit breaker, and NEVER create a founder deadlock `Proposal`.**
    - **`external_write` & `financial` Actions:** Before dispatching any write/financial call, rejects fail-closed (`409 unknown_action_pending`) if the work has an unreconciled `unknown` write on that connector.
-4. **Atomic Financial Reservation & Connector Rate Limits:**
-   - Calls exceeding `policy.financial_auto_approve_micros`, remaining `financial_monthly_limit_micros`, or requiring approval persist `status = 'held'` (`budget_reserved = 0`, zero quota debit) + linked `Proposal`.
-   - On transition to `executing` inside `BEGIN IMMEDIATE` (re-checking `company.status = 'active'`), atomically enforces `connectors.rate_limit_policy_json` (`window_seconds`, `max_calls` via `connector_window`, never refunded on failure/crash) and reserves `amount_micros` into exact UTC `YYYY-MM` `budget_window_key` (`budget_reserved = 1`).
+4. **Atomic Financial Reservation:**
+   - Calls exceeding `policy.financial_auto_approve_micros`, remaining `financial_monthly_limit_micros`, or requiring approval persist `status = 'held'` (`budget_reserved = 0`, zero budget debit) + linked `Proposal`.
+   - On transition to `executing` inside `BEGIN IMMEDIATE` (re-checking `company.status = 'active'`), atomically reserves `amount_micros` into exact UTC `YYYY-MM` `budget_window_key` (`budget_reserved = 1`).
 5. **Query-First Deterministic Reconciliation Before Founder Stop:**
    - Network timeouts, pause kills after transmit, or crashes transition `executing` writes/financial actions to **`unknown`** with `budget_reserved = 1` intact (**never blind-retrying**).
    - If the connector defines a declarative read-only `reconcile_rules_json` probe, Sourdough executes **Query-First Reconciliation** first:
@@ -50,11 +50,11 @@ Split cleanly into HTTP egress (`http_client.py`), MCP client mediation (`mcp_cl
 
 All policy decisions execute synchronously in pure `domain/policy.py`:
 
-- **Seven Hard Ceilings (`CompanyPolicy`):** Exact integer `company_daily_limit_micros`, `company_monthly_limit_micros`, `financial_auto_approve_micros`, `financial_monthly_limit_micros`, `max_concurrent_runs`, `default_lease_seconds`, and `max_tree_cost_micros` (enforced alongside per-agent `daily_budget_micros` and per-connector `connector_window` limits).
+- **Seven Hard Ceilings (`CompanyPolicy`):** Exact integer `company_daily_limit_micros`, `company_monthly_limit_micros`, `financial_auto_approve_micros`, `financial_monthly_limit_micros`, `max_concurrent_runs`, `default_lease_seconds`, and `max_tree_cost_micros` (enforced alongside per-agent `daily_budget_micros`).
 - **The 4 Irreducible Human Stops (`proposals`):**
   1. **`financial_threshold`** — Any `financial` `Action` exceeding `financial_auto_approve_micros` or monthly autonomous limit.
   2. **`authority_expansion`** — Requests expanding sovereign authority, policy ceilings, or founder-owned `charter/` boundaries.
-  3. **`irreversible_external`** — Any `external_write` `Action` whose server rule requires explicit human authorization.
+  3. **`irreversible_external`** — Any `external_write` `Action` requiring explicit human authorization (via server `operation_rules` or `default_write_policy = 'approve'`).
   4. **`unresolvable_deadlock`** — Voluntary `sourdough_request_decision` or any `unknown` write/financial `Action` after Query-First reconciliation is inconclusive.
 - **Proposal Resolution Contract (`POST /api/v1/proposals/{proposal_id}/resolve`):**
   - Requires `expected_payload_sha256 == proposals.payload_sha256` and atomic `WHERE status = 'pending'` CAS update (`409` on stale/duplicate resolution).
@@ -62,7 +62,7 @@ All policy decisions execute synchronously in pure `domain/policy.py`:
 
 | `action_kind` | `approve` | `steer` | `reject` | `reconcile` |
 |---|---|---|---|---|
-| **`external_action`** *(from `held`)* | Re-verifies `agents.allowed_connectors_json`, overrides autonomous financial and connector rate limits while debiting `budget_windows`, dispatches pinned `external_action_id`; `succeeded` -> requeues `work -> queued`; timeout -> `unknown` + Query-First probe. | Cancels `held` action, appends `resolution_note`, requeues `work -> queued`. | Cancels `held` action (`cancelled`), appends denial notice, requeues `work -> queued`. | `422 invalid_action` |
+| **`external_action`** *(from `held`)* | Re-verifies `agents.allowed_connectors_json`, overrides autonomous financial caps while debiting `budget_windows`, dispatches pinned `external_action_id`; `succeeded` -> requeues `work -> queued`; timeout -> `unknown` + Query-First probe. | Cancels `held` action, appends `resolution_note`, requeues `work -> queued`. | Cancels `held` action (`cancelled`), appends denial notice, requeues `work -> queued`. | `422 invalid_action` |
 | **`external_action`** *(from `unknown`)* | `422 invalid_action` | `422 invalid_action` | `422 invalid_action` | Requires `reconcile_outcome: succeeded \| failed`. Marks `reconciled`, releases `budget_reserved` from exact `budget_window_key` ONLY if `failed`, appends outcome, requeues `work -> queued`. |
 | **`decision`** | Appends `resolution_note` (`approved`), requeues `work -> queued`. | Appends `resolution_note`, requeues `work -> queued`. | Marks `proposal -> rejected`, `work -> cancelled`. | `422 invalid_action` |
 

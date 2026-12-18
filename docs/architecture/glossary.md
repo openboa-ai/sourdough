@@ -21,7 +21,7 @@ Every term below is the single canonical name across docs, schemas, code, REST `
 | **`Trigger`** | A `$0`-idle wake and routing rule (`cron \| timer \| signal`). Time rules run optional air-gapped `$0` prechecks and enqueue `claim_key`-deduplicated `Work`; `signal` rules route unmatched inbound `Signals` into `Work`. | [`company-os/operating-model.md`](../company-os/operating-model.md) |
 | **`Workspace`** | A work surface attached to the Company: one built-in `company` workspace (`company/`: `memory/`, `skills/`, physically separated from founder-only `charter/`) plus `0..N` external `git` repositories or local `directory` folders. | [`platform/storage.md`](../platform/storage.md) |
 | **`Proposal`** | A server-persisted sovereign decision surfaced strictly at the **4 Irreducible Human Stops** (`financial_threshold`, `authority_expansion`, `irreversible_external`, `unresolvable_deadlock`) pinned by `payload_sha256` (`approve \| steer \| reject \| reconcile`); non-empty `resolution_note` auto-mirrors into `charter/founder-decisions.md`. | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
-| **`Policy` & `Budget`** | Deterministic server-side hard ceilings and stops—7 `CompanyPolicy` limits (`company_daily_limit_micros`, `company_monthly_limit_micros`, `financial_auto_approve_micros`, `financial_monthly_limit_micros`, `max_concurrent_runs`, `default_lease_seconds`, `max_tree_cost_micros`), connector rate limits, and `0ms` `Company Pause`. | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
+| **`Policy` & `Budget`** | Deterministic server-side hard ceilings and stops—7 `CompanyPolicy` limits (`company_daily_limit_micros`, `company_monthly_limit_micros`, `financial_auto_approve_micros`, `financial_monthly_limit_micros`, `max_concurrent_runs`, `default_lease_seconds`, `max_tree_cost_micros`), per-agent daily caps, and `0ms` `Company Pause`. | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
 
 *(Supporting Company OS terms: **`Presence`** = three honest live states `waiting_on_you > working > quiet`; **`Briefing`** = `$0`-LLM compressed summary omitting `no_op` silence while exposing pending proposals and exact spend.)*
 
@@ -31,7 +31,7 @@ Every term below is the single canonical name across docs, schemas, code, REST `
 
 | Term | Standard Engineering Role | Authoritative Owner |
 |---|---|---|
-| **`Connector`** | A registered external HTTP or MCP capability with allowlists, server-owned risk rules, optional Query-First reconcile rules, connector rate-limit policy, and optional server-side `Secret`. | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
+| **`Connector`** | A registered external HTTP or MCP capability with host allowlists, `default_write_policy` (`approve \| allow`), server-owned risk rules, optional read-only Query-First reconcile rules, and optional server-side `Secret`. | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
 | **`Secret`** | An encrypted credential stored server-side via `SecretStore` (`scope: connector \| llm_provider`) and injected strictly inside `Gateway`—never mounted in worker compute. | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
 | **`Action`** | An outbound mediated external call (`external_actions`) executed through `OutboundGateway` (`read \| external_write \| financial`) with idempotency, SSRF DNS-pinning, and Query-First reconciliation. | [`security/boundaries-and-gateway.md`](../security/boundaries-and-gateway.md) |
 | **`Signal`** | An inbound untrusted external event (`external_signals`) ingested via `POST /api/v1/signals` with `UNIQUE(connector_id, external_event_id)` deduplication and 4-step `Signal-Before-Wait` routing. | [`company-os/operating-model.md`](../company-os/operating-model.md) |
@@ -72,7 +72,7 @@ Every term below is the single canonical name across docs, schemas, code, REST `
 - **Explicit Units:** Suffix durations (`*_seconds`, `*_ms`), sizes (`*_bytes`), UTC RFC 3339 timestamps (`*_at`, fixed 27-char `YYYY-MM-DDTHH:MM:SS.ffffffZ`), and hex hashes (`*_sha256`).
 - **Actor Kind (`actor_type`):** Strictly `founder | agent | system`.
 - **Work Origin & Trust (`origin` × `trust_level`):** `origin` is `founder | agent | peer | trigger | signal`; `trust_level` is `founder | system | internal_peer | untrusted_external`. SQLite `CHECK` guarantees `origin = 'signal'` iff `trust_level = 'untrusted_external'`.
-- **Action Risk (`action_risk`):** Strictly `read | external_write | financial`. Unclassified mutating calls fail closed to `external_write` + `Proposal` on allowlisted connectors and deny on non-allowlisted hosts.
+- **Action Risk (`action_risk`):** Strictly `read | external_write | financial`. Unclassified HTTP reads (`GET`/`HEAD`/`OPTIONS`) are open-by-default on allowlisted hosts; unclassified mutating calls follow `connectors.default_write_policy` (`'approve'` fail-closed to `Proposal` by default, or `'allow'` for autonomous writes while explicit `operation_rules` and financial limits still hold).
 - **Event Names:** `<resource>.<past_tense_verb>` (e.g., `work.created`, `work.claimed`, `work.waiting`, `run.started`, `signal.received`, `proposal.resolved`, `company.paused`).
 
 ---

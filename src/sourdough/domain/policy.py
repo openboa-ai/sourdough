@@ -22,13 +22,44 @@ from sourdough.domain.types import (
     StopKind,
     TrustLevel,
     WorkOrigin,
+    WritePolicy,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
-_SAFE_READ_HTTP_METHODS: Final[frozenset[str]] = frozenset({"GET", "HEAD", "OPTIONS"})
+ALLOWED_HTTP_METHODS: Final[frozenset[str]] = frozenset(
+    {"GET", "HEAD", "OPTIONS", "POST", "PUT", "PATCH", "DELETE"}
+)
+SAFE_READ_HTTP_METHODS: Final[frozenset[str]] = frozenset({"GET", "HEAD", "OPTIONS"})
+MAX_MCP_TOOL_NAME_CHARS: Final[int] = 128
 _MULTI_SPACE_RE: Final[re.Pattern[str]] = re.compile(r"[ \t]{2,}")
+
+
+def normalize_http_method(raw_method: str) -> str:
+    """Validate and return a canonical uppercase ASCII HTTP method without whitespace tolerance."""
+    if not isinstance(raw_method, str) or not raw_method or not raw_method.isascii():
+        raise ValidationError("invalid_http_method", f"Unsupported HTTP method: {raw_method!r}")
+    if raw_method != raw_method.strip():
+        raise ValidationError("invalid_http_method", f"Unsupported HTTP method: {raw_method!r}")
+    upper = raw_method.upper()
+    if upper not in ALLOWED_HTTP_METHODS:
+        raise ValidationError("invalid_http_method", f"Unsupported HTTP method: {raw_method!r}")
+    return upper
+
+
+def validate_mcp_tool_name(tool_name: str) -> str:
+    """Validate an MCP tool name against whitespace, control/format chars, and length bounds."""
+    if (
+        not isinstance(tool_name, str)
+        or not tool_name
+        or len(tool_name) > MAX_MCP_TOOL_NAME_CHARS
+        or tool_name != tool_name.strip()
+        or any(ch.isspace() or unicodedata.category(ch).startswith("C") for ch in tool_name)
+    ):
+        preview = tool_name[:MAX_MCP_TOOL_NAME_CHARS] if isinstance(tool_name, str) else tool_name
+        raise ValidationError("invalid_mcp_tool_name", f"Invalid MCP tool name: {preview!r}")
+    return tool_name
 
 
 def validate_slug(value: str, *, label: str = "slug") -> str:
@@ -70,38 +101,6 @@ def normalize_repo_path(raw: str) -> str:
     if any(part in {".git", ".gitmodules"} for part in parts_lower):
         raise ForbiddenError("git_metadata_forbidden", f"Path targets Git metadata: {raw!r}")
     return norm
-
-
-def _glob_to_regex(pattern: str, *, case_insensitive: bool) -> re.Pattern[str]:
-    """Compile a POSIX `**` / `*` / `?` path glob into an anchored regular expression."""
-    out: list[str] = ["^"]
-    idx = 0
-    length = len(pattern)
-    while idx < length:
-        if pattern[idx : idx + 3] == "**/":
-            out.append("(?:.+/)?")
-            idx += 3
-        elif pattern[idx : idx + 2] == "**":
-            out.append(".*")
-            idx += 2
-        elif pattern[idx] == "*":
-            out.append("[^/]*")
-            idx += 1
-        elif pattern[idx] == "?":
-            out.append("[^/]")
-            idx += 1
-        else:
-            out.append(re.escape(pattern[idx]))
-            idx += 1
-    out.append(r"\Z")
-    flags = re.IGNORECASE if case_insensitive else 0
-    return re.compile("".join(out), flags)
-
-
-def matches_path_glob(path: str, pattern: str, *, case_insensitive: bool = False) -> bool:
-    """Return True if normalized `path` matches POSIX glob `pattern` (`**`, `*`, `?`)."""
-    compiled = _glob_to_regex(pattern, case_insensitive=case_insensitive)
-    return compiled.fullmatch(path) is not None
 
 
 def is_connector_allowed_for_agent(
@@ -170,13 +169,15 @@ def match_external_operation_rule(
     is_mcp: bool,
 ) -> OperationRule | None:
     """Return the first matching server-owned `OperationRule`, or `None` if no rule matches."""
-    upper_method = method.upper()
-    norm_http_path = "" if is_mcp else normalize_http_connector_path(path_or_tool)[0]
-    for rule in rules:
-        if is_mcp:
-            if rule.tool_name in (path_or_tool, "*"):
+    if is_mcp:
+        clean_tool = validate_mcp_tool_name(path_or_tool)
+        for rule in rules:
+            if rule.tool_name in (clean_tool, "*"):
                 return rule
-            continue
+        return None
+    upper_method = normalize_http_method(method)
+    norm_http_path = normalize_http_connector_path(path_or_tool)[0]
+    for rule in rules:
         method_ok = not rule.methods or upper_method in tuple(m.upper() for m in rule.methods)
         prefix_ok = rule.path_prefix is None or _http_prefix_matches(
             norm_http_path, rule.path_prefix
@@ -235,14 +236,15 @@ def classify_external_operation(
     rules: Sequence[OperationRule],
     *,
     is_mcp: bool,
+    default_write_policy: WritePolicy = "approve",
 ) -> tuple[ActionRisk, bool]:
-    """Classify an outbound HTTP/MCP call strictly from server-owned `OperationRule`s."""
+    """Classify an outbound HTTP/MCP call from `OperationRule`s + `default_write_policy`."""
     matched = match_external_operation_rule(method, path_or_tool, rules, is_mcp=is_mcp)
     if matched is not None:
         return matched.action_risk, matched.requires_approval
-    if not is_mcp and method.upper() in _SAFE_READ_HTTP_METHODS:
+    if not is_mcp and normalize_http_method(method) in SAFE_READ_HTTP_METHODS:
         return "read", False
-    return "external_write", True
+    return "external_write", default_write_policy == "approve"
 
 
 def evaluate_financial_stop(
@@ -312,19 +314,3 @@ def sanitize_tool_description(raw: str, *, max_chars: int = 1024) -> str:
     if len(collapsed) <= max_chars:
         return collapsed
     return collapsed[: max_chars - 3].rstrip() + "..."
-
-
-def compute_mcp_tools_sha256(tools: Sequence[Mapping[str, object]]) -> str:
-    """Compute a canonical SHA-256 fingerprint over MCP tool definitions for rug-pull pinning."""
-    canonical_list = sorted(
-        (
-            {
-                "name": str(t.get("name", "")),
-                "description": str(t.get("description", "")),
-                "inputSchema": t.get("inputSchema", {}),
-            }
-            for t in tools
-        ),
-        key=lambda item: str(item["name"]),
-    )
-    return canonical_json_sha256(canonical_list)

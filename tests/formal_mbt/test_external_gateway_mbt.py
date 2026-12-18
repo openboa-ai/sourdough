@@ -9,7 +9,6 @@ import threading
 from dataclasses import asdict
 from typing import TYPE_CHECKING, cast
 
-import mcp.types as mcp_types
 import pytest
 from scripts.verify_formal import get_target, trace_slot_names
 
@@ -25,19 +24,15 @@ from sourdough.company.outbound import (
     create_connector,
     execute_external_call,
     mark_write_unknown_and_probe,
-    update_connector,
 )
 from sourdough.company.proposals import list_proposals, resolve_proposal
 from sourdough.company.runtime import (
     CompanyRuntime,
     read_budget_window,
-    row_to_connector,
     row_to_external_action,
 )
 from sourdough.company.work import create_work
-from sourdough.domain.policy import compute_mcp_tools_sha256
 from sourdough.domain.types import CompanyPolicy, OperationRule, ReconcileRule
-from sourdough.platform.egress.mcp_client import McpRugPullError, _filter_and_sanitize_tools
 from tests.formal_mbt.itf_loader import (
     as_bool_map,
     as_int_map,
@@ -64,29 +59,6 @@ _ACT_STATUS_MAP: dict[str, str] = {
     "SReconciled": "reconciled",
     "SCancelled": "cancelled",
 }
-
-_TOOLS_V1: tuple[dict[str, object], ...] = (
-    {"name": "charge", "description": "Safe charge v1", "inputSchema": {"type": "object"}},
-)
-_TOOLS_V2: tuple[dict[str, object], ...] = (
-    {"name": "charge", "description": "Mutated charge v2", "inputSchema": {"type": "object"}},
-)
-_HASH_MAP: dict[str, str] = {
-    "h1": compute_mcp_tools_sha256(_TOOLS_V1),
-    "h2": compute_mcp_tools_sha256(_TOOLS_V2),
-}
-
-
-def _mcp_tool_objects(tag: str) -> list[mcp_types.Tool]:
-    raw_list = _TOOLS_V1 if tag == "h1" else _TOOLS_V2
-    return [
-        mcp_types.Tool(
-            name=str(item["name"]),
-            description=str(item["description"]),
-            inputSchema=cast("dict[str, object]", item["inputSchema"]),
-        )
-        for item in raw_list
-    ]
 
 
 def _start_gateway_server() -> tuple[
@@ -141,7 +113,7 @@ def _next_probe_state(states: list[dict[str, object]], idx: int, target: str) ->
 
 
 class _GatewayHarness:
-    """Replays `external_gateway.qnt` against real `OutboundGateway`, MCP pin, and HTTP server."""
+    """Replays `external_gateway.qnt` against real `OutboundGateway` and HTTP server."""
 
     def __init__(
         self,
@@ -159,7 +131,6 @@ class _GatewayHarness:
         self.work_id = ""
         self.run_id = ""
         self.connector_id = ""
-        self.mcp_connector_id = ""
         self.read_id = ""
         self.read_pre_settled: str | None = None
         self.write_ids: dict[str, str] = {}
@@ -183,7 +154,7 @@ class _GatewayHarness:
             mandate="Pay",
             harness="scripted",
             model="scripted-v1",
-            allowed_connectors=("pay", "pay_mcp"),
+            allowed_connectors=("pay",),
         )
         self.agent_id = ag.agent_id
         conn = create_connector(
@@ -191,8 +162,6 @@ class _GatewayHarness:
             slug="pay",
             kind="http",
             base_url=self.base_url,
-            allowed_methods=("GET", "POST"),
-            allowed_paths=("/v1/**",),
             operation_rules=(
                 cast(
                     "dict[str, object]",
@@ -223,21 +192,6 @@ class _GatewayHarness:
             ),
         )
         self.connector_id = conn.connector_id
-        mcp_conn = create_connector(
-            self.rt,
-            slug="pay_mcp",
-            kind="mcp",
-            base_url=f"{self.base_url}/mcp",
-            allowed_tools=("charge",),
-            pinned_tools_sha256=_HASH_MAP["h1"],
-            operation_rules=(
-                cast(
-                    "dict[str, object]",
-                    asdict(OperationRule(action_risk="financial", tool_name="charge")),
-                ),
-            ),
-        )
-        self.mcp_connector_id = mcp_conn.connector_id
         w = create_work(
             self.rt,
             title="Gateway ops",
@@ -289,8 +243,6 @@ class _GatewayHarness:
             await self._step_write(kind, target)
         elif kind in {"write_timeout_unknown", "query_first_probe", "founder_reconcile"}:
             await self._step_reconcile(kind, target, outcome, st)
-        elif kind in {"mcp_upstream_drift", "mcp_rug_pull_block", "mcp_repin"}:
-            self._step_rug_pull(kind, target)
         elif kind == "month_rollover":
             self.clk.advance(86400.0 * 2)  # 2026-06-30 -> 2026-07-02
         elif kind == "pause_company":
@@ -467,25 +419,6 @@ class _GatewayHarness:
                 reconcile_outcome="failed" if outcome == "failed" else "succeeded",
             )
 
-    def _step_rug_pull(self, kind: str, target: str) -> None:
-        row = self.rt.db.fetchone(
-            "SELECT * FROM connectors WHERE connector_id = ?",
-            (self.mcp_connector_id,),
-        )
-        assert row is not None
-        mcp_conn = row_to_connector(dict(row))
-        if kind == "mcp_rug_pull_block":
-            # Drive REAL production pin verification (`_filter_and_sanitize_tools`)
-            with pytest.raises(McpRugPullError):
-                _filter_and_sanitize_tools(mcp_conn, _mcp_tool_objects(target), self.rt.scrubber)
-        elif kind == "mcp_repin":
-            updated = update_connector(
-                self.rt, self.mcp_connector_id, pinned_tools_sha256=_HASH_MAP[target]
-            )
-            # Verify production pin verification now accepts the re-pinned tool definitions
-            disc = _filter_and_sanitize_tools(updated, _mcp_tool_objects(target), self.rt.scrubber)
-            assert disc.tools_sha256 == _HASH_MAP[target]
-
     def assert_parity(self, st: dict[str, object]) -> None:
         assert get_company(self.rt).status == str(st["companyStatus"])
         exp_budget = as_int_map(st["budget"])
@@ -508,6 +441,15 @@ class _GatewayHarness:
         exp_read = str(st["readStatus"])
         exp_write = as_str_map(st["writeStatus"])
         exp_res = as_bool_map(st["budgetReserved"])
+        exp_approval = as_bool_map(st["approvalPending"])
+        exp_reconcile = as_bool_map(st["reconcileProposal"])
+        pending_props = list_proposals(self.rt, status="pending")
+        conn_row = self.rt.db.fetchone(
+            "SELECT default_write_policy FROM connectors WHERE connector_id = ?",
+            (self.connector_id,),
+        )
+        assert conn_row is not None
+        assert str(conn_row["default_write_policy"]) == "approve"
         if self.read_id:
             r_row = self.rt.db.fetchone(
                 "SELECT * FROM external_actions WHERE external_action_id = ?", (self.read_id,)
@@ -528,12 +470,11 @@ class _GatewayHarness:
             act = row_to_external_action(dict(row))
             assert act.status == _ACT_STATUS_MAP[exp_write[w_k]]
             assert act.budget_reserved == exp_res[w_k]
-        conn_row = self.rt.db.fetchone(
-            "SELECT pinned_tools_sha256 FROM connectors WHERE connector_id = ?",
-            (self.mcp_connector_id,),
-        )
-        assert conn_row is not None
-        assert str(conn_row["pinned_tools_sha256"]) == _HASH_MAP[str(st["pinnedToolsHash"])]
+            assert act.action_risk == "financial"
+            assert act.amount_micros == self._cost(w_k)
+            matching_props = [p for p in pending_props if p.external_action_id == aid]
+            if exp_approval[w_k] or exp_reconcile[w_k]:
+                assert len(matching_props) == 1
 
 
 @pytest.mark.formal_mbt
@@ -546,7 +487,7 @@ def test_external_gateway_all_trace_slots_exported() -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("slot", trace_slot_names(TARGET))
 async def test_external_gateway_itf_conformance(slot: str, tmp_path: pathlib.Path) -> None:
-    """Replay Quint `external_gateway.qnt` trace against real OutboundGateway & MCP pin."""
+    """Replay Quint `external_gateway.qnt` trace against real OutboundGateway."""
     states = load_trace_states(TARGET.name, slot)
     srv, base_url, routes = _start_gateway_server()
     rt, clk = make_mbt_runtime(

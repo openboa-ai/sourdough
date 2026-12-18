@@ -52,6 +52,7 @@ ProposalStatus = Literal[
 ]
 FulfillmentStatus = Literal["none", "pending", "completed", "failed"]
 ConnectorKind = Literal["http", "mcp"]
+WritePolicy = Literal["allow", "approve"]
 SecretScope = Literal["connector", "llm_provider"]
 SecretStatus = Literal["active", "revoked"]
 ActionRisk = Literal["read", "external_write", "financial"]
@@ -69,7 +70,6 @@ BudgetWindowKind = Literal[
     "company_daily",
     "company_monthly",
     "agent_daily",
-    "connector_window",
 ]
 ActorType = Literal["founder", "agent", "system"]
 PresenceState = Literal["waiting_on_you", "working", "quiet"]
@@ -132,14 +132,6 @@ class ReconcileRule:
     committed_field: str = "status"
     committed_values: tuple[str, ...] = ("committed", "succeeded", "completed")
     failed_values: tuple[str, ...] = ("failed", "rejected", "not_found", "absent")
-
-
-@dataclass(frozen=True, slots=True)
-class RateLimitPolicy:
-    """Per-connector outbound rate limit window."""
-
-    window_seconds: int = 3600
-    max_calls: int = 100
 
 
 @dataclass(frozen=True, slots=True)
@@ -306,20 +298,16 @@ class ProposalRecord:
 
 @dataclass(frozen=True, slots=True)
 class ConnectorRecord:
-    """Registered external HTTP or MCP capability with allowlists and security pins."""
+    """Registered external HTTP or MCP capability with host pins and write/financial policy."""
 
     connector_id: str
     slug: str
     kind: ConnectorKind
     base_url: str
     allowed_hosts: tuple[str, ...]
-    allowed_methods: tuple[str, ...]
-    allowed_paths: tuple[str, ...]
-    allowed_tools: tuple[str, ...]
-    pinned_tools_sha256: str | None
+    default_write_policy: WritePolicy
     operation_rules: tuple[OperationRule, ...]
     reconcile_rules: tuple[ReconcileRule, ...]
-    rate_limit_policy: RateLimitPolicy | None
     secret_id: str | None
     webhook_secret_id: str | None
     auth_injection_json: str | None

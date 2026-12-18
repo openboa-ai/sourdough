@@ -12,6 +12,7 @@ from sourdough.domain.types import (
     SecretScope,
     TriggerKind,
     WorkPriority,
+    WritePolicy,
 )
 
 
@@ -158,13 +159,9 @@ class CreateConnectorRequest(StrictModel):
     kind: ConnectorKind
     base_url: str
     allowed_hosts: list[str] = Field(default_factory=list)
-    allowed_methods: list[str] = Field(default_factory=list)
-    allowed_paths: list[str] = Field(default_factory=list)
-    allowed_tools: list[str] = Field(default_factory=list)
-    pinned_tools_sha256: str | None = None
+    default_write_policy: WritePolicy = "approve"
     operation_rules: list[dict[str, object]] = Field(default_factory=list)
     reconcile_rules: list[dict[str, object]] = Field(default_factory=list)
-    rate_limit_policy: dict[str, object] | None = None
     secret_slug: str | None = None
     webhook_secret_slug: str | None = None
     auth_injection: dict[str, object] | None = None
@@ -174,7 +171,7 @@ class UpdateConnectorRequest(StrictModel):
     """`PATCH /api/v1/connectors/{connector_id}` payload."""
 
     enabled: bool | None = None
-    pinned_tools_sha256: str | None = None
+    default_write_policy: WritePolicy | None = None
 
 
 class IngestSignalRequest(StrictModel):

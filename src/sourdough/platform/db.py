@@ -16,7 +16,7 @@ from sourdough.platform.host_files import write_relpath_nofollow
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
-SCHEMA_VERSION: Final[int] = 2
+SCHEMA_VERSION: Final[int] = 3
 _SCHEMA_PATH: Final[pathlib.Path] = pathlib.Path(__file__).with_name("schema.sql")
 SqlParam = str | int | float | bytes | None
 
@@ -74,78 +74,110 @@ def _extract_legacy_company_git(company_dir: pathlib.Path) -> None:
         write_relpath_nofollow(dst_root, dst_rel, blob.stdout, mode=fm)
 
 
-def _copy_v1_tables_to_v2(conn: sqlite3.Connection, company_dir: pathlib.Path) -> None:
+def _copy_shared_cols(conn: sqlite3.Connection, tbl: str, src_prefix: str, where: str = "") -> None:
+    new_cols = [str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
+    old_cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({src_prefix}{tbl})").fetchall()}
+    cols = ", ".join(c for c in new_cols if c in old_cols)
+    conn.execute(f"INSERT INTO {tbl} ({cols}) SELECT {cols} FROM {src_prefix}{tbl} {where}")
+
+
+def _copy_v1_tables_to_current(conn: sqlite3.Connection, company_dir: pathlib.Path) -> None:
     conn.execute(
         "INSERT INTO workspaces (workspace_id, slug, kind, root_path, default_branch, enabled, "
         "created_at, updated_at) SELECT workspace_id, slug, "
         "CASE WHEN kind = 'attached_git' THEN 'git' ELSE kind END, "
         "CASE WHEN kind = 'company' AND root_path LIKE '%company.git' THEN ? ELSE root_path END, "
-        "default_branch, enabled, created_at, updated_at FROM _v1_workspaces",
+        "default_branch, enabled, created_at, updated_at FROM _old_workspaces",
         (str((company_dir / "company").resolve()),),
-    )
-    bw_where = (
-        "WHERE window_kind IN ('company_daily','company_monthly','agent_daily','connector_window')"
     )
     where_map = {
         "proposals": "WHERE action_kind IN ('external_action', 'decision')",
-        "budget_windows": bw_where,
+        "budget_windows": "WHERE window_kind IN ('company_daily','company_monthly','agent_daily')",
     }
-    for tbl in ("agents", "work", "runs", "proposals", "budget_windows"):
-        new_cols = [str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
-        old_cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info(_v1_{tbl})").fetchall()}
-        cols = ", ".join(c for c in new_cols if c in old_cols)
-        conn.execute(
-            f"INSERT INTO {tbl} ({cols}) SELECT {cols} FROM _v1_{tbl} {where_map.get(tbl, '')}"
-        )
+    for tbl in ("agents", "work", "runs", "proposals", "connectors", "budget_windows"):
+        _copy_shared_cols(conn, tbl, "_old_", where_map.get(tbl, ""))
     conn.execute(
         "UPDATE work SET status = 'cancelled', lease_until = NULL, completed_at = updated_at "
-        "WHERE work_id IN (SELECT work_id FROM _v1_work WHERE mode = 'audit') "
+        "WHERE work_id IN (SELECT work_id FROM _old_work WHERE mode = 'audit') "
         "AND status IN ('open', 'queued', 'running', 'waiting', 'blocked')"
     )
     conn.execute(
         "UPDATE work SET status = 'queued', lease_until = NULL WHERE status = 'blocked' "
-        "AND (work_id IN (SELECT work_id FROM _v1_proposals WHERE action_kind = 'gated_changeset' "
+        "AND (work_id IN (SELECT work_id FROM _old_proposals WHERE action_kind = 'gated_changeset' "
         "AND status = 'pending' AND work_id IS NOT NULL) OR work_id IN (SELECT parent_work_id "
-        "FROM _v1_work WHERE mode = 'audit' AND status IN ('open','queued','running','waiting',"
+        "FROM _old_work WHERE mode = 'audit' AND status IN ('open','queued','running','waiting',"
         "'blocked') AND parent_work_id IS NOT NULL)) AND work_id NOT IN "
         "(SELECT work_id FROM proposals WHERE status = 'pending' AND work_id IS NOT NULL)"
     )
 
 
-def _migrate_v1_to_v2(conn: sqlite3.Connection, company_dir: pathlib.Path, sql: str) -> None:
+def _assert_migration_fks_ok(conn: sqlite3.Connection, from_version: int) -> None:
+    if fk_errors := conn.execute("PRAGMA foreign_key_check").fetchall():
+        raise InvariantError(
+            "migration_fk_violation",
+            f"v{from_version}->v{SCHEMA_VERSION} FK: {fk_errors[:5]}",
+        )
+
+
+def _migrate_to_current(
+    conn: sqlite3.Connection, company_dir: pathlib.Path, sql: str, *, from_version: int
+) -> None:
     stmts = _split_sql_statements(sql)
     table_stmts = [s for s in stmts if s.lstrip().upper().startswith("CREATE TABLE")]
     other_stmts = [s for s in stmts if not s.lstrip().upper().startswith("CREATE TABLE")]
-    rebuild = ("workspaces", "agents", "work", "runs", "proposals", "budget_windows")
-    _extract_legacy_company_git(company_dir)
+    if from_version == 1:
+        rebuild: tuple[str, ...] = (
+            "workspaces",
+            "agents",
+            "work",
+            "runs",
+            "proposals",
+            "connectors",
+            "budget_windows",
+        )
+        _extract_legacy_company_git(company_dir)
+    else:
+        rebuild = ("connectors", "budget_windows")
     for pragma in ("foreign_keys = OFF", "legacy_alter_table = ON"):
         conn.execute(f"PRAGMA {pragma}")
     try:
         conn.execute("BEGIN IMMEDIATE")
         try:
+            pre_ops = (
+                ("DROP TABLE IF EXISTS changesets", "DROP TABLE IF EXISTS findings")
+                if from_version == 1
+                else ()
+            )
             for q in (
-                "DROP TABLE IF EXISTS changesets",
-                "DROP TABLE IF EXISTS findings",
-                *(f"ALTER TABLE {t} RENAME TO _v1_{t}" for t in rebuild),
+                *pre_ops,
+                *(f"ALTER TABLE {t} RENAME TO _old_{t}" for t in rebuild),
                 *table_stmts,
             ):
                 conn.execute(q)
-            _copy_v1_tables_to_v2(conn, company_dir)
+            if from_version == 1:
+                _copy_v1_tables_to_current(conn, company_dir)
+            else:
+                _copy_shared_cols(conn, "connectors", "_old_")
+                _copy_shared_cols(
+                    conn,
+                    "budget_windows",
+                    "_old_",
+                    "WHERE window_kind IN ('company_daily','company_monthly','agent_daily')",
+                )
             for q in (
-                *(f"DROP TABLE _v1_{t}" for t in reversed(rebuild)),
+                *(f"DROP TABLE _old_{t}" for t in reversed(rebuild)),
                 *other_stmts,
-                f"PRAGMA user_version = {SCHEMA_VERSION}",
-                "COMMIT",
             ):
                 conn.execute(q)
+            _assert_migration_fks_ok(conn, from_version)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            conn.execute("COMMIT")
         except BaseException:
             conn.execute("ROLLBACK")
             raise
     finally:
         for pragma in ("legacy_alter_table = OFF", "foreign_keys = ON"):
             conn.execute(f"PRAGMA {pragma}")
-    if fk_errors := conn.execute("PRAGMA foreign_key_check").fetchall():
-        raise InvariantError("migration_fk_violation", f"v1->v2 FK violations: {fk_errors[:5]}")
 
 
 class WriteTransaction:
@@ -251,8 +283,8 @@ class CompanyDatabase:
                 f"Database user_version={version} is newer than supported {SCHEMA_VERSION}.",
             )
         sql = _SCHEMA_PATH.read_text(encoding="utf-8")
-        if version == 1:
-            _migrate_v1_to_v2(self._writer, self._company_dir, sql)
+        if version in {1, 2}:
+            _migrate_to_current(self._writer, self._company_dir, sql, from_version=version)
         else:
             self._writer.executescript(sql)
             if version == 0:

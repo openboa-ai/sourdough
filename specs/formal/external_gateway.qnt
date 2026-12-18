@@ -1,7 +1,6 @@
 // Single-source Quint formal protocol model for Sourdough's Upgraded External Gateway:
 // Read vs ExternalWrite/Financial separation (read timeouts retry cleanly without founder deadlock),
 // Query-First deterministic reconciliation before founder Proposal, cross-month budget conservation,
-// MCP tool-definition hash pinning (rug-pull fail-closed + critical Finding + re-pin recovery),
 // circuit breaker on UNKNOWN writes, 0ms Company Pause, and crash recovery.
 module external_gateway {
   type ActionStatus =
@@ -25,11 +24,6 @@ module external_gateway {
     inflightRead: bool,
     inflightWrites: Set[str],
     upstreamDone: str -> UpstreamTruth,
-    pinnedToolsHash: str,
-    upstreamToolsHash: str,
-    approvedHashes: Set[str],
-    dispatchedToolsHash: str -> str,
-    rugPullFindingOpen: bool,
     tripped: Set[str],
     obs: Set[str],
     lastOp: { kind: str, target: str, outcome: str },
@@ -64,11 +58,6 @@ module external_gateway {
       inflightRead: false,
       inflightWrites: Set(),
       upstreamDone: Map("w1" -> UNone, "w2" -> UNone),
-      pinnedToolsHash: "h1",
-      upstreamToolsHash: "h1",
-      approvedHashes: Set("h1"),
-      dispatchedToolsHash: Map("w1" -> "none", "w2" -> "none"),
-      rugPullFindingOpen: false,
       tripped: Set(),
       obs: Set(),
       lastOp: { kind: "init", target: "", outcome: "" },
@@ -77,7 +66,6 @@ module external_gateway {
 
   action startRead: bool = all {
     st.companyStatus == "active",
-    st.upstreamToolsHash == st.pinnedToolsHash,
     st.readStatus == SNone or st.readStatus == SFailed,
     st.readAttempts < 2,
     not(st.inflightRead),
@@ -106,7 +94,6 @@ module external_gateway {
 
   action submitWriteAuto(w: str): bool = all {
     st.companyStatus == "active",
-    st.upstreamToolsHash == st.pinnedToolsHash,
     st.writeStatus.get(w) == SNone,
     not(hasUnknownWrite(st.writeStatus)),
     costOf(w) <= AUTO_APPROVE_CAP,
@@ -117,7 +104,6 @@ module external_gateway {
       budgetReserved: st.budgetReserved.set(w, true),
       writeWindow: st.writeWindow.set(w, st.currentMonth),
       budget: st.budget.set(st.currentMonth, st.budget.get(st.currentMonth) + costOf(w)),
-      dispatchedToolsHash: st.dispatchedToolsHash.set(w, st.upstreamToolsHash),
       inflightWrites: st.inflightWrites.union(Set(w)),
       lastOp: { kind: "write_auto", target: w, outcome: "" },
     },
@@ -125,7 +111,6 @@ module external_gateway {
 
   action submitWriteHeld(w: str): bool = all {
     st.companyStatus == "active",
-    st.upstreamToolsHash == st.pinnedToolsHash,
     st.writeStatus.get(w) == SNone,
     not(hasUnknownWrite(st.writeStatus)),
     costOf(w) > AUTO_APPROVE_CAP or st.budget.get(st.currentMonth) + costOf(w) > MONTHLY_CAP,
@@ -139,7 +124,6 @@ module external_gateway {
 
   action approveHeldWrite(w: str): bool = all {
     st.companyStatus == "active",
-    st.upstreamToolsHash == st.pinnedToolsHash,
     st.writeStatus.get(w) == SHeld,
     st.approvalPending.get(w),
     not(hasUnknownWrite(st.writeStatus)),
@@ -150,43 +134,8 @@ module external_gateway {
       budgetReserved: st.budgetReserved.set(w, true),
       writeWindow: st.writeWindow.set(w, st.currentMonth),
       budget: st.budget.set(st.currentMonth, st.budget.get(st.currentMonth) + costOf(w)),
-      dispatchedToolsHash: st.dispatchedToolsHash.set(w, st.upstreamToolsHash),
       inflightWrites: st.inflightWrites.union(Set(w)),
       lastOp: { kind: "approve_write", target: w, outcome: "" },
-    },
-  }
-
-  // Upstream MCP server silently mutates tool schemas/descriptions (rug pull)
-  action upstreamRugPullTools: bool = all {
-    st.upstreamToolsHash == "h1",
-    st' = { ...st, upstreamToolsHash: "h2",
-            lastOp: { kind: "mcp_upstream_drift", target: "h2", outcome: "unpinned" } },
-  }
-
-  // Gateway verifies pinned_tools_sha256 before dispatch: drift fails closed + critical Finding
-  action blockRugPullMcpCall: bool = all {
-    st.companyStatus == "active",
-    st.upstreamToolsHash != st.pinnedToolsHash,
-    not(st.rugPullFindingOpen),
-    st' = {
-      ...st,
-      rugPullFindingOpen: true,
-      obs: st.obs.union(Set("mcp_rug_pull_blocked")),
-      lastOp: { kind: "mcp_rug_pull_block", target: st.upstreamToolsHash, outcome: "blocked" },
-    },
-  }
-
-  // Founder inspects drift Finding and explicitly re-pins new MCP tool definition hash
-  action founderRePinToolsHash: bool = all {
-    st.rugPullFindingOpen,
-    st.upstreamToolsHash != st.pinnedToolsHash,
-    st' = {
-      ...st,
-      pinnedToolsHash: st.upstreamToolsHash,
-      approvedHashes: st.approvedHashes.union(Set(st.upstreamToolsHash)),
-      rugPullFindingOpen: false,
-      obs: st.obs.union(Set("mcp_repin_recovered")),
-      lastOp: { kind: "mcp_repin", target: st.upstreamToolsHash, outcome: "pinned" },
     },
   }
 
@@ -320,9 +269,6 @@ module external_gateway {
     { nondet w = oneOf(WRITES); writeTimeoutUnknown(w) },
     { nondet w = oneOf(WRITES); queryFirstReconcileProbe(w) },
     { nondet w = oneOf(WRITES); founderReconcileWrite(w) },
-    upstreamRugPullTools,
-    blockRugPullMcpCall,
-    founderRePinToolsHash,
     monthRollover,
     pauseCompany,
     resumeCompany,
@@ -364,24 +310,6 @@ module external_gateway {
     },
   }
 
-  action mutantAcceptUnpinnedRugPullToolStep = any {
-    upstreamRugPullTools,
-    all {
-      st.companyStatus == "active",
-      st.upstreamToolsHash != st.pinnedToolsHash,
-      st.writeStatus.get("w1") == SNone,
-      st' = {
-        ...st,
-        writeStatus: st.writeStatus.set("w1", SExecuting),
-        budgetReserved: st.budgetReserved.set("w1", true),
-        writeWindow: st.writeWindow.set("w1", st.currentMonth),
-        budget: st.budget.set(st.currentMonth, st.budget.get(st.currentMonth) + costOf("w1")),
-        dispatchedToolsHash: st.dispatchedToolsHash.set("w1", st.upstreamToolsHash),
-        inflightWrites: st.inflightWrites.union(Set("w1")),
-      },
-    },
-  }
-
   // ---- Non-Negotiable Safety Invariants ----
   val allInvariants: bool = all {
     st.readStatus != SUnknown,
@@ -391,8 +319,6 @@ module external_gateway {
     WRITES.forall(w => st.upstreamDone.get(w) == UCommitted implies st.budgetReserved.get(w)),
     WRITES.forall(w => st.upstreamDone.get(w) != UNone implies st.writeStatus.get(w) != SExecuting),
     WRITES.forall(w => st.reconcileProposal.get(w) implies (st.writeStatus.get(w) == SUnknown and st.probeState.get(w) == PInconclusive)),
-    WRITES.forall(w => st.dispatchedToolsHash.get(w) == "none" or st.approvedHashes.contains(st.dispatchedToolsHash.get(w))),
-    st.rugPullFindingOpen implies (st.upstreamToolsHash != st.pinnedToolsHash),
     st.companyStatus == "paused" implies (not(st.inflightRead) and st.inflightWrites.size() == 0),
     WRITES.forall(w => (st.writeStatus.get(w) == SExecuting) == st.inflightWrites.contains(w)),
     (st.readStatus == SExecuting) == st.inflightRead,
@@ -406,6 +332,4 @@ module external_gateway {
   val reachedPauseInterruptedWriteToUnknown: bool = st.obs.contains("pause_write_unknown")
   val reachedCrashRecoveredWriteToUnknown: bool = st.obs.contains("crash_write_unknown")
   val reachedIdempotentWriteRetry: bool = st.obs.contains("idempotent_write_retry")
-  val reachedMcpRugPullBlocked: bool = st.obs.contains("mcp_rug_pull_blocked")
-  val reachedMcpRePinRecovered: bool = st.obs.contains("mcp_repin_recovered")
 }
