@@ -224,6 +224,11 @@ def _extract_usage_and_model(payload: object) -> tuple[TokenUsage, str | None]:
     return _merge_usage(merged, direct), found_model
 
 
+_TERMINAL_SSE_TYPES: Final[frozenset[str]] = frozenset(
+    {"message_stop", "response.completed", "response.incomplete"}
+)
+
+
 class _StreamUsageTap:
     """Passive zero-buffering Stream-Tee extracting authoritative usage & model in flight."""
 
@@ -234,6 +239,7 @@ class _StreamUsageTap:
         self._json_overflow = False
         self.usage = TokenUsage()
         self.model: str | None = None
+        self.saw_terminal_event = False
 
     def feed(self, chunk: bytes) -> None:
         if not chunk:
@@ -265,12 +271,17 @@ class _StreamUsageTap:
         if not line.startswith("data:"):
             return
         data_str = line[5:].strip()
-        if not data_str or data_str == "[DONE]":
+        if not data_str:
+            return
+        if data_str == "[DONE]":
+            self.saw_terminal_event = True
             return
         try:
             frame = json.loads(data_str)
         except json.JSONDecodeError:
             return
+        if isinstance(frame, dict) and frame.get("type") in _TERMINAL_SSE_TYPES:
+            self.saw_terminal_event = True
         u, m = _extract_usage_and_model(frame)
         self.usage = _merge_usage(self.usage, u)
         if m:
@@ -538,10 +549,11 @@ class LlmBudgetProxy:
         model_for_pricing: str,
         status_code: int,
         is_token_count: bool,
+        incomplete_stream: bool = False,
     ) -> tuple[TokenUsage, int | None, CostBasis]:
         if is_token_count:
             return TokenUsage(), 0, "exact_proxy"
-        if not has_usage and 200 <= status_code < 300:
+        if (incomplete_stream or not has_usage) and 200 <= status_code < 300:
             cost_micros: int | None = None
             basis: CostBasis = "unpriced_tokens"
         elif not has_usage:
@@ -683,10 +695,12 @@ class LlmBudgetProxy:
                 await close_once()
                 return
             settled_done = False
+            stream_completed = False
             try:
                 async for chunk in resp.aiter_bytes():
                     tap.feed(chunk)
                     yield chunk
+                stream_completed = True
             except httpx.HTTPError as exc:
                 msg = self._scrubber.scrub_text(f"LLM stream failure: {exc}")
                 if raise_on_stream_error:
@@ -703,6 +717,7 @@ class LlmBudgetProxy:
                         model_for_pricing=resp_model or req_model or grant.model,
                         status_code=status_code,
                         is_token_count=is_token_count,
+                        incomplete_stream=not (stream_completed or tap.saw_terminal_event),
                     )
                     if on_settled is not None:
                         on_settled(*settled)

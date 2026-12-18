@@ -4179,7 +4179,9 @@ async def test_graceful_post_settlement_drain_and_live_mcp_discovery_cache(
             # Stalled run exceeding settlement_grace_seconds is force-killed cleanly
             async def _hang_script(_spec: WorkerRunSpec) -> WorkerRunResult:
                 await asyncio.sleep(30.0)
-                return WorkerRunResult(exit_code=0, usage=TokenUsage(), cost_micros=0)
+                return WorkerRunResult(
+                    exit_code=0, usage=TokenUsage(), cost_micros=0, cost_basis="exact_proxy"
+                )
 
             rt.llm_proxy.register_run(
                 RegisteredProxyGrant(

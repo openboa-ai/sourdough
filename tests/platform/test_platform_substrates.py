@@ -921,7 +921,8 @@ async def test_streaming_llm_proxy_zero_mutation_sse_count_tokens_and_0ms_cancel
         leaked = [c async for c in raced.body_iter]
         assert leaked == []
 
-        # 2d) `flush_run_streams()` settles tapped SSE usage even before TCP EOF
+        # 2d) Interrupted stream before terminal usage preserves raw tokens as uncertain
+        #     (never exact_proxy), while `[DONE]` flushed before TCP EOF settles cleanly.
         proxy.register_run(
             RegisteredProxyGrant(
                 token="flush-tok",
@@ -950,15 +951,15 @@ async def test_streaming_llm_proxy_zero_mutation_sse_count_tokens_and_0ms_cancel
 
         reader_task = asyncio.create_task(_read_until_block())
         await asyncio.wait_for(got_first.wait(), timeout=2.0)
-        # Even if `revoke_run` fires before `flush_run_streams`, tapped usage MUST settle!
+        # Revoked before terminal SSE event -> preserves raw tokens, marks uncertain (cost=None)!
         proxy.revoke_run("run_flush_1")
         await proxy.flush_run_streams("run_flush_1")
         with contextlib.suppress(asyncio.CancelledError):
             await reader_task
-        f_usage, f_spent, _ = proxy.get_run_telemetry("run_flush_1")
+        f_usage, f_spent, f_unpriced = proxy.get_run_telemetry("run_flush_1")
         assert f_usage.input_tokens == 400
-        assert f_spent is not None
-        assert f_spent > 0
+        assert f_spent is None
+        assert f_unpriced is True
         chunk2_gate.set()
 
         # Re-register stream-tok (drain consumed its slot above) for cancellation check below
