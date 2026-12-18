@@ -12,9 +12,9 @@ from typing import TYPE_CHECKING, Final
 from sourdough.domain.errors import ConflictError, InvariantError
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
-SCHEMA_VERSION: Final[int] = 5
+SCHEMA_VERSION: Final[int] = 6
 _SCHEMA_PATH: Final[pathlib.Path] = pathlib.Path(__file__).with_name("schema.sql")
 SqlParam = str | int | float | bytes | None
 
@@ -25,6 +25,17 @@ class WriteTransaction:
     def __init__(self, conn: sqlite3.Connection) -> None:
         """Bind to an open SQLite writer connection inside `BEGIN IMMEDIATE`."""
         self._conn = conn
+        self._after_commit: list[Callable[[], object]] = []
+
+    def after_commit(self, callback: Callable[[], object]) -> None:
+        """Schedule a fast in-memory hook to run immediately after `COMMIT` under `_write_lock`."""
+        self._after_commit.append(callback)
+
+    def drain_after_commit(self) -> tuple[Callable[[], object], ...]:
+        """Return and clear registered post-commit hooks in FIFO order."""
+        hooks = tuple(self._after_commit)
+        self._after_commit.clear()
+        return hooks
 
     def execute(self, sql: str, params: Sequence[SqlParam] = ()) -> sqlite3.Cursor:
         """Execute one parameterized mutating or query SQL statement."""
@@ -174,6 +185,21 @@ class CompanyDatabase:
                 raise
             else:
                 self._writer.execute("COMMIT")
+                for hook in tx.drain_after_commit():
+                    hook()
+
+    @contextlib.contextmanager
+    def serialized_read(self) -> Iterator[ReadSnapshot]:
+        """Read latest committed state strictly serialized with `write_tx()` commits and hooks."""
+        with self._write_lock:
+            if self._closed or self._writer is None:
+                raise InvariantError("db_closed", "CompanyDatabase is closed.")
+            if self._writer.in_transaction:
+                raise InvariantError(
+                    "nested_serialized_read",
+                    "serialized_read() cannot be nested inside an active write_tx().",
+                )
+            yield ReadSnapshot(self._writer)
 
     @contextlib.contextmanager
     def read(self) -> Iterator[ReadSnapshot]:

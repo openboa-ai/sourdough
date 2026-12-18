@@ -355,6 +355,7 @@ class HarnessWorker:
             all_ephemeral = (
                 *inv.ephemeral_secrets,
                 *((spec.mcp_token,) if spec.mcp_token else ()),
+                *((spec.web_proxy_token,) if spec.web_proxy_token else ()),
             )
             for idx, secret_val in enumerate(all_ephemeral):
                 sec_key = f"ephemeral:{spec.run_id}:{idx}"
@@ -388,6 +389,8 @@ class HarnessWorker:
                     extra_ro_mounts=extra_ro,
                     extra_rw_mounts=extra_rw,
                     agent_home_dir=spec.agent_home_dir,
+                    web_proxy_url=spec.web_proxy_url,
+                    no_proxy=spec.no_proxy,
                 )
             )
             with self._lock:

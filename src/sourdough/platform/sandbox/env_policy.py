@@ -106,6 +106,24 @@ def validate_extra_env(
     return out
 
 
+def build_proxy_env_vars(web_proxy_url: str | None, no_proxy: str | None) -> dict[str, str]:
+    """Validate and expand server-owned proxy env vars (`HTTP_PROXY`/`HTTPS_PROXY`/`NO_PROXY`)."""
+    if not web_proxy_url:
+        return {}
+    if any(ch in web_proxy_url for ch in ("\r", "\n", "\x00")):
+        raise ValidationError("invalid_proxy_url", "Proxy URL contains control chars.")
+    out: dict[str, str] = dict.fromkeys(
+        ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"),
+        web_proxy_url,
+    )
+    if no_proxy:
+        if any(ch in no_proxy for ch in ("\r", "\n", "\x00")):
+            raise ValidationError("invalid_no_proxy", "NO_PROXY contains control chars.")
+        out["NO_PROXY"] = no_proxy
+        out["no_proxy"] = no_proxy
+    return out
+
+
 def build_clean_host_env(extra: Mapping[str, str] | None = None) -> dict[str, str]:
     """Build minimal safe host environment preserving PATH/locale without secrets."""
     base = {k: os.environ[k] for k in SAFE_BASE_ENV_KEYS if k in os.environ}

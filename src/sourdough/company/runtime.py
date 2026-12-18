@@ -55,6 +55,7 @@ from sourdough.domain.types import (
     WorkUpdate,
     WritePolicy,
 )
+from sourdough.platform.egress.web_proxy import WebEgressProxy
 from sourdough.platform.host_files import rmtree_nofollow_force
 
 if TYPE_CHECKING:
@@ -165,6 +166,8 @@ class CompanyRuntime:
         llm_proxy: LlmBudgetProxy,
         ssrf_policy: SsrfPolicy,
         events: EventBroker,
+        web_proxy: WebEgressProxy | None = None,
+        web_proxy_url: str | None = None,
         worker_plane_url: str = "http://127.0.0.1:4311",
         internal_network: str = "none",
         is_production: bool = False,
@@ -179,6 +182,10 @@ class CompanyRuntime:
         self.sandbox = sandbox
         self.worker = worker
         self.llm_proxy = llm_proxy
+        self.web_proxy = (
+            web_proxy if web_proxy is not None else WebEgressProxy(ssrf_policy=ssrf_policy)
+        )
+        self.web_proxy_url = web_proxy_url
         self.ssrf_policy = ssrf_policy
         self.events = events
         self.worker_plane_url = worker_plane_url
@@ -256,8 +263,9 @@ class CompanyRuntime:
                 self._mcp_tool_cache.pop(connector_id, None)
 
     def schedule_run_termination(self, run_id: str) -> None:
-        """Revoke MCP at `0ms` and allow a bounded single-turn drain before force-kill."""
+        """Revoke MCP + web proxy at `0ms` and allow a bounded single-turn drain before kill."""
         self.mcp_tokens.revoke_run(run_id)
+        self.web_proxy.revoke_run(run_id)
         if not self.worker.is_run_active(run_id):
             self.llm_proxy.revoke_run(run_id)
             return
@@ -441,6 +449,8 @@ def row_to_agent(row: Mapping[str, object]) -> AgentRecord:
     allowed_conn = (
         tuple(str(x) for x in json.loads(str(raw_conn))) if raw_conn is not None else None
     )
+    raw_web = row.get("allowed_web_domains_json") or "[]"
+    allowed_web = tuple(str(x) for x in json.loads(str(raw_web)))
     return AgentRecord(
         agent_id=str(row["agent_id"]),
         slug=str(row["slug"]),
@@ -450,6 +460,7 @@ def row_to_agent(row: Mapping[str, object]) -> AgentRecord:
         harness_options=opts,
         model=str(row["model"]),
         allowed_connectors=allowed_conn,
+        allowed_web_domains=allowed_web,
         daily_budget_micros=int(cast("int", row["daily_budget_micros"])),
         max_concurrent_runs=int(cast("int", row["max_concurrent_runs"])),
         status=cast("AgentStatus", str(row["status"])),

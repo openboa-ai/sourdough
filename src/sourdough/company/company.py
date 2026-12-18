@@ -21,7 +21,11 @@ from sourdough.company.runtime import (
 from sourdough.company.work import wake_dependent_works_tx
 from sourdough.domain.errors import ConflictError, InvariantError, NotFoundError, ValidationError
 from sourdough.domain.ids import new_id
-from sourdough.domain.policy import validate_harness_slug, validate_slug
+from sourdough.domain.policy import (
+    normalize_allowed_web_domains,
+    validate_harness_slug,
+    validate_slug,
+)
 from sourdough.domain.types import (
     AgentRecord,
     AgentStatus,
@@ -157,12 +161,14 @@ def create_agent(
     model: str,
     harness_options: Mapping[str, object] | None = None,
     allowed_connectors: Sequence[str] | None = None,
+    allowed_web_domains: Sequence[str] = (),
     daily_budget_micros: int = 10_000_000,
     max_concurrent_runs: int = 2,
 ) -> AgentRecord:
     """Register a persistent living `Agent` with open `harness` validation."""
     clean_slug = validate_slug(slug, label="agent_slug")
     clean_harness = validate_harness_slug(harness)
+    clean_domains = normalize_allowed_web_domains(allowed_web_domains)
     if not name.strip() or not model.strip():
         raise ValidationError("invalid_agent", "Agent name and model cannot be blank.")
     if daily_budget_micros < 0 or max_concurrent_runs < 1:
@@ -177,9 +183,9 @@ def create_agent(
             """
             INSERT INTO agents (
               agent_id, slug, name, mandate, harness, harness_options_json, model,
-              allowed_connectors_json, daily_budget_micros,
+              allowed_connectors_json, allowed_web_domains_json, daily_budget_micros,
               max_concurrent_runs, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', ?, ?)
             """,
             (
                 aid,
@@ -190,6 +196,7 @@ def create_agent(
                 json.dumps(dict(harness_options or {}), sort_keys=True),
                 model.strip(),
                 json.dumps(list(allowed_connectors)) if allowed_connectors is not None else None,
+                json.dumps(list(clean_domains)),
                 daily_budget_micros,
                 max_concurrent_runs,
                 now,
@@ -204,7 +211,12 @@ def create_agent(
             event_type="agent.created",
             resource_type="agent",
             resource_id=aid,
-            detail={"slug": clean_slug, "harness": clean_harness, "model": model.strip()},
+            detail={
+                "slug": clean_slug,
+                "harness": clean_harness,
+                "model": model.strip(),
+                "allowed_web_domains": list(clean_domains),
+            },
         )
         row = tx.fetchone("SELECT * FROM agents WHERE agent_id = ?", (aid,))
     if row is None:
@@ -305,11 +317,17 @@ def update_agent(
     *,
     status: AgentStatus | None = None,
     mandate: str | None = None,
+    allowed_web_domains: Sequence[str] | None = None,
     daily_budget_micros: int | None = None,
     max_concurrent_runs: int | None = None,
 ) -> AgentRecord:
     """Update agent config or retire an agent (disabling triggers and freezing memory)."""
     now = rt.now_iso()
+    clean_domains = (
+        normalize_allowed_web_domains(allowed_web_domains)
+        if allowed_web_domains is not None
+        else None
+    )
     first_batch: tuple[str, ...] = ()
     with rt.db.write_tx() as tx:
         row = tx.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
@@ -318,17 +336,37 @@ def update_agent(
         cur = row_to_agent(dict(row))
         new_status = cur.status if status is None else status
         new_mandate = cur.mandate if mandate is None else mandate
+        new_domains = cur.allowed_web_domains if clean_domains is None else clean_domains
         new_budget = cur.daily_budget_micros if daily_budget_micros is None else daily_budget_micros
         new_conc = cur.max_concurrent_runs if max_concurrent_runs is None else max_concurrent_runs
         tx.execute(
             """
             UPDATE agents
-            SET status = ?, mandate = ?, daily_budget_micros = ?,
-                max_concurrent_runs = ?, updated_at = ?
+            SET status = ?, mandate = ?, allowed_web_domains_json = ?,
+                daily_budget_micros = ?, max_concurrent_runs = ?, updated_at = ?
             WHERE agent_id = ?
             """,
-            (new_status, new_mandate, new_budget, new_conc, now, agent_id),
+            (
+                new_status,
+                new_mandate,
+                json.dumps(list(new_domains)),
+                new_budget,
+                new_conc,
+                now,
+                agent_id,
+            ),
         )
+        if new_status != cur.status or new_domains != cur.allowed_web_domains:
+            active_now = new_status == "active"
+
+            def _sync_web_policy() -> None:
+                rt.web_proxy.sync_agent_policy(
+                    agent_id,
+                    active=active_now,
+                    allowed_domains=new_domains,
+                )
+
+            tx.after_commit(_sync_web_policy)
         if new_mandate != cur.mandate:
             tx.execute(
                 """
@@ -356,7 +394,7 @@ def update_agent(
             event_type="agent.retired" if new_status == "retired" else "agent.updated",
             resource_type="agent",
             resource_id=agent_id,
-            detail={"status": new_status},
+            detail={"status": new_status, "allowed_web_domains": list(new_domains)},
         )
         updated = tx.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
     if new_status == "retired" and len(first_batch) == _RETIRE_CANCEL_BATCH_LIMIT:
@@ -389,6 +427,7 @@ async def pause_company(rt: CompanyRuntime, *, reason: str = "Founder pause") ->
     # 0ms revocation & immediate kill BEFORE waiting for any in-flight pause-serialized work
     rt.mcp_tokens.revoke_all()
     rt.llm_proxy.revoke_all()
+    rt.web_proxy.revoke_all()
     await rt.worker.kill_all()
 
     async with rt.workspace_git_lock:
@@ -447,10 +486,12 @@ async def pause_company(rt: CompanyRuntime, *, reason: str = "Founder pause") ->
                 detail={"reason": clean_reason},
             )
             row = tx.fetchone("SELECT * FROM company WHERE singleton_slot = 1")
+            tx.after_commit(rt.web_proxy.revoke_all)
 
         # Re-revoke & kill inside lock to catch any run launched in the pre-lock window
         rt.mcp_tokens.revoke_all()
         rt.llm_proxy.revoke_all()
+        rt.web_proxy.revoke_all()
         await rt.worker.kill_all()
 
     if row is None:

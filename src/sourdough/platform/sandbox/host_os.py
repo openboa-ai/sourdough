@@ -14,6 +14,7 @@ from sourdough.platform.host_files import assert_safe_sandbox_path
 from sourdough.platform.sandbox.env_policy import (
     SubprocessSandboxProcess,
     build_clean_host_env,
+    build_proxy_env_vars,
     clean_argv,
     exec_bounded_command,
 )
@@ -245,6 +246,7 @@ class HostOsSandboxProvider:
         host_env.setdefault("TMPDIR", "/tmp")
         if spec.agent_home_dir is not None and "HOME" not in host_env:
             host_env["HOME"] = str(spec.agent_home_dir.resolve())
+        host_env.update(build_proxy_env_vars(spec.web_proxy_url, spec.no_proxy))
         proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(spec.work_dir.resolve()),

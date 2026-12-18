@@ -17,6 +17,7 @@ from sourdough.platform.host_files import assert_safe_sandbox_path, assert_worke
 from sourdough.platform.sandbox.env_policy import (
     SubprocessSandboxProcess,
     build_docker_client_env,
+    build_proxy_env_vars,
     clean_argv,
     exec_bounded_command,
     parse_numeric_uid_gid,
@@ -228,8 +229,12 @@ class OciSandboxProvider:
                 if hp.is_dir():
                     prepare_tree_nofollow(hp, uid=uid, gid=gid, writable=is_rw)
 
-    def _write_server_env_file(self, *, has_agent_home: bool) -> pathlib.Path | None:
-        server_env: dict[str, str] = {"HOME": "/home/agent"} if has_agent_home else {}
+    def _write_server_env_file(
+        self, *, has_agent_home: bool, web_proxy_url: str | None, no_proxy: str | None
+    ) -> pathlib.Path | None:
+        server_env = build_proxy_env_vars(web_proxy_url, no_proxy)
+        if has_agent_home:
+            server_env["HOME"] = "/home/agent"
         if not server_env:
             return None
         tmp_dir: str | None = None
@@ -277,7 +282,11 @@ class OciSandboxProvider:
         )
         cname = f"sd-wrk-{spec.run_id[-12:]}"
         env_map = dict(spec.env)
-        env_file_path = self._write_server_env_file(has_agent_home=agent_home_mount is not None)
+        env_file_path = self._write_server_env_file(
+            has_agent_home=agent_home_mount is not None,
+            web_proxy_url=spec.web_proxy_url,
+            no_proxy=spec.no_proxy,
+        )
 
         def _cleanup_env_file() -> None:
             if env_file_path is not None:

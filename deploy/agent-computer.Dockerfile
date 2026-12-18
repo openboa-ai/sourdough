@@ -39,6 +39,9 @@ RUN ln -sf /usr/local/lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && mkdir -p /opt/ms-playwright \
     && playwright install --with-deps chromium \
     && chmod -R a+rX /opt/ms-playwright \
+    && mkdir -p /etc/chromium/policies/managed /etc/opt/chrome/policies/managed \
+    && printf '{"EncryptedClientHelloEnabled":false}\n' > /etc/chromium/policies/managed/sourdough-egress.json \
+    && cp /etc/chromium/policies/managed/sourdough-egress.json /etc/opt/chrome/policies/managed/sourdough-egress.json \
     && rm -rf /var/lib/apt/lists/* /tmp/.npm /root/.cache /var/lib/xkb \
     && ln -s /tmp /var/lib/xkb \
     && useradd --create-home --home-dir /home/agent --shell /bin/sh --uid 65532 sandbox \

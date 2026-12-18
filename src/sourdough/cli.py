@@ -99,6 +99,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ag_add.add_argument("--model", required=True)
     p_ag_add.add_argument("--harness-option", action="append", default=[])
     p_ag_add.add_argument("--allow-connector", action="append", default=None)
+    p_ag_add.add_argument("--allow-web-domain", action="append", default=[])
     p_ag_add.add_argument("--daily-budget-micros", type=int, default=10_000_000)
     p_ag_add.add_argument("--max-concurrent-runs", type=int, default=2)
 
@@ -231,6 +232,7 @@ def _dispatch_ops(ns: argparse.Namespace, base_url: str, token: str) -> object:
                 "model": ns.model,
                 "harness_options": _parse_kv_options(ns.harness_option),
                 "allowed_connectors": ns.allow_connector,
+                "allowed_web_domains": ns.allow_web_domain,
                 "daily_budget_micros": ns.daily_budget_micros,
                 "max_concurrent_runs": ns.max_concurrent_runs,
             },

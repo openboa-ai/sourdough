@@ -25,6 +25,7 @@ CREATE TABLE IF NOT EXISTS agents (
     harness_options_json TEXT NOT NULL DEFAULT '{}',
     model TEXT NOT NULL CHECK (length(trim(model)) > 0),
     allowed_connectors_json TEXT,
+    allowed_web_domains_json TEXT NOT NULL DEFAULT '[]',
     daily_budget_micros INTEGER NOT NULL CHECK (daily_budget_micros >= 0),
     max_concurrent_runs INTEGER NOT NULL CHECK (max_concurrent_runs >= 1),
     status TEXT NOT NULL CHECK (status IN ('active', 'paused', 'retired')),
