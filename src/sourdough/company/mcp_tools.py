@@ -259,6 +259,36 @@ def _query_work_external_actions(
     }
 
 
+def _serialize_parent_work_for_audit(
+    rt: CompanyRuntime, parent_work_id: str
+) -> dict[str, object] | None:
+    p_row = rt.db.fetchone("SELECT * FROM work WHERE work_id = ?", (parent_work_id,))
+    if p_row is None:
+        return None
+    parent = row_to_work(dict(p_row))
+    return {
+        "work_id": parent.work_id,
+        "title": rt.scrubber.scrub_text(parent.title),
+        "instructions": rt.scrubber.scrub_text(parent.instructions),
+        "latest_update_seq": parent.latest_update_seq,
+        "updates": [
+            {
+                "seq": u.seq,
+                "occurred_at": u.occurred_at,
+                "actor_type": u.actor_type,
+                "actor_id": u.actor_id,
+                "kind": u.kind,
+                "note": (
+                    _fence_untrusted_external_data(rt, u.note)
+                    if u.kind == "external_signal"
+                    else rt.scrubber.scrub_text(u.note)
+                ),
+            }
+            for u in parent.updates
+        ],
+    }
+
+
 def _company_state_snapshot(
     rt: CompanyRuntime,
     ctx: ActiveRunContext,
@@ -275,7 +305,17 @@ def _company_state_snapshot(
         w_row = rt.db.fetchone("SELECT * FROM work WHERE work_id = ?", (ctx.work_id,))
         cur_work_rec = row_to_work(dict(w_row)) if w_row is not None else None
     if "current_work" in want:
-        out["current_work"] = asdict(cur_work_rec) if cur_work_rec is not None else None
+        cur_dict = asdict(cur_work_rec) if cur_work_rec is not None else None
+        if (
+            cur_dict is not None
+            and cur_work_rec is not None
+            and ctx.capabilities.can_record_verdict
+            and cur_work_rec.parent_work_id
+        ):
+            cur_dict["parent_work"] = _serialize_parent_work_for_audit(
+                rt, cur_work_rec.parent_work_id
+            )
+        out["current_work"] = cur_dict
     if "open_board" in want:
         out["open_board"] = [asdict(w) for w in list_work(rt, status="open", limit=50)]
     if "transactive_roster" in want:

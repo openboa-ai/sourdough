@@ -1626,12 +1626,13 @@ async def test_composable_capabilities_lossless_ledger_and_sections_filter(
             )
         assert exc_rl.value.code == "connector_rate_limit_exceeded"
 
-        # 7) Founder steering updates prior to push are preserved in clean-room audit instructions
+        # 7) Founder steering & full parent requirements are preserved/recoverable in audit mode
         update_company_policy(rt, {"audit_required_paths": ["company:reviewed/**"]})
+        long_instr = "Initial requirement. " + ("r" * 9_450) + " TAIL_REQ_MARKER_9500"
         w_steered = create_work(
             rt,
             title="Steered audit target",
-            instructions="Initial requirement.",
+            instructions=long_instr,
             origin="founder",
             trust_level="founder",
             agent_id=ops.agent_id,
@@ -1646,11 +1647,36 @@ async def test_composable_capabilities_lossless_ledger_and_sections_filter(
         sub_st = await _push_clone(rt, ctx=st_ctx, action="complete")
         assert sub_st["tier"] == "tier1_audit"
         audit_row = rt.db.fetchone(
-            "SELECT instructions FROM work WHERE parent_work_id = ? AND mode = 'audit'",
+            "SELECT work_id, agent_id, instructions FROM work "
+            "WHERE parent_work_id = ? AND mode = 'audit'",
             (w_steered.work_id,),
         )
         assert audit_row is not None
-        assert "Must also include audit requirement XYZ." in str(audit_row["instructions"])
+        audit_instr = str(audit_row["instructions"])
+        assert "Must also include audit requirement XYZ." in audit_instr
+        assert "... [truncated " in audit_instr
+        aud_ctx = dataclasses.replace(
+            await _make_running_ctx(
+                rt,
+                work_id=str(audit_row["work_id"]),
+                agent_id=str(audit_row["agent_id"]),
+                agent_slug="cap_ops",
+                mode="audit",
+            ),
+            capabilities=resolve_run_capabilities("audit"),
+        )
+        aud_state = await _dispatch_tool_call(
+            rt, aud_ctx, "sourdough_company_state", {"sections": ["current_work"]}
+        )
+        parent_work = cast(
+            "dict[str, object]",
+            cast("dict[str, object]", aud_state["current_work"])["parent_work"],
+        )
+        assert "TAIL_REQ_MARKER_9500" in str(parent_work["instructions"])
+        assert any(
+            "Must also include audit requirement XYZ." in str(u["note"])
+            for u in cast("list[dict[str, object]]", parent_work["updates"])
+        )
     finally:
         server.shutdown()
         rt.db.close()
