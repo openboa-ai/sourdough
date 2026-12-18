@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import logging
 import pathlib
 import secrets
 import shutil
@@ -40,6 +39,7 @@ from sourdough.domain.errors import (
     InvariantError,
     NotFoundError,
     PausedError,
+    SourdoughError,
     ValidationError,
 )
 from sourdough.domain.ids import new_id
@@ -52,13 +52,23 @@ from sourdough.domain.policy import (
     paths_overlap,
 )
 from sourdough.platform.git_cli import (
+    fetch_verified_commit,
     find_commit_by_trailer,
+    list_files_at_ref,
     merge_changeset_cas,
     prepare_merged_check_tree,
+    read_file_bytes_at_ref,
     resolve_ref_sha,
     revert_changeset_cas,
-    stage_mirror_commit,
-    sync_or_detect_overlap,
+)
+from sourdough.platform.git_http import (
+    build_receive_pack_response,
+    decompress_git_body,
+    parse_receive_pack_commands,
+    run_pack_service,
+    stage_receive_pack_push,
+    validate_commit_tree_symlinks,
+    validate_pushed_tree_boundaries,
 )
 
 if TYPE_CHECKING:
@@ -79,14 +89,8 @@ if TYPE_CHECKING:
     from sourdough.platform.db import WriteTransaction
 
 
-def _read_dir_files_bytes(root: pathlib.Path) -> dict[str, bytes]:
-    out: dict[str, bytes] = {}
-    for item in root.rglob("*"):
-        if ".git" in item.parts or not item.is_file():
-            continue
-        rel = item.relative_to(root).as_posix()
-        out[rel] = item.read_bytes()
-    return out
+def _forbid_symlink_prefixes(ws_slug: str) -> tuple[str, ...]:
+    return (".sourdough/", "memory/", "skills/") if ws_slug == "company" else (".sourdough/",)
 
 
 async def run_standing_checks_on_commit(
@@ -95,6 +99,7 @@ async def run_standing_checks_on_commit(
     *,
     commit_sha: str,
     target_branch_sha: str | None = None,
+    candidate_repo_path: pathlib.Path | None = None,
 ) -> tuple[bool, list[dict[str, object]]]:
     """Run trusted `main` `.sourdough/checks.json` air-gapped on merged candidate tree."""
     repo_path = pathlib.Path(workspace.root_path)
@@ -112,12 +117,21 @@ async def run_standing_checks_on_commit(
     receipts: list[dict[str, object]] = []
     all_passed = True
     try:
+        forbid_sym = _forbid_symlink_prefixes(workspace.slug)
+
+        async def _check_merged_symlinks(dest_dir: pathlib.Path, merged_sha: str) -> None:
+            await validate_commit_tree_symlinks(
+                dest_dir / ".git", merged_sha, forbid_symlink_prefixes=forbid_sym
+            )
+
         await prepare_merged_check_tree(
             repo_path,
             check_dir,
             branch_head_sha=pinned_head,
             checked_sha=commit_sha,
             default_branch=workspace.default_branch,
+            candidate_repo_path=candidate_repo_path,
+            post_merge_validator=_check_merged_symlinks,
         )
         for chk in checks:
             res = await rt.sandbox.run_airgapped_command(
@@ -144,12 +158,42 @@ async def run_standing_checks_on_commit(
         shutil.rmtree(check_dir, ignore_errors=True)
 
 
+def _check_landing_rejection_tx(
+    rt: CompanyRuntime, tx: WriteTransaction, chg: ChangesetRecord, work: WorkRecord
+) -> tuple[WorkspaceRecord | None, tuple[str, str] | None]:
+    if work.status in {"done", "no_op", "failed", "cancelled"}:
+        return None, (
+            "work_terminal",
+            f"Cannot land changeset for terminal work {work.work_id} ({work.status}).",
+        )
+    raw_r = json.loads(chg.check_receipt_json) if chg.check_receipt_json else {}
+    sub_seq = raw_r.get("submitted_update_seq") if isinstance(raw_r, dict) else None
+    if (
+        isinstance(sub_seq, int)
+        and not isinstance(sub_seq, bool)
+        and sub_seq != work.latest_update_seq
+    ):
+        return None, (
+            "stale_context",
+            f"Work steered since push ({sub_seq} != {work.latest_update_seq}).",
+        )
+    ws = get_workspace_by_id(rt, chg.workspace_id, tx=tx)
+    c_paths = raw_r.get("changed_paths", ()) if isinstance(raw_r, dict) else ()
+    if isinstance(c_paths, list) and c_paths:
+        scoped = tuple(f"{ws.slug}:{p}" for p in c_paths if isinstance(p, str))
+        excluded = frozenset({work.work_id}) | _ancestor_work_ids(tx, work.parent_work_id)
+        try:
+            _check_owned_paths_disjoint(tx, candidate_paths=scoped, exclude_work_ids=excluded)
+        except ConflictError as exc:
+            return None, (exc.code, exc.message)
+    return ws, None
+
+
 def _land_phase_a_prepare(
     rt: CompanyRuntime,
     *,
     changeset_id: str,
     merge_id: str,
-    expected_update_seq: int | None,
 ) -> tuple[ChangesetRecord, WorkRecord | None, WorkspaceRecord | None]:
     with rt.db.write_tx() as tx:
         assert_company_active(rt, tx=tx)
@@ -168,17 +212,7 @@ def _land_phase_a_prepare(
         if w_row is None:
             raise NotFoundError("work_not_found", f"Work {chg.work_id!r} missing.")
         work = row_to_work(dict(w_row))
-        reject_err: tuple[str, str] | None = None
-        if work.status in {"done", "no_op", "failed", "cancelled"}:
-            reject_err = (
-                "work_terminal",
-                f"Cannot land changeset for terminal work {work.work_id} ({work.status}).",
-            )
-        elif expected_update_seq is not None and expected_update_seq != work.latest_update_seq:
-            reject_err = (
-                "stale_context",
-                f"expected_update_seq={expected_update_seq} != latest={work.latest_update_seq}.",
-            )
+        ws, reject_err = _check_landing_rejection_tx(rt, tx, chg, work)
         if reject_err is not None:
             tx.execute(
                 """
@@ -188,9 +222,7 @@ def _land_phase_a_prepare(
                 """,
                 (rt.now_iso(), changeset_id),
             )
-            ws: WorkspaceRecord | None = None
         else:
-            ws = get_workspace_by_id(rt, chg.workspace_id, tx=tx)
             tx.execute(
                 """
                 UPDATE changesets
@@ -204,46 +236,39 @@ def _land_phase_a_prepare(
     return chg, work, ws
 
 
-async def _sync_persistent_sandbox_after_checkpoint(
+async def _validate_merged_landing_tree(
     rt: CompanyRuntime,
     *,
-    work_id: str,
-    is_primary_workspace: bool,
-    repo_path: pathlib.Path,
-    checked_sha: str,
-    merge_sha: str,
-) -> bool:
-    subdir = "repo" if is_primary_workspace else "company"
-    base_col = "sandbox_base_sha" if is_primary_workspace else "sandbox_company_base_sha"
-    sandbox_clone = rt.sandboxes_dir / work_id / subdir
-    if (
-        not sandbox_clone.is_dir()
-        or sandbox_clone.is_symlink()
-        or (sandbox_clone / ".git").is_symlink()
-    ):
-        return False
-    try:
-        synced, _ = await sync_or_detect_overlap(
-            repo_path,
-            sandbox_clone,
-            rt.staging_dir,
-            old_base_sha=checked_sha,
-            new_base_sha=merge_sha,
-        )
-    except ForbiddenError, ValidationError, InvariantError, OSError:
-        logging.getLogger(__name__).warning("Skipping checkpoint sandbox sync for %s.", work_id)
-        return False
-    if synced:
-        with rt.db.write_tx() as tx:
-            tx.execute(f"UPDATE work SET {base_col} = ? WHERE work_id = ?", (merge_sha, work_id))
-    return synced
+    ws_slug: str,
+    branch_advanced: bool,
+    merge_dir: pathlib.Path,
+    merged_sha: str,
+) -> None:
+    git_d = merge_dir / ".git"
+    forbid_sym = _forbid_symlink_prefixes(ws_slug)
+    await validate_commit_tree_symlinks(git_d, merged_sha, forbid_symlink_prefixes=forbid_sym)
+    if ws_slug != "company" or not branch_advanced:
+        return
+    pol = assert_company_active(rt).policy
+    all_files = await list_files_at_ref(git_d, ref=merged_sha)
+    mem_files: dict[str, bytes] = {}
+    for rel in sorted(p for p in all_files if p.lower().startswith("memory/company/")):
+        if (raw := await read_file_bytes_at_ref(git_d, rel, ref=merged_sha)) is not None:
+            mem_files[rel] = raw
+    validate_memory_and_skill_changes(
+        agent_slug="",
+        retired_agent_slugs=frozenset(),
+        workspace_slug="company",
+        changed_paths=(),
+        workspace_files=mem_files,
+        policy=pol,
+    )
 
 
 async def land_changeset_three_step(
     rt: CompanyRuntime,
     *,
     changeset_id: str,
-    expected_update_seq: int | None = None,
     expected_branch_sha: str | None = None,
     audited_by: str | None = None,
     close_work_done: bool = False,
@@ -255,7 +280,6 @@ async def land_changeset_three_step(
             rt,
             changeset_id=changeset_id,
             merge_id=merge_id,
-            expected_update_seq=expected_update_seq,
         )
         if work is None or ws is None:
             return chg
@@ -285,6 +309,16 @@ async def land_changeset_three_step(
             "Sourdough-Run-Id": chg.run_id,
             "Sourdough-Audited-By": audited_by or "tier0_deterministic",
         }
+
+        async def _validate_merged_landing(merge_dir: pathlib.Path, merged_sha: str) -> None:
+            await _validate_merged_landing_tree(
+                rt,
+                ws_slug=ws.slug,
+                branch_advanced=(branch_sha != chg.base_sha),
+                merge_dir=merge_dir,
+                merged_sha=merged_sha,
+            )
+
         try:
             merge_sha = await merge_changeset_cas(
                 repo_path,
@@ -294,8 +328,9 @@ async def land_changeset_three_step(
                 expected_branch_sha=branch_sha,
                 commit_subject=f"Land changeset {chg.changeset_id} ({work.title[:60]})",
                 trailers=trailers,
+                post_merge_validator=_validate_merged_landing,
             )
-        except ConflictError:
+        except ConflictError, ForbiddenError, ValidationError:
             with rt.db.write_tx() as tx:
                 tx.execute(
                     """
@@ -362,15 +397,6 @@ async def land_changeset_three_step(
             final_row = tx.fetchone(
                 "SELECT * FROM changesets WHERE changeset_id = ?", (changeset_id,)
             )
-        if not close_work_done:
-            await _sync_persistent_sandbox_after_checkpoint(
-                rt,
-                work_id=chg.work_id,
-                is_primary_workspace=(chg.workspace_id == work.workspace_id),
-                repo_path=repo_path,
-                checked_sha=chg.checked_sha,
-                merge_sha=merge_sha,
-            )
     if final_row is None:
         raise InvariantError(
             "changeset_missing", f"Changeset {changeset_id!r} missing after merge."
@@ -382,71 +408,6 @@ async def land_changeset_three_step(
         "changeset.merged", now_c, {"changeset_id": changeset_id, "merge_sha": merge_sha}
     )
     return landed
-
-
-def _assert_work_running_and_fresh_tx(
-    tx: WriteTransaction, *, work_id: str, expected_update_seq: int
-) -> None:
-    cur_w = tx.fetchone("SELECT status, latest_update_seq FROM work WHERE work_id = ?", (work_id,))
-    if cur_w is None or str(cur_w["status"]) != "running":
-        raise ConflictError("work_not_running", f"Work {work_id!r} is no longer running.")
-    latest_seq = int(cur_w["latest_update_seq"])
-    if latest_seq != expected_update_seq:
-        raise ConflictError(
-            "stale_context",
-            f"expected_update_seq={expected_update_seq} != latest={latest_seq}.",
-            detail={"latest_update_seq": latest_seq},
-        )
-
-
-def _handle_noop_submit(
-    rt: CompanyRuntime,
-    *,
-    ctx: ActiveRunContext,
-    work: WorkRecord,
-    agent: AgentRecord,
-    expected_update_seq: int,
-    changed_paths: tuple[str, ...],
-    summary: str,
-    now: str,
-) -> dict[str, object]:
-    if changed_paths:
-        raise ValidationError(
-            "noop_has_dirty_diff",
-            "no_op requires zero workspace edits; revert edits or submit a Changeset.",
-            detail={"changed_paths": list(changed_paths)},
-        )
-    with rt.db.write_tx() as tx:
-        assert_company_active(rt, tx=tx)
-        _assert_work_running_and_fresh_tx(
-            tx, work_id=work.work_id, expected_update_seq=expected_update_seq
-        )
-        cur = tx.execute(
-            """
-            UPDATE work
-            SET status = 'no_op', lease_until = NULL, wip_ref = NULL, company_wip_ref = NULL,
-                completed_at = ?, updated_at = ?
-            WHERE work_id = ? AND status = 'running' AND latest_update_seq = ?
-            """,
-            (now, now, work.work_id, expected_update_seq),
-        )
-        if cur.rowcount == 0:
-            raise ConflictError("work_not_running", f"Work {work.work_id!r} is no longer running.")
-        wake_dependent_works_tx(rt, tx, finished_work_ids=(work.work_id,), terminal_status="no_op")
-        write_audit(
-            rt,
-            tx,
-            actor_type="agent",
-            actor_id=agent.agent_id,
-            event_type="work.no_op",
-            resource_type="work",
-            resource_id=work.work_id,
-            detail={"summary": rt.scrubber.scrub_text(summary)},
-            trace_id=ctx.trace_id,
-        )
-    rt.schedule_run_termination(ctx.run_id)
-    rt.events.publish("work.no_op", now, {"work_id": work.work_id})
-    return {"status": "no_op", "work_id": work.work_id}
 
 
 _AUDIT_EXT_ACTIONS_MAX_ROWS: Final[int] = 40
@@ -715,66 +676,63 @@ def _format_audit_rework_note(
     return f"{base}\nObservations:\n" + "\n".join(obs_lines) if obs_lines else base
 
 
-def _handle_zero_diff_submit(
+def settle_natural_exit_tx(
     rt: CompanyRuntime,
+    tx: WriteTransaction,
     *,
-    ctx: ActiveRunContext,
     company: CompanyRecord,
     work: WorkRecord,
     agent: AgentRecord,
-    target_ws: WorkspaceRecord,
-    peers: tuple[AgentRecord, ...],
-    expected_update_seq: int,
-    action: SubmitAction,
+    run_id: str,
+    trace_id: str,
     summary: str,
     now: str,
-) -> dict[str, object]:
-    if action == "checkpoint":
-        raise ValidationError("empty_checkpoint", "checkpoint requires at least one file change.")
-    with rt.db.write_tx() as tx:
-        assert_company_active(rt, tx=tx)
-        _assert_work_running_and_fresh_tx(
-            tx, work_id=work.work_id, expected_update_seq=expected_update_seq
+    observed_update_seq: int | None = None,
+) -> str:
+    """Settle a clean `exit 0` execute turn to `done` (or requeue/audit when required)."""
+    live_row = tx.fetchone("SELECT * FROM work WHERE work_id = ?", (work.work_id,))
+    if live_row is None or str(live_row["status"]) != "running":
+        return str(live_row["status"]) if live_row is not None else "missing"
+    work = row_to_work(dict(live_row))
+    if observed_update_seq is not None and work.latest_update_seq != observed_update_seq:
+        tx.execute(
+            "UPDATE work SET status = 'queued', lease_until = NULL, updated_at = ? "
+            "WHERE work_id = ? AND status = 'running'",
+            (now, work.work_id),
         )
-        has_ext, used_allowlisted = _work_external_effect_connectors_tx(
-            tx, work.work_id, company.policy.audit_allowed_read_connectors
-        )
-        has_effect = (
-            has_ext
-            or tx.fetchone(
-                "SELECT 1 FROM changesets WHERE work_id = ? AND status = 'merged' LIMIT 1",
-                (work.work_id,),
+        return "queued"
+    has_ext, used_allowlisted = _work_external_effect_connectors_tx(
+        tx, work.work_id, company.policy.audit_allowed_read_connectors
+    )
+    if company.policy.audit_external_actions and has_ext:
+        peers = tuple(
+            row_to_agent(dict(r))
+            for r in tx.fetchall(
+                "SELECT * FROM agents WHERE status = 'active' AND agent_id != ? "
+                "ORDER BY slug LIMIT 200",
+                (agent.agent_id,),
             )
-            is not None
-            or tx.fetchone("SELECT 1 FROM findings WHERE work_id = ? LIMIT 1", (work.work_id,))
-            is not None
         )
-        if not has_effect:
-            raise ValidationError(
-                "no_observable_effect",
-                "Zero-diff complete requires a merged Changeset, succeeded Action, "
-                "or Finding; use action='no_op' if nothing to do.",
-            )
         ext_peer_ids = _select_external_audit_peer_ids(
             peers,
             used_allowlisted=used_allowlisted,
             allowlisted=company.policy.audit_allowed_read_connectors,
         )
         tier = classify_external_audit_tier(
-            has_external_action_effect=has_ext,
+            has_external_action_effect=True,
             policy=company.policy,
             has_distinct_peer=bool(ext_peer_ids),
             audit_rounds=work.audit_rounds,
         )
+        target_ws = get_workspace_by_id(rt, work.workspace_id, tx=tx)
+        seq = work.latest_update_seq
         if tier == "tier1_audit":
-            cur = tx.execute(
+            tx.execute(
                 "UPDATE work SET status = 'waiting', lease_until = NULL, "
                 "wait_connector_id = NULL, wait_correlation_key = NULL, wait_since_at = NULL, "
-                "updated_at = ? WHERE work_id = ? AND status = 'running' AND latest_update_seq = ?",
-                (now, work.work_id, expected_update_seq),
+                "updated_at = ? WHERE work_id = ? AND status = 'running'",
+                (now, work.work_id),
             )
-            _require_updated(cur.rowcount, work.work_id)
-            _mark_run_completed_tx(tx, ctx.run_id, now)
             create_work(
                 rt,
                 title=f"Audit external completion ({work.title[:60]})",
@@ -786,7 +744,7 @@ def _handle_zero_diff_submit(
                 mode="audit",
                 agent_id=ext_peer_ids[0],
                 workspace_id=target_ws.workspace_id,
-                partition_key=f"audit:{work.work_id}:r{work.audit_rounds}:s{expected_update_seq}",
+                partition_key=f"audit:{work.work_id}:r{work.audit_rounds}:s{seq}",
                 priority=1,
                 parent_work_id=work.work_id,
                 target_changeset_id=None,
@@ -794,21 +752,21 @@ def _handle_zero_diff_submit(
                 actor_id="verification_gate",
                 tx=tx,
             )
-        elif tier == "tier2_proposal":
+            return "waiting"
+        if tier == "tier2_proposal":
             p_payload = {
                 "kind": "external_audit_completion",
                 "work_id": work.work_id,
                 "workspace_slug": target_ws.slug,
-                "expected_update_seq": expected_update_seq,
+                "expected_update_seq": seq,
                 "audit_rounds": work.audit_rounds,
                 "summary": _truncate_text(rt.scrubber.scrub_text(summary.strip()), 2_000),
             }
-            cur = tx.execute(
+            tx.execute(
                 "UPDATE work SET status = 'blocked', lease_until = NULL, updated_at = ? "
-                "WHERE work_id = ? AND status = 'running' AND latest_update_seq = ?",
-                (now, work.work_id, expected_update_seq),
+                "WHERE work_id = ? AND status = 'running'",
+                (now, work.work_id),
             )
-            _require_updated(cur.rowcount, work.work_id)
             tx.execute(
                 "INSERT INTO proposals (proposal_id, work_id, run_id, agent_id, changeset_id, "
                 "stop_kind, action_kind, title, summary, base_main_sha, payload_sha256, "
@@ -818,7 +776,7 @@ def _handle_zero_diff_submit(
                 (
                     new_id("proposal"),
                     work.work_id,
-                    ctx.run_id,
+                    run_id,
                     agent.agent_id,
                     f"Approve external-action completion: {work.title[:60]}",
                     rt.scrubber.scrub_text(
@@ -830,40 +788,28 @@ def _handle_zero_diff_submit(
                     now,
                 ),
             )
-            _mark_run_completed_tx(tx, ctx.run_id, now)
-        else:
-            ok = complete_external_work_tx(
-                rt,
-                tx,
-                work_id=work.work_id,
-                expected_status="running",
-                expected_seq=expected_update_seq,
-                actor_type="agent",
-                actor_id=agent.agent_id,
-                event_type="work.completed",
-                detail={"ledger_only": True, "summary": rt.scrubber.scrub_text(summary)},
-                now=now,
-                trace_id=ctx.trace_id,
-            )
-            _require_updated(int(ok), work.work_id)
-    if tier in {"tier1_audit", "tier2_proposal"}:
-        rt.schedule_run_termination(ctx.run_id)
-        rt.signal_wakeup()
-        return {
-            "status": "pending_audit" if tier == "tier1_audit" else "pending_proposal",
-            "work_id": work.work_id,
-            "changeset_id": None,
-            "tier": tier,
-        }
-    rt.schedule_run_termination(ctx.run_id)
-    rt.events.publish("work.completed", now, {"work_id": work.work_id})
-    return {"status": "done", "work_id": work.work_id, "changeset_id": None}
+            return "blocked"
+    complete_external_work_tx(
+        rt,
+        tx,
+        work_id=work.work_id,
+        expected_status="running",
+        expected_seq=work.latest_update_seq,
+        actor_type="agent",
+        actor_id=agent.agent_id,
+        event_type="work.completed",
+        detail={"natural_exit": True, "summary": rt.scrubber.scrub_text(summary)[:500]},
+        now=now,
+        trace_id=trace_id,
+    )
+    return "done"
 
 
-def _validate_submission_files(
+async def _validate_git_push_policy(
     rt: CompanyRuntime,
     *,
-    stage_dir: pathlib.Path,
+    stage_bare: pathlib.Path,
+    checked_sha: str,
     agent: AgentRecord,
     work: WorkRecord,
     target_ws: WorkspaceRecord,
@@ -871,13 +817,6 @@ def _validate_submission_files(
     retired_slugs: frozenset[str],
     policy: CompanyPolicy,
 ) -> None:
-    workspace_files = _read_dir_files_bytes(stage_dir)
-    for rel in changed_paths:
-        raw_b = workspace_files.get(rel, b"")
-        if rt.scrubber.contains_secret(raw_b.decode("utf-8", errors="ignore")):
-            raise ForbiddenError(
-                "secret_leak_detected", f"Active secret detected in {rel!r}; rejected."
-            )
     denied = check_writable_paths(agent.slug, target_ws.slug, changed_paths, agent.writable_paths)
     if denied:
         raise ForbiddenError(
@@ -893,6 +832,18 @@ def _validate_submission_files(
         _check_owned_paths_disjoint(
             lease_tx, candidate_paths=scoped_changed, exclude_work_ids=excluded
         )
+    workspace_files: dict[str, bytes] = {}
+    if target_ws.slug == "company":
+        all_files = await list_files_at_ref(stage_bare, ref=checked_sha)
+        needed = {p for p in all_files if p.lower().startswith("memory/company/")}
+        needed.update(
+            rel
+            for rel in changed_paths
+            if rel.lower().startswith("skills/") and rel.lower().endswith("/skill.md")
+        )
+        for rel in sorted(needed):
+            if (raw := await read_file_bytes_at_ref(stage_bare, rel, ref=checked_sha)) is not None:
+                workspace_files[rel] = raw
     validate_memory_and_skill_changes(
         agent_slug=agent.slug,
         retired_agent_slugs=retired_slugs,
@@ -909,7 +860,6 @@ async def _persist_staged_changeset(
     ctx: ActiveRunContext,
     work: WorkRecord,
     agent: AgentRecord,
-    expected_update_seq: int,
     target_ws: WorkspaceRecord,
     chg_id: str,
     base_sha: str,
@@ -922,18 +872,27 @@ async def _persist_staged_changeset(
     summary: str,
     peer_ids: tuple[str, ...],
     now: str,
-) -> str:
+) -> tuple[str, str | None]:
     initial_chg_status = (
         "pending_audit"
         if tier == "tier1_audit"
         else ("pending_proposal" if tier == "tier2_proposal" else "merging")
     )
     head_sha = pinned_main_sha if tier == "tier2_proposal" else None
+    proposal_id: str | None = None
     with rt.db.write_tx() as tx:
         assert_company_active(rt, tx=tx)
-        _assert_work_running_and_fresh_tx(
-            tx, work_id=work.work_id, expected_update_seq=expected_update_seq
+        cur_w = tx.fetchone(
+            "SELECT status, latest_update_seq FROM work WHERE work_id = ?", (work.work_id,)
         )
+        if cur_w is None or str(cur_w["status"]) != "running":
+            raise ConflictError("work_not_running", f"Work {work.work_id!r} is no longer running.")
+        if int(cur_w["latest_update_seq"]) != ctx.observed_update_seq:
+            raise ConflictError(
+                "stale_context",
+                "Work received new updates; call sourdough_company_state before pushing.",
+                detail={"latest_update_seq": int(cur_w["latest_update_seq"])},
+            )
         tx.execute(
             """
             INSERT INTO changesets (
@@ -966,13 +925,7 @@ async def _persist_staged_changeset(
                 """,
                 (now, work.work_id),
             )
-            tx.execute(
-                """
-                UPDATE runs SET status = 'completed', finished_at = ?
-                WHERE run_id = ? AND status = 'running'
-                """,
-                (now, ctx.run_id),
-            )
+            _mark_run_completed_tx(tx, ctx.run_id, now)
             create_work(
                 rt,
                 title=f"Audit changeset {chg_id} ({work.title[:60]})",
@@ -1010,7 +963,7 @@ async def _persist_staged_changeset(
                 "changed_paths": list(changed_paths),
                 "action": action,
             }
-            pid = new_id("proposal")
+            proposal_id = new_id("proposal")
             tx.execute(
                 """
                 INSERT INTO proposals (
@@ -1023,7 +976,7 @@ async def _persist_staged_changeset(
                 )
                 """,
                 (
-                    pid,
+                    proposal_id,
                     work.work_id,
                     ctx.run_id,
                     agent.agent_id,
@@ -1045,33 +998,23 @@ async def _persist_staged_changeset(
                 """,
                 (now, work.work_id),
             )
-            tx.execute(
-                """
-                UPDATE runs SET status = 'completed', finished_at = ?
-                WHERE run_id = ? AND status = 'running'
-                """,
-                (now, ctx.run_id),
-            )
-    return initial_chg_status
+            _mark_run_completed_tx(tx, ctx.run_id, now)
+    return initial_chg_status, proposal_id
 
 
-def _resolve_mounted_target(
-    ctx: ActiveRunContext, target_ws: WorkspaceRecord
-) -> tuple[pathlib.Path, str]:
+def _assert_workspace_access(ctx: ActiveRunContext, target_ws: WorkspaceRecord) -> None:
     if not target_ws.enabled:
         raise ForbiddenError("workspace_disabled", f"Workspace {target_ws.slug!r} is disabled.")
+    if ctx.mode == "isolated_research":
+        raise ForbiddenError(
+            "workspace_forbidden_in_mode", "isolated_research runs have no Git workspace access."
+        )
     if target_ws.workspace_id == ctx.workspace_id:
-        return ctx.work_clone_dir, ctx.base_sha
+        return
     if target_ws.slug == "company" and ctx.company_clone_dir is not None:
-        if not ctx.company_base_sha:
-            raise InvariantError(
-                "company_base_sha_missing",
-                "ActiveRunContext missing clone-time company_base_sha.",
-            )
-        return ctx.company_clone_dir, ctx.company_base_sha
+        return
     raise ForbiddenError(
-        "workspace_not_mounted",
-        f"Workspace {target_ws.slug!r} is not mounted for this run.",
+        "workspace_not_mounted", f"Workspace {target_ws.slug!r} is not accessible for this run."
     )
 
 
@@ -1079,8 +1022,8 @@ def _load_submit_context(
     rt: CompanyRuntime,
     *,
     ctx: ActiveRunContext,
-    expected_update_seq: int,
     workspace_slug: str | None,
+    charge_attempt: bool = True,
 ) -> tuple[
     CompanyRecord,
     WorkRecord,
@@ -1100,15 +1043,19 @@ def _load_submit_context(
         agent = row_to_agent(dict(a_row))
         if work.status != "running":
             raise ConflictError("work_not_running", f"Work is {work.status}, not running.")
-        if int(r_row["submit_attempts"]) >= company.policy.max_submit_attempts_per_run:
-            raise ForbiddenError("submit_attempts_exceeded", "Max submit attempts per run reached.")
-        tx.execute(
-            "UPDATE runs SET submit_attempts = submit_attempts + 1 WHERE run_id = ?", (ctx.run_id,)
-        )
-        if expected_update_seq != work.latest_update_seq:
+        if charge_attempt:
+            if int(r_row["submit_attempts"]) >= company.policy.max_submit_attempts_per_run:
+                raise ForbiddenError(
+                    "submit_attempts_exceeded", "Max submit attempts per run reached."
+                )
+            tx.execute(
+                "UPDATE runs SET submit_attempts = submit_attempts + 1 WHERE run_id = ?",
+                (ctx.run_id,),
+            )
+        if work.latest_update_seq != ctx.observed_update_seq:
             raise ConflictError(
                 "stale_context",
-                f"expected_update_seq={expected_update_seq} != latest={work.latest_update_seq}.",
+                "Work received new updates; call sourdough_company_state before pushing.",
                 detail={"latest_update_seq": work.latest_update_seq},
             )
         target_ws = (
@@ -1116,6 +1063,7 @@ def _load_submit_context(
             if workspace_slug
             else get_workspace_by_id(rt, ctx.workspace_id, tx=tx)
         )
+        _assert_workspace_access(ctx, target_ws)
         retired_slugs = frozenset(
             str(r["slug"]) for r in tx.fetchall("SELECT slug FROM agents WHERE status = 'retired'")
         )
@@ -1174,176 +1122,108 @@ def _classify_changeset_submission(
     )
 
 
-async def _post_tier0_checkpoint_sync(
-    rt: CompanyRuntime,
-    ctx: ActiveRunContext,
-    target_ws: WorkspaceRecord,
-    clone_dir: pathlib.Path,
-    checked_sha: str,
-    merge_sha: str,
-) -> bool:
-    is_co = target_ws.slug == "company" and ctx.company_clone_dir is not None
-    sandbox_clone = rt.sandboxes_dir / ctx.work_id / ("company" if is_co else "repo")
-    base_col = "sandbox_company_base_sha" if is_co else "sandbox_base_sha"
-    if clone_dir.resolve() != sandbox_clone.resolve():
-        try:
-            synced, _ = await sync_or_detect_overlap(
-                pathlib.Path(target_ws.root_path),
-                clone_dir,
-                rt.staging_dir,
-                old_base_sha=checked_sha,
-                new_base_sha=merge_sha,
-            )
-        except ForbiddenError, ValidationError, InvariantError, OSError:
-            synced = False
-    else:
-        w_row = rt.db.fetchone(f"SELECT {base_col} FROM work WHERE work_id = ?", (ctx.work_id,))
-        synced = w_row is not None and w_row[base_col] == merge_sha
-    if synced:
-        rt.mcp_tokens.update_base_sha(
-            ctx.run_id, workspace_slug=target_ws.slug, new_base_sha=merge_sha
-        )
-        return True
-    now = rt.now_iso()
-    with rt.db.write_tx() as tx:
-        tx.execute(
-            "UPDATE work SET status = 'queued', lease_until = NULL, updated_at = ? "
-            "WHERE work_id = ? AND status = 'running'",
-            (now, ctx.work_id),
-        )
-        _mark_run_completed_tx(tx, ctx.run_id, now)
-        append_work_update_tx(
-            rt,
-            tx,
-            work_id=ctx.work_id,
-            actor_type="system",
-            actor_id="verification_gate",
-            kind="checkpoint_rebase_required",
-            note=f"Checkpoint merged at {merge_sha[:8]}; re-queued for clean rebase.",
-        )
-    rt.schedule_run_termination(ctx.run_id)
-    rt.signal_wakeup()
-    return False
-
-
-async def submit_work(
+async def submit_git_push(
     rt: CompanyRuntime,
     *,
     ctx: ActiveRunContext,
-    action: SubmitAction,
-    expected_update_seq: int,
+    workspace_slug: str | None,
+    stage_bare: pathlib.Path,
+    base_sha: str,
+    checked_sha: str,
+    changed_paths: tuple[str, ...],
+    pinned_main_sha: str | None = None,
+    ref_name: str = "refs/heads/main",
     summary: str = "",
-    workspace_slug: str | None = None,
+    action: SubmitAction | None = None,
+    attempt_charged: bool = False,
 ) -> dict[str, object]:
-    """Unified `sourdough_submit` (`complete | checkpoint | no_op`) clearing through 3-Tier Gate."""
+    """Validate and land/gate a staged `git push` commit through the 3-Tier Verification Gate."""
     now = rt.now_iso()
     company, work, agent, target_ws, retired_slugs, peers = _load_submit_context(
-        rt,
-        ctx=ctx,
-        expected_update_seq=expected_update_seq,
-        workspace_slug=workspace_slug,
+        rt, ctx=ctx, workspace_slug=workspace_slug, charge_attempt=(not attempt_charged)
     )
-
-    live_ctx = rt.mcp_tokens.get_by_run(ctx.run_id) or ctx
-    clone_dir, base_sha = _resolve_mounted_target(live_ctx, target_ws)
-    repo_path = pathlib.Path(target_ws.root_path)
-    chg_id = new_id("changeset")
-
-    def _validate_before_commit(stage_dir: pathlib.Path, changed: tuple[str, ...]) -> None:
-        if action == "no_op":
-            raise ValidationError(
-                "noop_has_dirty_diff",
-                "no_op requires zero workspace edits; revert edits or submit a Changeset.",
-                detail={"changed_paths": list(changed)},
-            )
-        _validate_submission_files(
-            rt,
-            stage_dir=stage_dir,
-            agent=agent,
-            work=work,
-            target_ws=target_ws,
-            changed_paths=changed,
-            retired_slugs=retired_slugs,
-            policy=company.policy,
-        )
-
-    checked_sha, changed_paths = await stage_mirror_commit(
-        repo_path,
-        clone_dir,
-        rt.staging_dir,
-        base_sha=base_sha,
-        target_ref=f"refs/changesets/{chg_id}",
-        commit_message=f"Stage {chg_id} for {work.work_id}: {summary[:120] or work.title[:120]}",
-        author_name=agent.name,
-        author_email=f"{agent.slug}@sourdough.local",
-        validate_staged=_validate_before_commit,
-    )
-
-    if action == "no_op":
-        return _handle_noop_submit(
-            rt,
-            ctx=ctx,
-            work=work,
-            agent=agent,
-            expected_update_seq=expected_update_seq,
-            changed_paths=changed_paths,
-            summary=summary,
-            now=now,
-        )
+    if ctx.mode != "execute":
+        raise ForbiddenError("push_forbidden_in_mode", f"Mode {ctx.mode!r} cannot push changes.")
     if not changed_paths:
-        return _handle_zero_diff_submit(
-            rt,
-            ctx=ctx,
-            company=company,
-            work=work,
-            agent=agent,
-            target_ws=target_ws,
-            peers=peers,
-            expected_update_seq=expected_update_seq,
-            action=action,
-            summary=summary,
-            now=now,
-        )
-
-    pinned_main_sha = await resolve_ref_sha(repo_path, f"refs/heads/{target_ws.default_branch}")
+        return {"status": "no_diff", "changeset_id": None}
+    await _validate_git_push_policy(
+        rt,
+        stage_bare=stage_bare,
+        checked_sha=checked_sha,
+        agent=agent,
+        work=work,
+        target_ws=target_ws,
+        changed_paths=changed_paths,
+        retired_slugs=retired_slugs,
+        policy=company.policy,
+    )
+    repo_path = pathlib.Path(target_ws.root_path)
+    eff_main_sha = (
+        pinned_main_sha
+        if pinned_main_sha is not None
+        else await resolve_ref_sha(repo_path, f"refs/heads/{target_ws.default_branch}")
+    )
     checks_ok, receipts = await run_standing_checks_on_commit(
         rt,
         target_ws,
         commit_sha=checked_sha,
-        target_branch_sha=pinned_main_sha,
+        target_branch_sha=eff_main_sha,
+        candidate_repo_path=stage_bare,
     )
     if not checks_ok:
         raise ValidationError(
             "standing_checks_failed",
-            "Standing checks failed on staged submission.",
+            "Standing checks failed on pushed commit.",
             detail={"receipts": receipts},
         )
+    eff_action: SubmitAction = (
+        action
+        if action is not None
+        else ("checkpoint" if ref_name.startswith("refs/heads/checkpoint/") else "complete")
+    )
     tier, audit_peer_ids = _classify_changeset_submission(
-        rt, company, work, target_ws.slug, changed_paths, peers, action
+        rt, company, work, target_ws.slug, changed_paths, peers, eff_action
+    )
+    with rt.db.write_tx() as chk_tx:
+        assert_company_active(rt, tx=chk_tx)
+        w_live = chk_tx.fetchone(
+            "SELECT status, latest_update_seq FROM work WHERE work_id = ?", (work.work_id,)
+        )
+        if w_live is None or str(w_live["status"]) != "running":
+            raise ConflictError("work_not_running", f"Work {work.work_id!r} is no longer running.")
+        if int(w_live["latest_update_seq"]) != ctx.observed_update_seq:
+            raise ConflictError(
+                "stale_context",
+                "Work received new updates; call sourdough_company_state before pushing.",
+                detail={"latest_update_seq": int(w_live["latest_update_seq"])},
+            )
+    chg_id = new_id("changeset")
+    await fetch_verified_commit(
+        repo_path, stage_bare, commit_sha=checked_sha, target_ref=f"refs/changesets/{chg_id}"
     )
     receipt_json = json.dumps(
         {
             "checks": receipts,
             "changed_paths": list(changed_paths),
-            "submit_action": action,
-            "expected_update_seq": expected_update_seq,
+            "submit_action": eff_action,
+            "ref_name": ref_name,
+            "submitted_update_seq": ctx.observed_update_seq,
         },
         sort_keys=True,
     )
-    initial_status = await _persist_staged_changeset(
+    initial_status, proposal_id = await _persist_staged_changeset(
         rt,
-        ctx=live_ctx,
+        ctx=ctx,
         work=work,
         agent=agent,
-        expected_update_seq=expected_update_seq,
         target_ws=target_ws,
         chg_id=chg_id,
         base_sha=base_sha,
         checked_sha=checked_sha,
-        pinned_main_sha=pinned_main_sha,
+        pinned_main_sha=eff_main_sha,
         changed_paths=changed_paths,
         tier=tier,
-        action=action,
+        action=eff_action,
         receipt_json=receipt_json,
         summary=summary,
         peer_ids=audit_peer_ids,
@@ -1353,27 +1233,163 @@ async def submit_work(
         landed = await land_changeset_three_step(
             rt,
             changeset_id=chg_id,
-            expected_update_seq=expected_update_seq,
-            expected_branch_sha=pinned_main_sha,
-            close_work_done=(action == "complete"),
+            expected_branch_sha=eff_main_sha,
+            close_work_done=False,
         )
-        work_status = "done" if action == "complete" else "running"
-        if action == "complete":
-            rt.schedule_run_termination(ctx.run_id)
-        elif landed.merge_sha is not None and not await _post_tier0_checkpoint_sync(
-            rt, ctx, target_ws, clone_dir, checked_sha, landed.merge_sha
-        ):
-            work_status = "queued"
         return {
             "status": "merged",
-            "work_status": work_status,
+            "work_status": "running",
             "changeset_id": landed.changeset_id,
             "merge_sha": landed.merge_sha,
+            "tier": tier,
         }
-
     rt.schedule_run_termination(ctx.run_id)
     rt.signal_wakeup()
-    return {"status": initial_status, "changeset_id": chg_id, "tier": tier}
+    return {
+        "status": initial_status,
+        "changeset_id": chg_id,
+        "proposal_id": proposal_id,
+        "tier": tier,
+    }
+
+
+def authorize_git_http_request(
+    rt: CompanyRuntime, *, bearer_token: str, workspace_slug: str, service: str
+) -> tuple[ActiveRunContext, WorkspaceRecord, str | None]:
+    """Authenticate and authorize a Worker Plane Git Smart-HTTP request before buffering body."""
+    if service not in {"git-upload-pack", "git-receive-pack"}:
+        raise ValidationError("invalid_git_service", f"Unsupported Git service: {service!r}.")
+    ctx = rt.mcp_tokens.authenticate(bearer_token)
+    assert_company_active(rt)
+    target_ws = get_workspace_by_slug(rt, workspace_slug)
+    _assert_workspace_access(ctx, target_ws)
+    if service == "git-receive-pack" and ctx.mode != "execute":
+        raise ForbiddenError("git_push_forbidden", f"Mode {ctx.mode!r} has read-only Git access.")
+    allow_ref: str | None = None
+    if ctx.mode == "audit":
+        w_row = rt.db.fetchone(
+            "SELECT target_changeset_id FROM work WHERE work_id = ?", (ctx.work_id,)
+        )
+        if w_row is not None and w_row["target_changeset_id"]:
+            allow_ref = f"refs/changesets/{w_row['target_changeset_id']}"
+    return ctx, target_ws, allow_ref
+
+
+def _format_git_push_error_messages(exc: SourdoughError) -> tuple[str, ...]:
+    safe_msg = "internal Git staging error." if isinstance(exc, InvariantError) else exc.message
+    msgs = [f"Sourdough rejected push ({exc.code}): {safe_msg}"]
+    receipts = exc.detail.get("receipts")
+    if isinstance(receipts, list):
+        msgs.extend(
+            f"Failing check `{it.get('name', 'check')}` (exit={it.get('exit_code')}): "
+            f"{str(it.get('stderr') or it.get('stdout') or '').strip()[:500]}"
+            for it in receipts
+            if isinstance(it, dict) and it.get("exit_code") != 0
+        )
+    return tuple(msgs)
+
+
+async def _handle_receive_pack(
+    rt: CompanyRuntime, ctx: ActiveRunContext, target_ws: WorkspaceRecord, body: bytes
+) -> bytes:
+    cmds, caps = parse_receive_pack_commands(body)
+    sideband = "side-band-64k" in caps or "side-band" in caps
+    fallback_ref = cmds[0][2] if cmds else f"refs/heads/{target_ws.default_branch}"
+    repo_path, staged = pathlib.Path(target_ws.root_path), None
+    try:
+        _load_submit_context(rt, ctx=ctx, workspace_slug=target_ws.slug, charge_attempt=True)
+        pinned_main_sha = await resolve_ref_sha(repo_path, f"refs/heads/{target_ws.default_branch}")
+        staged = await stage_receive_pack_push(
+            repo_path,
+            rt.staging_dir,
+            default_branch=target_ws.default_branch,
+            pinned_main_sha=pinned_main_sha,
+            body=body,
+        )
+        if not staged.entries:
+            raise ValidationError("no_file_changes", "Push contains no file changes to land.")
+        forbid_sym = _forbid_symlink_prefixes(target_ws.slug)
+        changed_paths = await validate_pushed_tree_boundaries(
+            staged.stage_bare,
+            excluded_base_sha=pinned_main_sha,
+            new_sha=staged.new_sha,
+            entries=staged.entries,
+            scrubber=rt.scrubber,
+            forbid_symlink_prefixes=forbid_sym,
+        )
+        res = await submit_git_push(
+            rt,
+            ctx=ctx,
+            workspace_slug=target_ws.slug,
+            stage_bare=staged.stage_bare,
+            base_sha=staged.merge_base,
+            checked_sha=staged.new_sha,
+            changed_paths=changed_paths,
+            pinned_main_sha=pinned_main_sha,
+            ref_name=staged.ref_name,
+            summary=staged.commit_subject,
+            attempt_charged=True,
+        )
+    except SourdoughError as exc:
+        ref = staged.ref_name if staged is not None else fallback_ref
+        wire_msg = (
+            f"{exc.code}: internal Git staging error."
+            if isinstance(exc, InvariantError)
+            else f"{exc.code}: {exc.message}"
+        )
+        return build_receive_pack_response(
+            [(ref, wire_msg)],
+            sideband=sideband,
+            messages=_format_git_push_error_messages(exc),
+        )
+    finally:
+        if staged is not None:
+            shutil.rmtree(staged.stage_bare, ignore_errors=True)
+    status, chg_id = str(res["status"]), res.get("changeset_id")
+    if status == "merged":
+        msha = str(res.get("merge_sha", ""))[:12]
+        msg = f"Sourdough: landed changeset {chg_id} on {target_ws.default_branch} ({msha})."
+    elif status == "pending_audit":
+        msg = f"Sourdough: changeset {chg_id} queued for independent clean-room audit."
+    else:
+        msg = f"Sourdough: changeset {chg_id} held for founder approval ({res.get('proposal_id')})."
+    return build_receive_pack_response(
+        [(staged.ref_name, None)], sideband=sideband, messages=(msg,)
+    )
+
+
+async def handle_git_http_request(
+    rt: CompanyRuntime,
+    *,
+    bearer_token: str,
+    workspace_slug: str,
+    service: str,
+    advertise: bool,
+    raw_body: bytes = b"",
+    content_encoding: str | None = None,
+) -> tuple[bytes, str]:
+    """Authenticate and dispatch Worker Plane Git Smart-HTTP (`info/refs`, upload, receive)."""
+    ctx, ws, allow_ref = authorize_git_http_request(
+        rt, bearer_token=bearer_token, workspace_slug=workspace_slug, service=service
+    )
+    is_write = service == "git-receive-pack"
+    if advertise:
+        out = await run_pack_service(
+            pathlib.Path(ws.root_path),
+            service=("git-receive-pack" if is_write else "git-upload-pack"),
+            allow_ref=allow_ref,
+            advertise=True,
+        )
+        return out, f"application/x-{service}-advertisement"
+    body = decompress_git_body(raw_body, content_encoding)
+    if is_write:
+        return await _handle_receive_pack(
+            rt, ctx, ws, body
+        ), "application/x-git-receive-pack-result"
+    out = await run_pack_service(
+        pathlib.Path(ws.root_path), service="git-upload-pack", allow_ref=allow_ref, body=body
+    )
+    return out, "application/x-git-upload-pack-result"
 
 
 def _extract_submit_action(receipt_json: str | None) -> str:
@@ -1388,20 +1404,6 @@ def _extract_submit_action(receipt_json: str | None) -> str:
     return "complete"
 
 
-def _extract_expected_update_seq(receipt_json: str | None) -> int | None:
-    if not receipt_json:
-        return None
-    try:
-        parsed = json.loads(receipt_json)
-    except json.JSONDecodeError:
-        return None
-    if isinstance(parsed, dict):
-        raw_seq = parsed.get("expected_update_seq")
-        if isinstance(raw_seq, int) and not isinstance(raw_seq, bool) and raw_seq >= 0:
-            return raw_seq
-    return None
-
-
 async def _verify_and_land_audit(
     rt: CompanyRuntime,
     *,
@@ -1409,7 +1411,6 @@ async def _verify_and_land_audit(
     ws: WorkspaceRecord,
     chg: ChangesetRecord,
     audited_changeset_id: str,
-    expected_seq: int | None,
     submit_action: str,
 ) -> ChangesetRecord:
     pinned_main_sha = await resolve_ref_sha(
@@ -1427,7 +1428,6 @@ async def _verify_and_land_audit(
     return await land_changeset_three_step(
         rt,
         changeset_id=audited_changeset_id,
-        expected_update_seq=expected_seq,
         expected_branch_sha=pinned_main_sha,
         audited_by=ctx.agent_slug,
         close_work_done=(submit_action == "complete"),
@@ -1443,7 +1443,6 @@ async def _land_approved_audit_changeset(
     submit_action: str,
 ) -> ChangesetRecord:
     ws = get_workspace_by_id(rt, chg.workspace_id)
-    expected_seq = _extract_expected_update_seq(chg.check_receipt_json)
     try:
         landed = await _verify_and_land_audit(
             rt,
@@ -1451,7 +1450,6 @@ async def _land_approved_audit_changeset(
             ws=ws,
             chg=chg,
             audited_changeset_id=audited_changeset_id,
-            expected_seq=expected_seq,
             submit_action=submit_action,
         )
     except PausedError:
@@ -1477,7 +1475,7 @@ async def _land_approved_audit_changeset(
                 requeue_if_waiting_or_blocked=True,
             )
         raise
-    except ConflictError as exc:
+    except (ConflictError, ForbiddenError, ValidationError) as exc:
         with rt.db.write_tx() as tx:
             tx.execute(
                 """
@@ -1695,6 +1693,12 @@ async def _record_external_audit_verdict(
             evidence=evidence,
             now=now,
         )
+        if stale_err is not None:
+            tx.execute(
+                "UPDATE findings SET outcome = NULL, status = 'dismissed', updated_at = ? "
+                "WHERE finding_id = ?",
+                (now, finding.finding_id),
+            )
     rt.schedule_run_termination(ctx.run_id)
     rt.signal_wakeup()
     if stale_err is not None:
@@ -1973,19 +1977,6 @@ async def converge_merging_changesets(rt: CompanyRuntime) -> int:
                     WHERE work_id = ? AND status IN ('running', 'waiting', 'blocked')
                     """,
                     (now, chg.work_id),
-                )
-        if found_sha is not None and _extract_submit_action(chg.check_receipt_json) != "complete":
-            w_row = rt.db.fetchone(
-                "SELECT workspace_id FROM work WHERE work_id = ?", (chg.work_id,)
-            )
-            if w_row is not None:
-                await _sync_persistent_sandbox_after_checkpoint(
-                    rt,
-                    work_id=chg.work_id,
-                    is_primary_workspace=(chg.workspace_id == str(w_row["workspace_id"])),
-                    repo_path=pathlib.Path(ws.root_path),
-                    checked_sha=chg.checked_sha,
-                    merge_sha=found_sha,
                 )
         converged += 1
     return converged

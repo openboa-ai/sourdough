@@ -25,12 +25,12 @@ from sourdough.company.runtime import (
     write_audit,
 )
 from sourdough.company.triggers import evaluate_due_triggers
+from sourdough.company.verification_gate import settle_natural_exit_tx
 from sourdough.company.work import append_work_update_tx, wake_dependent_works_tx
 from sourdough.company.workspaces import get_workspace_by_id, get_workspace_by_slug
 from sourdough.domain.clock import format_utc, utc_day_key, utc_month_key
 from sourdough.domain.errors import (
     ConflictError,
-    ForbiddenError,
     InvariantError,
     NotFoundError,
     ValidationError,
@@ -47,7 +47,7 @@ from sourdough.domain.types import (
     WorkRecord,
 )
 from sourdough.platform.egress.llm_proxy import RegisteredProxyGrant
-from sourdough.platform.git_cli import clone_standalone, resolve_ref_sha, sync_or_detect_overlap
+from sourdough.platform.git_cli import clone_standalone, resolve_ref_sha
 from sourdough.platform.harnesses.registry import try_parse_session_id
 from sourdough.platform.host_files import rmtree_nofollow_force
 
@@ -461,8 +461,8 @@ _EXECUTE_DISCIPLINE_BLOCK: Final[str] = (
     "# Operating Discipline (see `company:skills/verification/SKILL.md`)\n"
     "- Exhaust authoritative primary records (workspace, ledger, and connected read-only sources) "
     "before mutating state or escalating externally.\n"
-    "- Keep changes strictly minimal: diff/read back live state before irreversible submits or "
-    "external writes, and verify boundary/negative cases with direct observation.\n"
+    "- Git `origin` is authenticated and live: commit and `git push` repository changes to "
+    "publish them through verification; exit cleanly when your work is complete.\n"
 )
 _AUDIT_DISCIPLINE_BLOCK: Final[str] = (
     "# Clean-Room Audit Mode (`mode=audit`)\n"
@@ -545,6 +545,7 @@ async def _prepare_run_clones(
     rt: CompanyRuntime,
     *,
     work: WorkRecord,
+    agent: AgentRecord,
     ws: WorkspaceRecord,
     company_ws: WorkspaceRecord,
     run_clone_root: pathlib.Path,
@@ -571,11 +572,16 @@ async def _prepare_run_clones(
         work_clone.mkdir(parents=True, exist_ok=True)
         return work, base_sha, work_clone, None, None
 
+    author_email = f"{agent.slug}@sourdough.local"
     wip_conflicted = await clone_standalone(
         repo_path,
         work_clone,
         commit_sha=base_sha,
+        remote_url=f"http://sourdough.local/git/{ws.slug}.git",
         default_branch=ws.default_branch,
+        checkout_branch=(work.mode == "execute"),
+        author_name=agent.name,
+        author_email=author_email,
         wip_ref=work.wip_ref,
         extra_fetch_refs=extra_fetch_refs,
     )
@@ -592,7 +598,11 @@ async def _prepare_run_clones(
             pathlib.Path(company_ws.root_path),
             company_clone,
             commit_sha=company_base_sha,
+            remote_url="http://sourdough.local/git/company.git",
             default_branch=company_ws.default_branch,
+            checkout_branch=True,
+            author_name=agent.name,
+            author_email=author_email,
             wip_ref=work.company_wip_ref,
         )
         if co_wip_conflicted:
@@ -605,11 +615,6 @@ async def _prepare_run_clones(
             if refreshed_co is not None:
                 work = refreshed_co
     return work, base_sha, work_clone, company_clone, company_base_sha
-
-
-_REBASE_FORCING_UPDATE_KINDS: Final[frozenset[str]] = frozenset(
-    {"merge_conflict", "proposal_fulfillment_failed", "proposal_merge_conflict"}
-)
 
 
 async def _can_reuse_persistent_clone(
@@ -638,73 +643,13 @@ def _persist_sandbox_bases_tx(
         )
 
 
-async def _sync_or_reclone_persistent_repo(
+async def _prepare_persistent_work_sandbox(
     rt: CompanyRuntime,
     *,
     work: WorkRecord,
+    agent: AgentRecord,
     ws: WorkspaceRecord,
-    clone_dir: pathlib.Path,
-    saved_base_sha: str | None,
-    wip_ref: str | None,
-    force_rebase: bool,
-    company_workspace: bool = False,
-) -> tuple[WorkRecord, str]:
-    repo_path = pathlib.Path(ws.root_path)
-    current_head = await resolve_ref_sha(repo_path, f"refs/heads/{ws.default_branch}")
-    reused_sha = await _can_reuse_persistent_clone(repo_path, clone_dir, saved_base_sha)
-    overlap: tuple[str, ...] = ()
-    sync_failed = False
-    if reused_sha is not None and not force_rebase:
-        if reused_sha == current_head:
-            return work, current_head
-        try:
-            synced, overlap = await sync_or_detect_overlap(
-                repo_path,
-                clone_dir,
-                rt.staging_dir,
-                old_base_sha=reused_sha,
-                new_base_sha=current_head,
-            )
-        except ForbiddenError, ValidationError, InvariantError, OSError:
-            synced, overlap, sync_failed = False, (), True
-        if synced:
-            return work, current_head
-
-    rmtree_nofollow_force(clone_dir)
-    if await clone_standalone(
-        repo_path,
-        clone_dir,
-        commit_sha=current_head,
-        default_branch=ws.default_branch,
-        wip_ref=wip_ref,
-    ):
-        refreshed = _record_wip_conflict_tx(
-            rt, work_id=work.work_id, base_sha=current_head, company_workspace=company_workspace
-        )
-        return (refreshed or work), current_head
-    if reused_sha is not None and (overlap or force_rebase or sync_failed):
-        ws_label = "company workspace" if company_workspace else "workspace"
-        note = (
-            f"Local {ws_label} edits overlapped newer main ({current_head[:8]}) on "
-            f"{list(overlap)[:5]}; reset to {current_head[:8]}."
-            if overlap
-            else f"Reset {ws_label} to current main ({current_head[:8]}) after conflict/rebase."
-        )
-        with rt.db.write_tx() as tx:
-            work = append_work_update_tx(
-                rt,
-                tx,
-                work_id=work.work_id,
-                actor_type="system",
-                actor_id="scheduler",
-                kind="workspace_rebased",
-                note=note,
-            )
-    return work, current_head
-
-
-async def _prepare_persistent_work_sandbox(
-    rt: CompanyRuntime, *, work: WorkRecord, ws: WorkspaceRecord, company_ws: WorkspaceRecord
+    company_ws: WorkspaceRecord,
 ) -> tuple[WorkRecord, str, pathlib.Path, pathlib.Path | None, str | None, pathlib.Path, bool]:
     sandbox_root = rt.sandboxes_dir / work.work_id
     work_clone, harness_home = sandbox_root / "repo", sandbox_root / "harness-home"
@@ -715,42 +660,37 @@ async def _prepare_persistent_work_sandbox(
     )
     if reused_sha is not None:
         harness_home.mkdir(mode=0o700, parents=True, exist_ok=True)
-        force_rebase = any(
-            u.seq > work.harness_session_update_seq and u.kind in _REBASE_FORCING_UPDATE_KINDS
-            for u in work.updates
-        )
-        work, base_sha = await _sync_or_reclone_persistent_repo(
-            rt,
-            work=work,
-            ws=ws,
-            clone_dir=work_clone,
-            saved_base_sha=work.sandbox_base_sha,
-            wip_ref=work.wip_ref,
-            force_rebase=force_rebase,
-        )
         company_clone: pathlib.Path | None = None
         company_base_sha: str | None = None
         if ws.kind == "attached_git":
             company_clone = sandbox_root / "company"
-            work, company_base_sha = await _sync_or_reclone_persistent_repo(
-                rt,
-                work=work,
-                ws=company_ws,
-                clone_dir=company_clone,
-                saved_base_sha=work.sandbox_company_base_sha,
-                wip_ref=work.company_wip_ref,
-                force_rebase=force_rebase,
-                company_workspace=True,
+            company_repo = pathlib.Path(company_ws.root_path)
+            company_base_sha = await _can_reuse_persistent_clone(
+                company_repo, company_clone, work.sandbox_company_base_sha
             )
-        if base_sha != work.sandbox_base_sha or company_base_sha != work.sandbox_company_base_sha:
-            _persist_sandbox_bases_tx(rt, work.work_id, base_sha, company_base_sha)
-        return work, base_sha, work_clone, company_clone, company_base_sha, harness_home, True
+            if company_base_sha is None:
+                rmtree_nofollow_force(company_clone)
+                company_base_sha = await resolve_ref_sha(
+                    company_repo, f"refs/heads/{company_ws.default_branch}"
+                )
+                await clone_standalone(
+                    company_repo,
+                    company_clone,
+                    commit_sha=company_base_sha,
+                    remote_url="http://sourdough.local/git/company.git",
+                    default_branch=company_ws.default_branch,
+                    checkout_branch=True,
+                    author_name=agent.name,
+                    author_email=f"{agent.slug}@sourdough.local",
+                )
+                _persist_sandbox_bases_tx(rt, work.work_id, reused_sha, company_base_sha)
+        return work, reused_sha, work_clone, company_clone, company_base_sha, harness_home, True
 
     rmtree_nofollow_force(sandbox_root)
     sandbox_root.mkdir(parents=True, exist_ok=True)
     harness_home.mkdir(mode=0o700, exist_ok=True)
     work, base_sha, work_clone, company_clone, company_base_sha = await _prepare_run_clones(
-        rt, work=work, ws=ws, company_ws=company_ws, run_clone_root=sandbox_root
+        rt, work=work, agent=agent, ws=ws, company_ws=company_ws, run_clone_root=sandbox_root
     )
     _persist_sandbox_bases_tx(rt, work.work_id, base_sha, company_base_sha)
     return work, base_sha, work_clone, company_clone, company_base_sha, harness_home, False
@@ -815,11 +755,14 @@ async def execute_claimed_run(
                 company_base_sha,
                 harness_home,
                 resumed_sandbox,
-            ) = await _prepare_persistent_work_sandbox(rt, work=work, ws=ws, company_ws=company_ws)
+            ) = await _prepare_persistent_work_sandbox(
+                rt, work=work, agent=agent, ws=ws, company_ws=company_ws
+            )
         else:
             work, base_sha, work_clone, company_clone, company_base_sha = await _prepare_run_clones(
                 rt,
                 work=work,
+                agent=agent,
                 ws=ws,
                 company_ws=company_ws,
                 run_clone_root=run_clone_root,
@@ -858,6 +801,7 @@ async def execute_claimed_run(
             company_clone_dir=company_clone,
             trace_id=trace_id,
             company_base_sha=company_base_sha,
+            observed_update_seq=work.latest_update_seq,
         )
         rt.mcp_tokens.register(ctx)
 
@@ -923,6 +867,8 @@ async def execute_claimed_run(
             persistent_home=is_persistent,
         )
         res = await rt.worker.run(spec)
+        live_ctx = rt.mcp_tokens.get_by_run(run_id)
+        obs_seq = live_ctx.observed_update_seq if live_ctx is not None else work.latest_update_seq
         _finalize_run(
             rt,
             work=work,
@@ -931,6 +877,7 @@ async def execute_claimed_run(
             trace_id=trace_id,
             res=res,
             used_resume_session=used_resume,
+            observed_update_seq=obs_seq,
         )
         finalized = True
     except BaseException as exc:
@@ -998,6 +945,20 @@ def _update_work_session_tx(
         )
 
 
+def _requeue_or_fail_work_tx(
+    rt: CompanyRuntime, tx: WriteTransaction, *, work_id: str, retries: int, now_iso: str
+) -> None:
+    next_st = "failed" if retries >= 3 else "queued"
+    tx.execute(
+        "UPDATE work SET status = ?, failure_retries = ?, lease_until = NULL, "
+        "completed_at = CASE WHEN ? = 'failed' THEN ? ELSE completed_at END, updated_at = ? "
+        "WHERE work_id = ?",
+        (next_st, retries, next_st, now_iso, now_iso, work_id),
+    )
+    if next_st == "failed":
+        wake_dependent_works_tx(rt, tx, finished_work_ids=(work_id,), terminal_status="failed")
+
+
 def _finalize_run(
     rt: CompanyRuntime,
     *,
@@ -1007,12 +968,14 @@ def _finalize_run(
     trace_id: str,
     res: WorkerRunResult,
     used_resume_session: bool = False,
+    observed_update_seq: int | None = None,
 ) -> None:
     now_dt = rt.clock.now()
     now_iso = format_utc(now_dt)
     day_k, mon_k = utc_day_key(now_dt), utc_month_key(now_dt)
     run_status = "interrupted" if res.killed else ("completed" if res.exit_code == 0 else "failed")
 
+    settled_natural_status: str | None = None
     with rt.db.write_tx() as tx:
         company = get_company_required(rt, tx=tx)
         run_cur = tx.execute(
@@ -1121,23 +1084,31 @@ def _finalize_run(
                         """,
                         (now_iso, work.work_id),
                     )
-                else:
-                    retries = int(w_row["failure_retries"]) + 1
-                    next_st = "failed" if retries >= 3 else "queued"
-                    tx.execute(
-                        """
-                        UPDATE work
-                        SET status = ?, failure_retries = ?, lease_until = NULL,
-                            completed_at = CASE WHEN ? = 'failed' THEN ? ELSE completed_at END,
-                            updated_at = ?
-                        WHERE work_id = ?
-                        """,
-                        (next_st, retries, next_st, now_iso, now_iso, work.work_id),
+                elif res.exit_code == 0 and work.mode == "execute":
+                    settled_natural_status = settle_natural_exit_tx(
+                        rt,
+                        tx,
+                        company=company,
+                        work=work,
+                        agent=agent,
+                        run_id=run_id,
+                        trace_id=trace_id,
+                        summary=res.summary or "",
+                        now=now_iso,
+                        observed_update_seq=(
+                            observed_update_seq
+                            if observed_update_seq is not None
+                            else work.latest_update_seq
+                        ),
                     )
-                    if next_st == "failed":
-                        wake_dependent_works_tx(
-                            rt, tx, finished_work_ids=(work.work_id,), terminal_status="failed"
-                        )
+                else:
+                    _requeue_or_fail_work_tx(
+                        rt,
+                        tx,
+                        work_id=work.work_id,
+                        retries=int(w_row["failure_retries"]) + 1,
+                        now_iso=now_iso,
+                    )
         _update_work_session_tx(
             tx,
             work=work,
@@ -1163,6 +1134,8 @@ def _finalize_run(
             },
             trace_id=trace_id,
         )
+    if settled_natural_status == "done":
+        rt.events.publish("work.completed", now_iso, {"work_id": work.work_id})
     rt.llm_proxy.mark_run_settled(run_id)
 
 

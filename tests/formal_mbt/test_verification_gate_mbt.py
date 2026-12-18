@@ -24,13 +24,14 @@ from sourdough.company.proposals import list_proposals, resolve_proposal
 from sourdough.company.runtime import (
     ActiveRunContext,
     CompanyRuntime,
+    get_company_required,
     row_to_changeset,
     row_to_work,
 )
 from sourdough.company.verification_gate import (
     converge_merging_changesets,
     record_audit_verdict,
-    submit_work,
+    settle_natural_exit_tx,
     undo_changeset,
 )
 from sourdough.company.work import create_work, record_finding, steer_work
@@ -43,17 +44,19 @@ from sourdough.domain.errors import ConflictError, ForbiddenError
 from sourdough.domain.ids import new_id
 from sourdough.domain.types import AgentRecord, CompanyPolicy, OperationRule, WorkspaceRecord
 from sourdough.platform.git_cli import (
+    fetch_verified_commit,
     merge_changeset_cas,
     resolve_ref_sha,
-    stage_mirror_commit,
 )
 from tests.formal_mbt.itf_loader import (
     as_int_map,
     as_str_map,
     bind_running_run_ctx,
+    commit_and_submit_clone,
     init_attached_git_repo,
     load_trace_states,
     make_mbt_runtime,
+    stage_clone_to_bare,
     verify_target_slots_present,
 )
 
@@ -219,7 +222,9 @@ class _VerificationGateHarness:
 
     async def _ensure_running_ctx(self, *, force_refresh: bool = False) -> ActiveRunContext:
         assert self.author is not None
-        row = self.rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (self.work_id,))
+        row = self.rt.db.fetchone(
+            "SELECT status, latest_update_seq FROM work WHERE work_id = ?", (self.work_id,)
+        )
         if force_refresh or (row is not None and str(row["status"]) != "running"):
             self.ctx = await bind_running_run_ctx(
                 self.rt,
@@ -228,6 +233,13 @@ class _VerificationGateHarness:
                 agent_slug="a1",
                 workspace_slug="attached",
             )
+        elif self.ctx is not None and row is not None:
+            live_seq = int(row["latest_update_seq"])
+            if self.ctx.observed_update_seq != live_seq:
+                self.rt.mcp_tokens.update_observed_seq(self.ctx.run_id, live_seq)
+                refreshed = self.rt.mcp_tokens.get_by_run(self.ctx.run_id)
+                if refreshed is not None:
+                    self.ctx = refreshed
         assert self.ctx is not None
         return self.ctx
 
@@ -241,7 +253,6 @@ class _VerificationGateHarness:
             "dirty_ws",
             "ledger_effect",
             "work_update",
-            "stale_seq_reject",
             "deny_cross_mem",
         }:
             await self._step_author_guards(kind, target)
@@ -266,7 +277,7 @@ class _VerificationGateHarness:
             "crash_recover_merge",
         }:
             await self._step_merge_and_proposal(kind, target, outcome, states=states, idx=idx)
-        elif kind in {"complete_done", "complete_no_op", "undo_changeset"}:
+        elif kind in {"complete_done", "undo_changeset"}:
             await self._step_terminal_and_undo(kind, target)
         elif kind == "pause_company":
             await pause_company(self.rt, reason="MBT pause")
@@ -302,30 +313,22 @@ class _VerificationGateHarness:
                 run_id=ctx.run_id,
                 agent_id=self.author.agent_id,
             )
-        elif kind == "stale_seq_reject":
-            with pytest.raises(ConflictError) as exc_stale:
-                await submit_work(self.rt, ctx=ctx, action="no_op", expected_update_seq=-1)
-            assert exc_stale.value.code == "stale_context"
         elif kind == "deny_cross_mem":
             assert ctx.company_clone_dir is not None
             bad = ctx.company_clone_dir / "memory" / "agents" / "a2" / "tamper.md"
             bad.parent.mkdir(parents=True, exist_ok=True)
             bad.write_text("tamper\n", encoding="utf-8")
             try:
-                row = self.rt.db.fetchone(
-                    "SELECT latest_update_seq FROM work WHERE work_id = ?", (self.work_id,)
-                )
-                seq = int(row["latest_update_seq"]) if row else 0
                 with pytest.raises(ForbiddenError):
-                    await submit_work(
+                    await commit_and_submit_clone(
                         self.rt,
                         ctx=ctx,
-                        action="checkpoint",
-                        expected_update_seq=seq,
                         workspace_slug="company",
+                        action="checkpoint",
+                        summary="tamper",
                     )
             finally:
-                bad.unlink(missing_ok=True)
+                await self._ensure_running_ctx(force_refresh=True)
 
     async def _step_external_audit(self, kind: str, *, outcome: str) -> None:
         assert self.auditor is not None
@@ -344,20 +347,23 @@ class _VerificationGateHarness:
                 path="/v1/check",
             )
             assert ok_act.status == "succeeded"
-            row = self.rt.db.fetchone(
-                "SELECT latest_update_seq FROM work WHERE work_id = ?", (self.work_id,)
-            )
-            seq = int(row["latest_update_seq"]) if row else 0
-            res = await submit_work(
-                self.rt,
-                ctx=ctx,
-                action="complete",
-                expected_update_seq=seq,
-                summary=f"External work done {self.edit_seq}",
-                workspace_slug="attached",
-            )
-            expected_status = "pending_proposal" if outcome == "proposal" else "pending_audit"
-            assert res["status"] == expected_status
+            with self.rt.db.write_tx() as tx:
+                company = get_company_required(self.rt, tx=tx)
+                w_row = tx.fetchone("SELECT * FROM work WHERE work_id = ?", (self.work_id,))
+                assert w_row is not None
+                settled = settle_natural_exit_tx(
+                    self.rt,
+                    tx,
+                    company=company,
+                    work=row_to_work(dict(w_row)),
+                    agent=self.author,
+                    run_id=ctx.run_id,
+                    trace_id=ctx.trace_id,
+                    summary=f"External work done {self.edit_seq}",
+                    now=self.rt.now_iso(),
+                )
+            expected_status = "blocked" if outcome == "proposal" else "waiting"
+            assert settled == expected_status
             return
 
         a_row = self.rt.db.fetchone(
@@ -435,16 +441,12 @@ class _VerificationGateHarness:
             f = ctx.work_clone_dir / "src" / "code.py"
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(f"V = {self.edit_seq}\n", encoding="utf-8")
-            row = self.rt.db.fetchone(
-                "SELECT latest_update_seq FROM work WHERE work_id = ?", (self.work_id,)
-            )
-            seq = int(row["latest_update_seq"]) if row else 0
-            res = await submit_work(
+            res = await commit_and_submit_clone(
                 self.rt,
                 ctx=ctx,
-                action="checkpoint",
-                expected_update_seq=seq,
                 workspace_slug="attached",
+                action="checkpoint",
+                summary=f"Update code {self.edit_seq}",
             )
             self.cs_ids["c1"] = str(res["changeset_id"])
         elif kind == "audit_read_check":
@@ -614,34 +616,33 @@ class _VerificationGateHarness:
         note_f.parent.mkdir(parents=True, exist_ok=True)
         note_f.write_text(f"Note {self.edit_seq}\n", encoding="utf-8")
         if not _will_crash_before_phase_c(states, idx, "c2"):
-            row = self.rt.db.fetchone(
-                "SELECT latest_update_seq FROM work WHERE work_id = ?", (self.work_id,)
-            )
-            seq = int(row["latest_update_seq"]) if row else 0
-            res = await submit_work(
+            res = await commit_and_submit_clone(
                 self.rt,
                 ctx=ctx,
-                action="checkpoint",
-                expected_update_seq=seq,
                 workspace_slug="company",
+                action="checkpoint",
+                summary=f"Note {self.edit_seq}",
             )
             assert res["status"] == "merged"
             self.cs_ids["c2"] = str(res["changeset_id"])
             self.pre_landed.add("c2")
             return
+        import shutil
+
         repo = pathlib.Path(self.company_ws.root_path)
-        base_sha = await resolve_ref_sha(repo, "refs/heads/main")
         chg_id = new_id("changeset")
-        checked_sha, _ = await stage_mirror_commit(
-            repo,
-            ctx.company_clone_dir,
-            self.rt.staging_dir,
-            base_sha=base_sha,
-            target_ref=f"refs/changesets/{chg_id}",
-            commit_message=f"Stage {chg_id}",
-            author_name="Author",
-            author_email="a1@sourdough.local",
+        stage_bare, base_sha, checked_sha, _ = await stage_clone_to_bare(
+            self.rt,
+            repo_path=repo,
+            clone_dir=ctx.company_clone_dir,
+            message=f"Stage {chg_id}",
         )
+        try:
+            await fetch_verified_commit(
+                repo, stage_bare, commit_sha=checked_sha, target_ref=f"refs/changesets/{chg_id}"
+            )
+        finally:
+            shutil.rmtree(stage_bare, ignore_errors=True)
         mrg_id = f"mrg_{new_id('changeset')[4:]}"
         now = self.rt.now_iso()
         with self.rt.db.write_tx() as tx:
@@ -744,35 +745,26 @@ class _VerificationGateHarness:
                 await self._ensure_running_ctx(force_refresh=(str(chg_row["status"]) == "merged"))
 
     async def _step_terminal_and_undo(self, kind: str, target: str) -> None:
+        assert self.author is not None
         if kind == "complete_done":
             update_company_policy(self.rt, {"audit_external_actions": False})
             ctx = await self._ensure_running_ctx()
-            row = self.rt.db.fetchone(
-                "SELECT latest_update_seq FROM work WHERE work_id = ?", (self.work_id,)
-            )
-            seq = int(row["latest_update_seq"]) if row else 0
-            res = await submit_work(
-                self.rt,
-                ctx=ctx,
-                action="complete",
-                expected_update_seq=seq,
-                workspace_slug="attached",
-            )
-            assert res["status"] == "done"
-        elif kind == "complete_no_op":
-            ctx = await self._ensure_running_ctx()
-            row = self.rt.db.fetchone(
-                "SELECT latest_update_seq FROM work WHERE work_id = ?", (self.work_id,)
-            )
-            seq = int(row["latest_update_seq"]) if row else 0
-            res = await submit_work(
-                self.rt,
-                ctx=ctx,
-                action="no_op",
-                expected_update_seq=seq,
-                workspace_slug="attached",
-            )
-            assert res["status"] == "no_op"
+            with self.rt.db.write_tx() as tx:
+                company = get_company_required(self.rt, tx=tx)
+                w_row = tx.fetchone("SELECT * FROM work WHERE work_id = ?", (self.work_id,))
+                assert w_row is not None
+                settled = settle_natural_exit_tx(
+                    self.rt,
+                    tx,
+                    company=company,
+                    work=row_to_work(dict(w_row)),
+                    agent=self.author,
+                    run_id=ctx.run_id,
+                    trace_id=ctx.trace_id,
+                    summary="Natural exit done",
+                    now=self.rt.now_iso(),
+                )
+            assert settled == "done"
         elif kind == "undo_changeset":
             chg_id = self.cs_ids[target]
             rec, already = await undo_changeset(self.rt, changeset_id=chg_id)
@@ -796,11 +788,8 @@ class _VerificationGateHarness:
         w_row = self.rt.db.fetchone("SELECT * FROM work WHERE work_id = ?", (self.work_id,))
         assert w_row is not None
         w_st = row_to_work(dict(w_row)).status
-        q_ws = str(st["workStatus"])
-        if q_ws == "WDone":
+        if str(st["workStatus"]) == "WDone":
             assert w_st == "done"
-        elif q_ws == "WNoOp":
-            assert w_st == "no_op"
 
 
 @pytest.mark.formal_mbt

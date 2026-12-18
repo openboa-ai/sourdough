@@ -1,9 +1,9 @@
 // Single-source Quint formal protocol model for Sourdough's Verification Gate:
-// Dual-Plane Workspaces (company + attached_git), multi-Changeset (0..N per Work),
-// 3-step CAS merge & crash convergence, clean-room audit auto-convergence,
-// 3-Plane Memory isolation, no_op & no_observable_effect guards, and idempotent [Undo].
+// Dual-Plane Workspaces (company + attached_git), authenticated Git Smart-HTTP pushes
+// (0..N Changesets per Work), natural exit settlement, 3-step CAS merge & crash convergence,
+// clean-room audit auto-convergence, 3-Plane Memory isolation, and idempotent [Undo].
 module verification_gate {
-  type WorkStatus = WRunning | WWaitingAudit | WBlockedProposal | WDone | WNoOp | WCancelled
+  type WorkStatus = WRunning | WWaitingAudit | WBlockedProposal | WDone | WCancelled
   type ChangesetStatus =
     | CNone | CPendingAudit | CPendingProposal | CMerging | CMerged | CRejected | CReverted
 
@@ -11,7 +11,6 @@ module verification_gate {
     companyStatus: str,
     workStatus: WorkStatus,
     latestSeq: int,
-    authorSeenSeq: int,
     proposalPinnedRev: int,
     hasLedgerEffect: bool,
     dirtyWs: str -> bool,
@@ -52,7 +51,6 @@ module verification_gate {
       companyStatus: "active",
       workStatus: WRunning,
       latestSeq: 0,
-      authorSeenSeq: 0,
       proposalPinnedRev: 0,
       hasLedgerEffect: false,
       dirtyWs: Map("attached" -> false, "company" -> false),
@@ -101,19 +99,6 @@ module verification_gate {
     st' = { ...st, latestSeq: st.latestSeq + 1, lastOp: { kind: "work_update", target: "w1", outcome: "" } },
   }
 
-  // Author rejects stale_context when expected_update_seq < latest_update_seq, then syncs authorSeenSeq
-  action rejectStaleSeqAndSync: bool = all {
-    st.companyStatus == "active",
-    st.workStatus == WRunning,
-    st.authorSeenSeq < st.latestSeq,
-    st' = {
-      ...st,
-      authorSeenSeq: st.latestSeq,
-      obs: st.obs.union(Set("stale_seq_rejected")),
-      lastOp: { kind: "stale_seq_reject", target: "w1", outcome: "stale_context" },
-    },
-  }
-
   // Clean-room audit may perform policy-allowed external read-only check (never external_write)
   action auditExternalReadVerify: bool = all {
     st.companyStatus == "active",
@@ -130,13 +115,12 @@ module verification_gate {
     },
   }
 
-  // Policy-enabled zero-diff external-action complete clears through Tier-1 clean-room audit
+  // Policy-enabled zero-diff external-action natural exit clears through Tier-1 clean-room audit
   action submitExternalCompleteForAuditOrProposal: bool = {
     val overLimit = st.auditRounds >= MAX_AUDIT_ROUNDS
     all {
       st.companyStatus == "active",
       st.workStatus == WRunning,
-      st.authorSeenSeq == st.latestSeq,
       not(anyDirty(st.dirtyWs)),
       mergedCount(st.csStatus) == 0,
       st.hasLedgerEffect,
@@ -247,7 +231,6 @@ module verification_gate {
     all {
       st.companyStatus == "active",
       st.workStatus == WRunning,
-      st.authorSeenSeq == st.latestSeq,
       st.dirtyWs.get("attached"),
       st.csStatus.get("c1") == CNone or st.csStatus.get("c1") == CRejected,
       st' = {
@@ -295,7 +278,6 @@ module verification_gate {
   action submitC2CheckpointPhaseA: bool = all {
     st.companyStatus == "active",
     st.workStatus == WRunning,
-    st.authorSeenSeq == st.latestSeq,
     st.dirtyWs.get("company"),
     st.c2MemOwner == AUTHOR,
     st.csStatus.get("c2") == CNone,
@@ -374,7 +356,6 @@ module verification_gate {
       st.companyStatus == "active",
       st.workStatus == WRunning,
       not(anyDirty(st.dirtyWs)),
-      mergedCount(st.csStatus) > 0 or st.hasLedgerEffect,
       st' = {
         ...st,
         workStatus: WDone,
@@ -382,13 +363,6 @@ module verification_gate {
         lastOp: { kind: "complete_done", target: "w1", outcome: if (ledgerOnly) "ledger_only" else "with_changesets" },
       },
     }
-  }
-
-  action completeWorkNoOp: bool = all {
-    st.companyStatus == "active",
-    st.workStatus == WRunning,
-    not(anyDirty(st.dirtyWs)),
-    st' = { ...st, workStatus: WNoOp, obs: st.obs.union(Set("clean_no_op")), lastOp: { kind: "complete_no_op", target: "w1", outcome: "no_op" } },
   }
 
   action undoChangeset(c: str): bool = {
@@ -419,7 +393,6 @@ module verification_gate {
     { nondet ws = oneOf(Set("attached", "company")); authorDirtyWorkspace(ws) },
     authorRecordLedgerEffect,
     arriveWorkUpdate,
-    rejectStaleSeqAndSync,
     auditExternalReadVerify,
     submitExternalCompleteForAuditOrProposal,
     peerAuditExternalApprove,
@@ -435,7 +408,6 @@ module verification_gate {
     { nondet c = oneOf(CHANGESETS); mergePhaseCCommit(c) },
     { nondet c = oneOf(CHANGESETS); crashAndRecoverMerge(c) },
     completeWorkDone,
-    completeWorkNoOp,
     { nondet c = oneOf(CHANGESETS); undoChangeset(c) },
     pauseCompany,
     resumeCompany,
@@ -457,30 +429,6 @@ module verification_gate {
       st.companyStatus == "active", st.workStatus == WWaitingAudit, st.csStatus.get("c1") == CPendingAudit,
       st' = { ...st, csAuditor: st.csAuditor.set("c1", AUTHOR), csAuditedRev: st.csAuditedRev.set("c1", st.csCheckedRev.get("c1") - 1),
               csStatus: st.csStatus.set("c1", CMerging), csPendingMerge: st.csPendingMerge.set("c1", true) },
-    },
-  }
-
-  action mutantNoOpDropsDirtyDiffStep = any {
-    authorDirtyWorkspace("attached"),
-    all {
-      st.companyStatus == "active", st.workStatus == WRunning, anyDirty(st.dirtyWs),
-      st' = { ...st, workStatus: WNoOp },
-    },
-  }
-
-  action mutantEmptyDoneWithoutEffectStep = all {
-    st.companyStatus == "active", st.workStatus == WRunning, mergedCount(st.csStatus) == 0, not(st.hasLedgerEffect),
-    st' = { ...st, workStatus: WDone },
-  }
-
-  action mutantStaleSeqMergeStep = any {
-    authorDirtyWorkspace("company"),
-    arriveWorkUpdate,
-    all {
-      st.companyStatus == "active", st.workStatus == WRunning, st.authorSeenSeq < st.latestSeq,
-      st.dirtyWs.get("company"), st.csStatus.get("c2") == CNone,
-      st' = { ...st, csStatus: st.csStatus.set("c2", CMerging), csPendingMerge: st.csPendingMerge.set("c2", true),
-              tripped: st.tripped.union(Set("stale_seq_merge")) },
     },
   }
 
@@ -515,8 +463,6 @@ module verification_gate {
       implies (st.extAuditAuditor == PEER_AUDITOR or st.extAuditAuditor == "founder"),
     st.extAuditPending implies st.workStatus == WWaitingAudit,
     st.extProposalPending implies st.workStatus == WBlockedProposal,
-    st.workStatus == WNoOp implies not(anyDirty(st.dirtyWs)),
-    st.workStatus == WDone implies (mergedCount(st.csStatus) > 0 or st.hasLedgerEffect),
     CHANGESETS.forall(c => st.csRevertCount.get(c) <= 1),
     CHANGESETS.forall(c => (st.csStatus.get(c) == CReverted) == (st.csRevertCount.get(c) == 1)),
     CHANGESETS.forall(c => st.csPendingMerge.get(c) == (st.csStatus.get(c) == CMerging)),
@@ -528,12 +474,10 @@ module verification_gate {
   val reachedAuditChangesRequestedThenReworked: bool = st.obs.contains("audit_reworked")
   val reachedAuditRoundLimitEscalatedProposal: bool = st.obs.contains("audit_limit_escalated")
   val reachedLedgerOnlyDoneWithoutChangeset: bool = st.obs.contains("ledger_only_done")
-  val reachedCleanNoOpTerminal: bool = st.obs.contains("clean_no_op")
   val reachedPhaseBCrashConverged: bool = st.obs.contains("phase_b_converged")
   val reachedPhaseACrashRolledBack: bool = st.obs.contains("phase_a_rolled_back")
   val reachedIdempotentChangesetUndo: bool = st.obs.contains("idempotent_undo")
   val reachedCrossAgentMemoryDenied: bool = st.obs.contains("cross_mem_denied")
-  val reachedStaleSeqSubmitRejected: bool = st.obs.contains("stale_seq_rejected")
   val reachedProposalApprovedLanded: bool = st.obs.contains("proposal_approved_landed")
   val reachedProposalStaleShaRefused: bool = st.obs.contains("proposal_stale_refused")
   val reachedAuditReadAllowed: bool = st.obs.contains("audit_read_allowed")

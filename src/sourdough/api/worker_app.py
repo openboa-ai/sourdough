@@ -1,4 +1,4 @@
-"""Dedicated internal Worker Plane FastAPI app: strictly `/mcp` and `/llm-proxy` ONLY."""
+"""Dedicated internal Worker Plane FastAPI app: `/mcp`, `/llm-proxy`, and `/git` ONLY."""
 
 from __future__ import annotations
 
@@ -10,7 +10,12 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from sourdough.api.auth import extract_bearer_token
 from sourdough.company.mcp_tools import handle_mcp_jsonrpc
+from sourdough.company.verification_gate import (
+    authorize_git_http_request,
+    handle_git_http_request,
+)
 from sourdough.domain.errors import SourdoughError, ValidationError
+from sourdough.platform.git_http import MAX_GIT_HTTP_BODY_BYTES, extract_git_auth_token
 
 if TYPE_CHECKING:
     from sourdough.company.runtime import CompanyRuntime
@@ -27,8 +32,19 @@ def _extract_proxy_token(request: Request) -> str:
     return extract_bearer_token(None)
 
 
+async def _read_bounded_body(request: Request) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > MAX_GIT_HTTP_BODY_BYTES:
+            raise ValidationError("git_payload_too_large", "Git HTTP payload exceeds 64 MiB.")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 def create_worker_app(rt: CompanyRuntime) -> FastAPI:
-    """Construct isolated Worker Plane app serving strictly `/mcp` and `/llm-proxy`."""
+    """Construct isolated Worker Plane app serving `/mcp`, `/llm-proxy`, and `/git`."""
     app = FastAPI(title="Sourdough Worker Plane", docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.exception_handler(SourdoughError)
@@ -68,5 +84,33 @@ def create_worker_app(rt: CompanyRuntime) -> FastAPI:
             status_code=streamed.status_code,
             media_type=streamed.content_type,
         )
+
+    @app.get("/git/{workspace_slug}.git/info/refs")
+    async def _git_info_refs(workspace_slug: str, request: Request) -> Response:
+        payload, media = await handle_git_http_request(
+            rt,
+            bearer_token=extract_git_auth_token(request.headers.get("authorization")),
+            workspace_slug=workspace_slug,
+            service=request.query_params.get("service", ""),
+            advertise=True,
+        )
+        return Response(content=payload, media_type=media, headers={"Cache-Control": "no-cache"})
+
+    @app.post("/git/{workspace_slug}.git/{service}")
+    async def _git_rpc(workspace_slug: str, service: str, request: Request) -> Response:
+        token = extract_git_auth_token(request.headers.get("authorization"))
+        authorize_git_http_request(
+            rt, bearer_token=token, workspace_slug=workspace_slug, service=service
+        )
+        payload, media = await handle_git_http_request(
+            rt,
+            bearer_token=token,
+            workspace_slug=workspace_slug,
+            service=service,
+            advertise=False,
+            raw_body=await _read_bounded_body(request),
+            content_encoding=request.headers.get("content-encoding"),
+        )
+        return Response(content=payload, media_type=media, headers={"Cache-Control": "no-cache"})
 
     return app
