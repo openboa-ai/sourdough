@@ -11,8 +11,14 @@ import {
 } from "@openboa/yogurt";
 import { HonestRealityTray } from "@openboa/yogurt/agent-kit";
 import { useState } from "react";
-import type { BriefingSnapshot, PresenceState } from "../../api/types";
+import type {
+  BriefingSnapshot,
+  PresenceState,
+  ProposalRecord,
+  ResolveProposalInput,
+} from "../../api/types";
 import { formatMicrosUsd, formatShortTimestamp } from "../../shared/money";
+import { ProposalsSection } from "./proposals-section";
 
 interface BriefingScreenProps {
   readonly briefing: BriefingSnapshot;
@@ -21,6 +27,10 @@ interface BriefingScreenProps {
   readonly onRefresh: () => void;
   readonly onPause: (reason: string) => Promise<void>;
   readonly onResume: () => Promise<void>;
+  readonly onResolveProposal: (
+    proposalId: string,
+    input: ResolveProposalInput,
+  ) => Promise<ProposalRecord>;
 }
 
 const PRESENCE_META: Record<PresenceState, { readonly label: string; readonly tone: Tone }> = {
@@ -37,6 +47,7 @@ export function BriefingScreen({
   onRefresh,
   onPause,
   onResume,
+  onResolveProposal,
 }: BriefingScreenProps) {
   const [pauseOpen, setPauseOpen] = useState(false);
   const [pauseReason, setPauseReason] = useState("Founder inspection pause");
@@ -154,6 +165,8 @@ export function BriefingScreen({
           source="SQLite WAL"
         />
       </div>
+
+      <ProposalsSection proposals={briefing.pending_proposals} onResolve={onResolveProposal} />
 
       <ConfirmDialog
         open={pauseOpen}

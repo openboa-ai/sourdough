@@ -10,7 +10,7 @@ import httpx
 import pytest
 from scripts.generate_client_schema import OUTPUT_PATH, render_client_schema
 
-from sourdough.api.schemas import BriefingResponse
+from sourdough.api.schemas import BriefingResponse, ProposalResponse
 from sourdough.company.company import init_company
 from sourdough.server import ServerConfig, SourdoughServer
 
@@ -25,10 +25,10 @@ def test_generated_client_schema_is_in_sync() -> None:
 
 
 @pytest.mark.asyncio
-async def test_live_briefing_response_conforms_to_canonical_schema(
+async def test_live_briefing_and_proposal_resolve_conform_to_canonical_schema(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Live `GET /api/v1/briefing` including nullable `work_id` proposals validates strictly."""
+    """Live Briefing and Proposal CAS resolution responses validate strictly."""
     srv = SourdoughServer(ServerConfig(company_dir=tmp_path / "company"))
     try:
         rt = srv.runtime
@@ -59,18 +59,27 @@ async def test_live_briefing_response_conforms_to_canonical_schema(
                     now,
                 ),
             )
+        headers = {"Authorization": f"Bearer {srv.host_token}"}
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=srv.control_app),
             base_url="http://127.0.0.1:4310",
         ) as client:
-            resp = await client.get(
-                "/api/v1/briefing",
-                headers={"Authorization": f"Bearer {srv.host_token}"},
+            briefing_resp = await client.get("/api/v1/briefing", headers=headers)
+            assert briefing_resp.status_code == 200
+            briefing = BriefingResponse.model_validate(briefing_resp.json())
+            resolve_resp = await client.post(
+                "/api/v1/proposals/prp_company_level_01/resolve",
+                headers=headers,
+                json={
+                    "action": "approve",
+                    "expected_payload_sha256": payload_sha,
+                    "resolution_note": "Confirmed",
+                },
             )
-        assert resp.status_code == 200
-        parsed = BriefingResponse.model_validate(resp.json())
-        assert parsed.company_name == "Schema Parity Co"
-        assert len(parsed.pending_proposals) == 1
-        assert parsed.pending_proposals[0].work_id is None
+            assert resolve_resp.status_code == 200
+            resolved = ProposalResponse.model_validate(resolve_resp.json())
+        assert briefing.company_name == "Schema Parity Co"
+        assert briefing.pending_proposals[0].work_id is None
+        assert resolved.status == "approved"
     finally:
         srv.db.close()

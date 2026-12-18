@@ -141,13 +141,17 @@ class CancelWorkRequest(StrictModel):
     reason: str = "Cancelled by founder"
 
 
+ResolutionAction = Literal["approve", "steer", "reject", "reconcile"]
+ReconcileOutcome = Literal["succeeded", "failed"]
+
+
 class ResolveProposalRequest(StrictModel):
     """`POST /api/v1/proposals/{proposal_id}/resolve` payload."""
 
-    action: Literal["approve", "steer", "reject", "reconcile"]
+    action: ResolutionAction
     expected_payload_sha256: str
     resolution_note: str = ""
-    reconcile_outcome: Literal["succeeded", "failed"] | None = None
+    reconcile_outcome: ReconcileOutcome | None = None
 
 
 class UpsertSecretRequest(StrictModel):

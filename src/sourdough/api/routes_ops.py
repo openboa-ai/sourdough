@@ -14,6 +14,7 @@ from sourdough.api.schemas import (
     CreateConnectorRequest,
     CreateWorkRequest,
     IngestSignalRequest,
+    ProposalResponse,
     ResolveProposalRequest,
     SteerWorkRequest,
     UpdateConnectorRequest,
@@ -118,7 +119,7 @@ def _register_governance_routes(router: APIRouter, rt: CompanyRuntime) -> None:
     def _list_proposals(status: str | None = None, limit: int = 100) -> dict[str, object]:
         return {"items": to_json_dict(list_proposals(rt, status=status, limit=limit))}
 
-    @router.post("/proposals/{proposal_id}/resolve")
+    @router.post("/proposals/{proposal_id}/resolve", response_model=ProposalResponse)
     async def _resolve_proposal(proposal_id: str, body: ResolveProposalRequest) -> object:
         rec = await resolve_proposal(
             rt,

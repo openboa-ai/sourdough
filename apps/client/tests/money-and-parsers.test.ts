@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { parseBriefingSnapshot } from "../src/api/types.ts";
-import { formatMicrosUsd, formatShortTimestamp } from "../src/shared/money.ts";
+import { formatLosslessJson, formatMicrosUsd, formatShortTimestamp } from "../src/shared/money.ts";
 
 test("formatMicrosUsd uses exact integer micro-USD formatting without float drift", () => {
   assert.equal(formatMicrosUsd(0), "$0.00");
@@ -19,6 +19,12 @@ test("formatMicrosUsd uses exact integer micro-USD formatting without float drif
 test("formatShortTimestamp formats valid ISO timestamps and preserves fallback", () => {
   assert.equal(formatShortTimestamp(null), "\u2014");
   assert.equal(formatShortTimestamp("2026-12-18T16:32:40Z"), "2026-12-18 16:32 UTC");
+});
+
+test("formatLosslessJson preserves integers above Number.MAX_SAFE_INTEGER verbatim", () => {
+  const formatted = formatLosslessJson('{"amount_micros":9007199254740993,"note":"a:b,c"}');
+  assert.match(formatted, /9007199254740993/);
+  assert.match(formatted, /"a:b,c"/);
 });
 
 test("boundary parsers validate canonical Briefing snapshots including nullable proposal work_id", () => {

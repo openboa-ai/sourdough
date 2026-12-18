@@ -68,7 +68,55 @@ async function waitForUrl(url, timeoutMs = 15_000) {
 }
 
 function createControlPlaneStub() {
-  const state = { status: "active", pauseReason: null, failResumeOnce: false };
+  const proposalSha = "a".repeat(64);
+  const reconcileSha = "b".repeat(64);
+  const state = {
+    status: "active",
+    pauseReason: null,
+    failResumeOnce: false,
+    failApproveOnce: true,
+    resolvedBodies: [],
+    proposals: [
+      {
+        proposal_id: "prp_01",
+        work_id: null,
+        run_id: null,
+        agent_id: null,
+        external_action_id: null,
+        dedup_key: null,
+        stop_kind: "financial_threshold",
+        action_kind: "decision",
+        title: "Approve monthly threshold",
+        summary: "Company-level stop with nullable work_id",
+        payload_json: '{"amount_micros":250000000}',
+        payload_sha256: proposalSha,
+        status: "pending",
+        resolution_note: null,
+        fulfillment_status: "none",
+        created_at: "2026-12-18T16:00:00Z",
+        resolved_at: null,
+      },
+      {
+        proposal_id: "prp_02",
+        work_id: "wrk_02",
+        run_id: "run_02",
+        agent_id: "agt_01",
+        external_action_id: "act_02",
+        dedup_key: null,
+        stop_kind: "unresolvable_deadlock",
+        action_kind: "external_action",
+        title: "Reconcile uncertain vendor post",
+        summary: "Query-first probe returned inconclusive status",
+        payload_json: '{"reconcile_probe_status":"inconclusive","external_action_id":"act_02"}',
+        payload_sha256: reconcileSha,
+        status: "pending",
+        resolution_note: null,
+        fulfillment_status: "none",
+        created_at: "2026-12-18T16:05:00Z",
+        resolved_at: null,
+      },
+    ],
+  };
 
   function buildBriefing() {
     return {
@@ -76,28 +124,8 @@ function createControlPlaneStub() {
       company_name: "Acme Autonomous",
       status: state.status,
       pause_reason: state.pauseReason,
-      presence: "waiting_on_you",
-      pending_proposals: [
-        {
-          proposal_id: "prp_01",
-          work_id: null,
-          run_id: null,
-          agent_id: null,
-          external_action_id: null,
-          dedup_key: null,
-          stop_kind: "financial_threshold",
-          action_kind: "decision",
-          title: "Approve monthly threshold",
-          summary: "Company-level stop with nullable work_id",
-          payload_json: '{"amount_micros":250000000}',
-          payload_sha256: "a".repeat(64),
-          status: "pending",
-          resolution_note: null,
-          fulfillment_status: "none",
-          created_at: "2026-12-18T16:00:00Z",
-          resolved_at: null,
-        },
-      ],
+      presence: state.proposals.length > 0 ? "waiting_on_you" : "working",
+      pending_proposals: state.proposals,
       completed_work: [
         { work_id: "wrk_01", title: "Daily close", completed_at: "2026-12-18T15:00:00Z" },
       ],
@@ -137,6 +165,38 @@ function createControlPlaneStub() {
     writeJson(res, 200, { status: state.status });
   }
 
+  function handleResolveProposal(proposalId, res, bodyText) {
+    const body = JSON.parse(bodyText || "{}");
+    state.resolvedBodies.push({ proposalId, ...body });
+    const prop = state.proposals.find((p) => p.proposal_id === proposalId);
+    if (!prop || body.expected_payload_sha256 !== prop.payload_sha256) {
+      writeJson(res, 409, { error: { code: "cas_mismatch", message: "Payload hash mismatch." } });
+      return;
+    }
+    if (proposalId === "prp_01" && state.failApproveOnce) {
+      state.failApproveOnce = false;
+      writeJson(res, 409, {
+        error: { code: "stale_payload_sha256", message: "Proposal revision changed." },
+      });
+      return;
+    }
+    const statusMap = {
+      approve: "approved",
+      steer: "steered",
+      reject: "rejected",
+      reconcile: "reconciled",
+    };
+    const updated = {
+      ...prop,
+      status: statusMap[body.action] ?? "rejected",
+      resolution_note: body.resolution_note ?? null,
+      fulfillment_status: body.reconcile_outcome === "failed" ? "failed" : "completed",
+      resolved_at: "2026-12-18T16:20:00Z",
+    };
+    state.proposals = state.proposals.filter((p) => p.proposal_id !== proposalId);
+    writeJson(res, 200, updated);
+  }
+
   function handleAuthorized(req, res, bodyText) {
     if (req.method === "GET" && req.url === "/api/v1/briefing") {
       writeJson(res, 200, buildBriefing());
@@ -148,6 +208,12 @@ function createControlPlaneStub() {
     }
     if (req.method === "POST" && req.url === "/api/v1/company/resume") {
       handleResume(res);
+      return;
+    }
+    const resolveMatch =
+      req.method === "POST" && req.url?.match(/^\/api\/v1\/proposals\/([^/]+)\/resolve$/);
+    if (resolveMatch?.[1]) {
+      handleResolveProposal(resolveMatch[1], res, bodyText);
       return;
     }
     writeJson(res, 404, { error: { code: "not_found", message: "Unknown endpoint." } });
@@ -282,6 +348,33 @@ async function clickButton(cdp, label) {
   })()`);
 }
 
+async function holdButton(cdp, label, holdMs = 1_400) {
+  const pos = await cdp.evalJson(`(() => {
+    const btn = [...document.querySelectorAll("button")].find((b) =>
+      b.textContent?.includes(${JSON.stringify(label)}),
+    );
+    if (!btn) throw new Error("Missing button: " + ${JSON.stringify(label)});
+    btn.scrollIntoView({ block: "center" });
+    const r = btn.getBoundingClientRect();
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
+  })()`);
+  await cdp.send("Input.dispatchMouseEvent", {
+    type: "mousePressed",
+    x: pos.x,
+    y: pos.y,
+    button: "left",
+    clickCount: 1,
+  });
+  await new Promise((r) => setTimeout(r, holdMs));
+  await cdp.send("Input.dispatchMouseEvent", {
+    type: "mouseReleased",
+    x: pos.x,
+    y: pos.y,
+    button: "left",
+    clickCount: 1,
+  });
+}
+
 test("vite.config.ts enforces loopback proxy allowlist, cors: false, and zero injected auth", () => {
   const rejected = spawnSync(
     process.execPath,
@@ -397,6 +490,7 @@ test("live browser supervision flow, accessibility landmarks, and zero console/p
     await submitToken(cdp, VALID_TOKEN);
     const briefingText = await cdp.waitForText("Acme Autonomous");
     assert.match(briefingText, /Waiting on you/);
+    assert.match(briefingText, /Company-wide/);
     assert.match(briefingText, /\$1\.50/);
     assert.match(briefingText, /\$12\.34/);
     assert.match(briefingText, /\$250\.00/);
@@ -414,6 +508,21 @@ test("live browser supervision flow, accessibility landmarks, and zero console/p
       overflow: false,
     });
 
+    await holdButton(cdp, "Approve action");
+    const after409 = await cdp.waitForText("Proposal revision changed.");
+    assert.doesNotMatch(after409, /Recorded approved on revision/);
+
+    await holdButton(cdp, "Approve action");
+    await cdp.waitForText("Recorded approved on revision");
+    assert.equal(state.resolvedBodies[1]?.expected_payload_sha256, "a".repeat(64));
+
+    const reconcileText = await cdp.waitForText("Reconcile as failed");
+    assert.doesNotMatch(reconcileText, /Steer with note/);
+    await clickButton(cdp, "Reconcile as failed");
+    await cdp.waitForText("Recorded reconciled on revision");
+    assert.equal(state.resolvedBodies[2]?.action, "reconcile");
+    assert.equal(state.resolvedBodies[2]?.reconcile_outcome, "failed");
+
     await clickButton(cdp, "0ms Pause");
     await cdp.waitForText("Trigger 0ms Company Pause");
     await clickButton(cdp, "Pause company now");
@@ -424,7 +533,7 @@ test("live browser supervision flow, accessibility landmarks, and zero console/p
     await cdp.waitForText("Simulated transient resume outage.");
 
     await clickButton(cdp, "Resume company");
-    await cdp.waitForText("Waiting on you");
+    await cdp.waitForText("Working autonomously");
 
     await cdp.send("Emulation.setDeviceMetricsOverride", {
       width: 390,
