@@ -87,7 +87,7 @@ def _register_work_routes(router: APIRouter, rt: CompanyRuntime) -> None:
             priority=body.priority,
             available_at=body.available_at,
             claim_key=body.claim_key,
-            owned_paths=tuple(body.owned_paths),
+            capabilities=body.capabilities,
             depends_on=tuple(body.depends_on),
             max_tree_cost_micros=body.max_tree_cost_micros,
         )

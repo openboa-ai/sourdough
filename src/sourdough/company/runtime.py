@@ -7,12 +7,13 @@ import json
 import logging
 import secrets
 import threading
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, cast
 
 from sourdough.domain.clock import format_utc
 from sourdough.domain.errors import NotFoundError, PausedError, UnauthorizedError, ValidationError
 from sourdough.domain.ids import new_id
+from sourdough.domain.policy import resolve_run_capabilities
 from sourdough.domain.types import (
     ActionRisk,
     ActionStatus,
@@ -43,6 +44,7 @@ from sourdough.domain.types import (
     RateLimitPolicy,
     ReconcileProbeStatus,
     ReconcileRule,
+    RunCapabilities,
     RunRecord,
     RunStatus,
     SecretRecord,
@@ -95,6 +97,26 @@ class ActiveRunContext:
     trace_id: str
     company_base_sha: str | None = None
     observed_update_seq: int = 0
+    capabilities: RunCapabilities = field(default_factory=RunCapabilities)
+
+    def __post_init__(self) -> None:
+        """Clamp `capabilities` to never exceed the preset ceiling for `mode`."""
+        preset = resolve_run_capabilities(self.mode)
+        clamped = RunCapabilities(
+            can_push_main=preset.can_push_main and self.capabilities.can_push_main,
+            can_write_external=preset.can_write_external and self.capabilities.can_write_external,
+            can_read_external=preset.can_read_external and self.capabilities.can_read_external,
+            can_post_work=preset.can_post_work and self.capabilities.can_post_work,
+            can_manage_triggers=(
+                preset.can_manage_triggers and self.capabilities.can_manage_triggers
+            ),
+            can_record_verdict=preset.can_record_verdict,
+            can_use_git_workspace=(
+                preset.can_use_git_workspace and self.capabilities.can_use_git_workspace
+            ),
+            allowed_connectors=self.capabilities.allowed_connectors,
+        )
+        object.__setattr__(self, "capabilities", clamped)
 
 
 class McpTokenRegistry:
@@ -368,69 +390,46 @@ async def sweep_terminal_sandboxes(rt: CompanyRuntime) -> int:
     return swept
 
 
+def _policy_int(data: Mapping[str, object], key: str, default: int) -> int:
+    raw = data.get(key, default)
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValidationError("invalid_policy", f"Policy field {key!r} must be an integer.")
+    return raw
+
+
+def _policy_str_tuple(data: Mapping[str, object], key: str) -> tuple[str, ...]:
+    raw = data.get(key, ())
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, (list, tuple)):
+        raise ValidationError("invalid_policy", f"Policy field {key!r} must be a list of strings.")
+    if not all(isinstance(x, str) for x in raw):
+        raise ValidationError("invalid_policy", f"Policy field {key!r} items must be strings.")
+    return tuple(raw)
+
+
 def parse_policy_json(raw: str) -> CompanyPolicy:
-    """Decode `company.policy_json` into a frozen `CompanyPolicy`."""
+    """Decode `company.policy_json` into `CompanyPolicy`, ignoring removed legacy keys."""
     data = json.loads(raw) if raw else {}
     if not isinstance(data, dict):
         return CompanyPolicy()
-    defaults = CompanyPolicy()
+    d = CompanyPolicy()
     return CompanyPolicy(
-        company_daily_limit_micros=int(
-            data.get("company_daily_limit_micros", defaults.company_daily_limit_micros)
+        company_daily_limit_micros=_policy_int(
+            data, "company_daily_limit_micros", d.company_daily_limit_micros
         ),
-        company_monthly_limit_micros=int(
-            data.get("company_monthly_limit_micros", defaults.company_monthly_limit_micros)
+        company_monthly_limit_micros=_policy_int(
+            data, "company_monthly_limit_micros", d.company_monthly_limit_micros
         ),
-        audit_budget_cap_bps=int(data.get("audit_budget_cap_bps", defaults.audit_budget_cap_bps)),
-        financial_auto_approve_micros=int(
-            data.get("financial_auto_approve_micros", defaults.financial_auto_approve_micros)
+        financial_auto_approve_micros=_policy_int(
+            data, "financial_auto_approve_micros", d.financial_auto_approve_micros
         ),
-        financial_monthly_limit_micros=int(
-            data.get("financial_monthly_limit_micros", defaults.financial_monthly_limit_micros)
+        financial_monthly_limit_micros=_policy_int(
+            data, "financial_monthly_limit_micros", d.financial_monthly_limit_micros
         ),
-        max_concurrent_runs=int(data.get("max_concurrent_runs", defaults.max_concurrent_runs)),
-        p1_reserved_slots=int(data.get("p1_reserved_slots", defaults.p1_reserved_slots)),
-        priority_aging_seconds=int(
-            data.get("priority_aging_seconds", defaults.priority_aging_seconds)
-        ),
-        default_lease_seconds=int(
-            data.get("default_lease_seconds", defaults.default_lease_seconds)
-        ),
-        max_submit_attempts_per_run=int(
-            data.get("max_submit_attempts_per_run", defaults.max_submit_attempts_per_run)
-        ),
-        max_audit_rounds_per_work=int(
-            data.get("max_audit_rounds_per_work", defaults.max_audit_rounds_per_work)
-        ),
-        max_tree_cost_micros=int(data.get("max_tree_cost_micros", defaults.max_tree_cost_micros)),
-        max_peer_posts_per_hour=int(
-            data.get("max_peer_posts_per_hour", defaults.max_peer_posts_per_hour)
-        ),
-        max_pending_decision_proposals=int(
-            data.get("max_pending_decision_proposals", defaults.max_pending_decision_proposals)
-        ),
-        max_triggers_per_agent=int(
-            data.get("max_triggers_per_agent", defaults.max_triggers_per_agent)
-        ),
-        min_trigger_interval_seconds=int(
-            data.get("min_trigger_interval_seconds", defaults.min_trigger_interval_seconds)
-        ),
-        max_company_memory_bytes=int(
-            data.get("max_company_memory_bytes", defaults.max_company_memory_bytes)
-        ),
-        allow_agent_prechecks=bool(
-            data.get("allow_agent_prechecks", defaults.allow_agent_prechecks)
-        ),
-        audit_external_actions=bool(
-            data.get("audit_external_actions", defaults.audit_external_actions)
-        ),
-        require_owner_approval_paths=tuple(
-            str(x) for x in data.get("require_owner_approval_paths", ())
-        ),
-        audit_required_paths=tuple(str(x) for x in data.get("audit_required_paths", ())),
-        audit_allowed_read_connectors=tuple(
-            str(x) for x in data.get("audit_allowed_read_connectors", ())
-        ),
+        max_concurrent_runs=_policy_int(data, "max_concurrent_runs", d.max_concurrent_runs),
+        default_lease_seconds=_policy_int(data, "default_lease_seconds", d.default_lease_seconds),
+        max_tree_cost_micros=_policy_int(data, "max_tree_cost_micros", d.max_tree_cost_micros),
+        require_owner_approval_paths=_policy_str_tuple(data, "require_owner_approval_paths"),
+        audit_required_paths=_policy_str_tuple(data, "audit_required_paths"),
     )
 
 
@@ -546,7 +545,6 @@ def row_to_work(row: Mapping[str, object]) -> WorkRecord:
         available_at=str(row["available_at"]),
         lease_until=str(row["lease_until"]) if row["lease_until"] is not None else None,
         claim_key=str(row["claim_key"]) if row["claim_key"] is not None else None,
-        owned_paths=tuple(str(x) for x in json.loads(str(row["owned_paths_json"] or "[]"))),
         depends_on=tuple(str(x) for x in json.loads(str(row["depends_on_json"] or "[]"))),
         wait_connector_id=(
             str(row["wait_connector_id"]) if row["wait_connector_id"] is not None else None
@@ -570,6 +568,11 @@ def row_to_work(row: Mapping[str, object]) -> WorkRecord:
         wip_ref=str(row["wip_ref"]) if row["wip_ref"] is not None else None,
         company_wip_ref=(
             str(row["company_wip_ref"]) if row.get("company_wip_ref") is not None else None
+        ),
+        capabilities=(
+            tuple(sorted(json.loads(str(row["capabilities_json"])).items()))
+            if row.get("capabilities_json")
+            else ()
         ),
         harness_session_id=(
             str(row["harness_session_id"]) if row.get("harness_session_id") is not None else None
@@ -742,8 +745,6 @@ def row_to_connector(row: Mapping[str, object]) -> ConnectorRecord:
         RateLimitPolicy(
             window_seconds=int(rl_parsed.get("window_seconds", 3600)),
             max_calls=int(rl_parsed.get("max_calls", 100)),
-            per_agent_max_calls=int(rl_parsed.get("per_agent_max_calls", 50)),
-            p1_reserved_calls=int(rl_parsed.get("p1_reserved_calls", 10)),
         )
         if isinstance(rl_parsed, dict)
         else None

@@ -17,14 +17,12 @@ from sourdough.company.company import (
     init_company,
     pause_company,
     resume_company,
-    update_company_policy,
 )
 from sourdough.company.outbound import create_connector, execute_external_call
 from sourdough.company.proposals import list_proposals, resolve_proposal
 from sourdough.company.runtime import (
     ActiveRunContext,
     CompanyRuntime,
-    get_company_required,
     row_to_changeset,
     row_to_work,
 )
@@ -40,7 +38,7 @@ from sourdough.company.workspaces import (
     get_workspace_by_slug,
     write_protected_file,
 )
-from sourdough.domain.errors import ConflictError, ForbiddenError
+from sourdough.domain.errors import ForbiddenError
 from sourdough.domain.ids import new_id
 from sourdough.domain.types import AgentRecord, CompanyPolicy, OperationRule, WorkspaceRecord
 from sourdough.platform.git_cli import (
@@ -134,11 +132,7 @@ class _VerificationGateHarness:
         await init_company(
             self.rt,
             name="Gate MBT",
-            policy=CompanyPolicy(
-                audit_required_paths=("attached:src/**",),
-                audit_allowed_read_connectors=("obs_read",),
-                max_audit_rounds_per_work=1,
-            ),
+            policy=CompanyPolicy(audit_required_paths=("attached:src/**",)),
         )
         self.attached_ws = await attach_git_workspace(
             self.rt, slug="attached", root_path=str(self.attached_repo)
@@ -151,7 +145,6 @@ class _VerificationGateHarness:
             mandate="Build",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("attached:**", "company:memory/agents/a1/**"),
         )
         self.auditor = create_agent(
             self.rt,
@@ -160,7 +153,7 @@ class _VerificationGateHarness:
             mandate="Audit",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("attached:**", "company:memory/agents/a2/**"),
+            allowed_connectors=("obs_read",),
         )
         create_connector(
             self.rt,
@@ -249,28 +242,17 @@ class _VerificationGateHarness:
         op = cast("dict[str, str]", st["lastOp"])
         kind, target, outcome = op["kind"], op["target"], op["outcome"]
         self.edit_seq += 1
-        if kind in {
-            "dirty_ws",
-            "ledger_effect",
-            "work_update",
-            "deny_cross_mem",
-        }:
+        if kind in {"dirty_ws", "ledger_effect", "work_update"}:
             await self._step_author_guards(kind, target)
         elif kind in {
             "submit_c1",
             "audit_read_check",
             "audit_approve_auto_merge",
             "audit_changes_requested",
-            "submit_external_audit",
-            "ext_audit_approve",
-            "ext_audit_changes_requested",
         }:
-            await self._step_audit_cycle(
-                kind, target=target, outcome=outcome, states=states, idx=idx
-            )
+            await self._step_audit_cycle(kind, states=states, idx=idx)
         elif kind in {
             "founder_resolve_proposal",
-            "founder_resolve_ext_proposal",
             "submit_c2_phase_a",
             "merge_phase_b",
             "merge_phase_c",
@@ -313,129 +295,15 @@ class _VerificationGateHarness:
                 run_id=ctx.run_id,
                 agent_id=self.author.agent_id,
             )
-        elif kind == "deny_cross_mem":
-            assert ctx.company_clone_dir is not None
-            bad = ctx.company_clone_dir / "memory" / "agents" / "a2" / "tamper.md"
-            bad.parent.mkdir(parents=True, exist_ok=True)
-            bad.write_text("tamper\n", encoding="utf-8")
-            try:
-                with pytest.raises(ForbiddenError):
-                    await commit_and_submit_clone(
-                        self.rt,
-                        ctx=ctx,
-                        workspace_slug="company",
-                        action="checkpoint",
-                        summary="tamper",
-                    )
-            finally:
-                await self._ensure_running_ctx(force_refresh=True)
-
-    async def _step_external_audit(self, kind: str, *, outcome: str) -> None:
-        assert self.auditor is not None
-        assert self.author is not None
-        if kind == "submit_external_audit":
-            update_company_policy(self.rt, {"audit_external_actions": True})
-            ctx = await self._ensure_running_ctx()
-            ok_act = await execute_external_call(
-                self.rt,
-                work_id=self.work_id,
-                run_id=ctx.run_id,
-                agent_id=self.author.agent_id,
-                connector_slug="obs_read",
-                client_call_id=f"author-ext-{self.edit_seq}",
-                method="GET",
-                path="/v1/check",
-            )
-            assert ok_act.status == "succeeded"
-            with self.rt.db.write_tx() as tx:
-                company = get_company_required(self.rt, tx=tx)
-                w_row = tx.fetchone("SELECT * FROM work WHERE work_id = ?", (self.work_id,))
-                assert w_row is not None
-                settled = settle_natural_exit_tx(
-                    self.rt,
-                    tx,
-                    company=company,
-                    work=row_to_work(dict(w_row)),
-                    agent=self.author,
-                    run_id=ctx.run_id,
-                    trace_id=ctx.trace_id,
-                    summary=f"External work done {self.edit_seq}",
-                    now=self.rt.now_iso(),
-                )
-            expected_status = "blocked" if outcome == "proposal" else "waiting"
-            assert settled == expected_status
-            return
-
-        a_row = self.rt.db.fetchone(
-            "SELECT work_id, instructions FROM work "
-            "WHERE parent_work_id = ? AND mode = 'audit' AND target_changeset_id IS NULL "
-            "ORDER BY rowid DESC LIMIT 1",
-            (self.work_id,),
-        )
-        assert a_row is not None
-        assert "Primary work" in str(a_row["instructions"])
-        assert "obs_read" in str(a_row["instructions"])
-        a_ctx = await bind_running_run_ctx(
-            self.rt,
-            work_id=str(a_row["work_id"]),
-            agent_id=self.auditor.agent_id,
-            agent_slug="a2",
-            workspace_slug="attached",
-            mode="audit",
-        )
-        if kind == "ext_audit_changes_requested":
-            await record_audit_verdict(
-                self.rt,
-                ctx=a_ctx,
-                audited_changeset_id=None,
-                outcome="changes_requested",
-                title="Missing external mutation",
-                summary="Fix external state",
-                evidence={"observations": ["observed external discrepancy"]},
-            )
-            w_after = self.rt.db.fetchone("SELECT * FROM work WHERE work_id = ?", (self.work_id,))
-            assert w_after is not None
-            updates = row_to_work(dict(w_after)).updates
-            assert "observed external discrepancy" in updates[-1].note
-            await self._ensure_running_ctx()
-        elif outcome == "stale_requeued":
-            with pytest.raises(ConflictError) as exc_stale:
-                await record_audit_verdict(
-                    self.rt,
-                    ctx=a_ctx,
-                    audited_changeset_id=None,
-                    outcome="approved",
-                    title="Stale external approval",
-                    summary="Approved against stale seq",
-                    evidence={"observations": ["verified /v1/check response"]},
-                )
-            assert exc_stale.value.code == "stale_context"
-            await self._ensure_running_ctx()
-        else:
-            _, landed = await record_audit_verdict(
-                self.rt,
-                ctx=a_ctx,
-                audited_changeset_id=None,
-                outcome="approved",
-                title="External reality verified",
-                summary="Approved",
-                evidence={"observations": ["verified /v1/check response"]},
-            )
-            assert landed is None
 
     async def _step_audit_cycle(
         self,
         kind: str,
         *,
-        target: str,
-        outcome: str,
         states: list[dict[str, object]],
         idx: int,
     ) -> None:
         assert self.auditor is not None
-        if kind in {"submit_external_audit", "ext_audit_approve", "ext_audit_changes_requested"}:
-            await self._step_external_audit(kind, outcome=outcome)
-            return
         if kind == "submit_c1":
             ctx = await self._ensure_running_ctx()
             f = ctx.work_clone_dir / "src" / "code.py"
@@ -450,18 +318,10 @@ class _VerificationGateHarness:
             )
             self.cs_ids["c1"] = str(res["changeset_id"])
         elif kind == "audit_read_check":
-            if target == "ext":
-                a_row = self.rt.db.fetchone(
-                    "SELECT work_id FROM work "
-                    "WHERE parent_work_id = ? AND mode = 'audit' AND target_changeset_id IS NULL "
-                    "ORDER BY rowid DESC LIMIT 1",
-                    (self.work_id,),
-                )
-            else:
-                chg_id = self.cs_ids["c1"]
-                a_row = self.rt.db.fetchone(
-                    "SELECT work_id FROM work WHERE target_changeset_id = ?", (chg_id,)
-                )
+            chg_id = self.cs_ids["c1"]
+            a_row = self.rt.db.fetchone(
+                "SELECT work_id FROM work WHERE target_changeset_id = ?", (chg_id,)
+            )
             assert a_row is not None
             a_ctx = await bind_running_run_ctx(
                 self.rt,
@@ -471,7 +331,7 @@ class _VerificationGateHarness:
                 workspace_slug="attached",
                 mode="audit",
             )
-            # 1) Allowlisted read connector succeeds in audit mode
+            # 1) Permitted read connector succeeds in audit mode
             ok_read = await execute_external_call(
                 self.rt,
                 work_id=a_ctx.work_id,
@@ -483,7 +343,7 @@ class _VerificationGateHarness:
                 path="/v1/check",
             )
             assert ok_read.status == "succeeded"
-            # 2) Write call forbidden in audit mode
+            # 2) Write call forbidden by audit RunCapabilities
             with pytest.raises(ForbiddenError) as exc_wr:
                 await execute_external_call(
                     self.rt,
@@ -495,8 +355,8 @@ class _VerificationGateHarness:
                     method="POST",
                     path="/v1/mutate",
                 )
-            assert exc_wr.value.code == "audit_external_write_forbidden"
-            # 3) Non-allowlisted connector read fails closed in audit mode
+            assert exc_wr.value.code == "external_write_forbidden"
+            # 3) Connector outside auditor.allowed_connectors fails closed
             with pytest.raises(ForbiddenError) as exc_un:
                 await execute_external_call(
                     self.rt,
@@ -508,7 +368,7 @@ class _VerificationGateHarness:
                     method="GET",
                     path="/v1/check",
                 )
-            assert exc_un.value.code == "audit_connector_not_allowlisted"
+            assert exc_un.value.code == "connector_not_permitted_for_agent"
         elif kind in {"audit_approve_auto_merge", "audit_changes_requested"}:
             chg_id = self.cs_ids["c1"]
             a_row = self.rt.db.fetchone(
@@ -671,26 +531,6 @@ class _VerificationGateHarness:
         self.cs_ids["c2"] = chg_id
         self.pending_merge_ids["c2"] = mrg_id
 
-    async def _step_founder_ext_proposal(self, outcome: str) -> None:
-        props = [
-            p
-            for p in list_proposals(self.rt, status="pending")
-            if p.work_id == self.work_id and p.action_kind == "decision"
-        ]
-        assert len(props) == 1
-        prop = props[0]
-        resolved = await resolve_proposal(
-            self.rt,
-            proposal_id=prop.proposal_id,
-            action="approve",
-            expected_payload_sha256=prop.payload_sha256,
-        )
-        if outcome == "stale_requeued":
-            assert resolved.fulfillment_status == "failed"
-            await self._ensure_running_ctx()
-        else:
-            assert resolved.fulfillment_status == "completed"
-
     async def _step_merge_and_proposal(
         self,
         kind: str,
@@ -704,8 +544,6 @@ class _VerificationGateHarness:
         assert self.company_ws is not None
         if kind == "founder_resolve_proposal":
             await self._step_founder_proposal(outcome, states=states, idx=idx)
-        elif kind == "founder_resolve_ext_proposal":
-            await self._step_founder_ext_proposal(outcome)
         elif kind == "submit_c2_phase_a":
             await self._step_submit_c2(states=states, idx=idx)
         elif kind == "merge_phase_b":
@@ -747,19 +585,15 @@ class _VerificationGateHarness:
     async def _step_terminal_and_undo(self, kind: str, target: str) -> None:
         assert self.author is not None
         if kind == "complete_done":
-            update_company_policy(self.rt, {"audit_external_actions": False})
             ctx = await self._ensure_running_ctx()
             with self.rt.db.write_tx() as tx:
-                company = get_company_required(self.rt, tx=tx)
                 w_row = tx.fetchone("SELECT * FROM work WHERE work_id = ?", (self.work_id,))
                 assert w_row is not None
                 settled = settle_natural_exit_tx(
                     self.rt,
                     tx,
-                    company=company,
                     work=row_to_work(dict(w_row)),
                     agent=self.author,
-                    run_id=ctx.run_id,
                     trace_id=ctx.trace_id,
                     summary="Natural exit done",
                     now=self.rt.now_iso(),

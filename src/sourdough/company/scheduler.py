@@ -11,7 +11,6 @@ import pathlib
 import stat
 from typing import TYPE_CHECKING, Final
 
-from sourdough.company.memory import build_lazy_memory_index, run_sleep_time_memory_gc
 from sourdough.company.runtime import (
     TERMINAL_WORK_STATUSES,
     ActiveRunContext,
@@ -32,18 +31,19 @@ from sourdough.company.work import append_work_update_tx, wake_dependent_works_t
 from sourdough.company.workspaces import get_workspace_by_id, get_workspace_by_slug
 from sourdough.domain.clock import format_utc, utc_day_key, utc_month_key
 from sourdough.domain.errors import (
-    ConflictError,
     ForbiddenError,
     InvariantError,
     NotFoundError,
     ValidationError,
 )
 from sourdough.domain.ids import new_ephemeral_token, new_id, new_trace_id
-from sourdough.domain.scheduling import compute_audit_daily_cap_micros, select_next_dispatchable
+from sourdough.domain.policy import resolve_run_capabilities
+from sourdough.domain.scheduling import select_next_dispatchable
 from sourdough.domain.types import (
     AgentRecord,
     CompanyRecord,
     CostBasis,
+    RunCapabilities,
     TokenUsage,
     WorkerRunResult,
     WorkerRunSpec,
@@ -217,14 +217,6 @@ def _build_shared_budget_scopes(
         (f"agent_daily:{agent.agent_id}:{day_k}", agent.daily_budget_micros, a_day),
         (f"work_tree:{work.root_work_id}", effective_tree_cap, tree_cost),
     ]
-    if work.mode == "audit":
-        audit_cap = compute_audit_daily_cap_micros(
-            company.policy.company_daily_limit_micros, company.policy.audit_budget_cap_bps
-        )
-        audit_spent, _, _ = read_budget_window(
-            tx, window_kind="audit_daily", scope_ref=company.company_id, window_key=day_k
-        )
-        scopes.append((f"audit_daily:{company.company_id}:{day_k}", audit_cap, audit_spent))
     return tuple(scopes)
 
 
@@ -266,10 +258,6 @@ def _select_dispatchable_from_db(
     now_iso: str,
 ) -> WorkRecord | None:
     caps = {aid: ag.max_concurrent_runs for aid, ag in agents.items()}
-    aging_seconds = company.policy.priority_aging_seconds
-    aging_cutoff = (
-        format_utc(now_dt - dt.timedelta(seconds=aging_seconds)) if aging_seconds > 0 else None
-    )
     batch_size = 200
     offset = 0
     while True:
@@ -287,15 +275,10 @@ def _select_dispatchable_from_db(
                 SELECT 1 FROM runs rn
                 WHERE rn.work_id = w.work_id AND rn.status = 'running'
               )
-            ORDER BY
-              CASE
-                WHEN w.priority = 3 AND ? IS NOT NULL AND w.available_at <= ? THEN 2
-                ELSE w.priority
-              END ASC,
-              w.available_at ASC, w.created_at ASC, w.work_id ASC
+            ORDER BY w.priority ASC, w.available_at ASC, w.created_at ASC, w.work_id ASC
             LIMIT ? OFFSET ?
             """,
-            (now_iso, aging_cutoff, aging_cutoff, batch_size, offset),
+            (now_iso, batch_size, offset),
         )
         if not rows:
             return None
@@ -312,8 +295,6 @@ def _select_dispatchable_from_db(
             running_works=running,
             agent_caps=caps,
             max_concurrent_total=company.policy.max_concurrent_runs,
-            p1_reserved_slots=company.policy.p1_reserved_slots,
-            aging_seconds=company.policy.priority_aging_seconds,
             completed_ids=done_ids,
             now=now_dt,
         )
@@ -461,26 +442,23 @@ def _record_wip_conflict_tx(
 
 
 _EXECUTE_DISCIPLINE_BLOCK: Final[str] = (
-    "# Operating Discipline (see `company:skills/verification/SKILL.md`)\n"
-    "- Exhaust authoritative primary records (workspace, ledger, and connected read-only sources) "
-    "before mutating state or escalating externally.\n"
+    "# Runtime Environment\n"
     "- Git `origin` is authenticated and live: commit and `git push` repository changes to "
     "publish them through verification; exit cleanly when your work is complete.\n"
 )
 _AUDIT_DISCIPLINE_BLOCK: Final[str] = (
     "# Clean-Room Audit Mode (`mode=audit`)\n"
-    "- Independently verify the target changeset and live read-only reality against all "
-    "requirements, edge cases, and collateral-edit risks before recording your verdict.\n"
+    "- Independently verify the target changeset against all requirements and record your "
+    "verdict via `sourdough_record_finding`.\n"
 )
 _ISOLATED_RESEARCH_DISCIPLINE_BLOCK: Final[str] = (
     "# Isolated Research Mode (`mode=isolated_research`)\n"
-    "- Read-only sandbox (zero company/repo mounts; mutating external calls forbidden). "
-    "Verify primary read-only observations and settle via `sourdough_record_finding`.\n"
+    "- Read-only sandbox (zero workspace mounts; mutating external calls forbidden). "
+    "Record verified observations via `sourdough_record_finding`.\n"
 )
 
 
-async def _build_run_prompt(
-    rt: CompanyRuntime,
+def _build_run_prompt(
     *,
     work: WorkRecord,
     agent: AgentRecord,
@@ -499,11 +477,6 @@ async def _build_run_prompt(
         return (
             f"# Resumed Work `{work.work_id}` (latest_update_seq={work.latest_update_seq})\n{body}"
         )
-    mem_index = (
-        ""
-        if work.mode in {"audit", "isolated_research"}
-        else await build_lazy_memory_index(rt, agent_slug=agent.slug)
-    )
     if work.mode == "audit":
         discipline = _AUDIT_DISCIPLINE_BLOCK
     elif work.mode == "isolated_research":
@@ -514,8 +487,7 @@ async def _build_run_prompt(
     return (
         f"# Mandate ({agent.slug})\n{agent.mandate}\n\n"
         f"{discipline}\n"
-        + (f"{mem_index}\n" if mem_index else "")
-        + f"# Work `{work.work_id}` (latest_update_seq={work.latest_update_seq})\n"
+        f"# Work `{work.work_id}` (latest_update_seq={work.latest_update_seq})\n"
         f"## {work.title}\n{work.instructions}\n\n"
         + (f"## Updates\n{updates_block}\n" if updates_block else "")
     )
@@ -552,6 +524,7 @@ async def _prepare_run_clones(
     ws: WorkspaceRecord,
     company_ws: WorkspaceRecord,
     run_clone_root: pathlib.Path,
+    capabilities: RunCapabilities,
 ) -> tuple[WorkRecord, str, pathlib.Path, pathlib.Path | None, str | None]:
     work_clone = run_clone_root / "repo"
     company_clone: pathlib.Path | None = None
@@ -571,7 +544,7 @@ async def _prepare_run_clones(
     else:
         base_sha = await resolve_ref_sha(repo_path, f"refs/heads/{ws.default_branch}")
 
-    if work.mode == "isolated_research":
+    if not capabilities.can_use_git_workspace:
         work_clone.mkdir(parents=True, exist_ok=True)
         return work, base_sha, work_clone, None, None
 
@@ -716,6 +689,7 @@ async def _prepare_persistent_work_sandbox(
     agent: AgentRecord,
     ws: WorkspaceRecord,
     company_ws: WorkspaceRecord,
+    capabilities: RunCapabilities,
 ) -> tuple[WorkRecord, str, pathlib.Path, pathlib.Path | None, str | None, pathlib.Path, bool]:
     sandbox_root = rt.sandboxes_dir / work.work_id
     work_clone, harness_home = sandbox_root / "repo", sandbox_root / "harness-home"
@@ -768,7 +742,13 @@ async def _prepare_persistent_work_sandbox(
     sandbox_root.mkdir(parents=True, exist_ok=True)
     harness_home.mkdir(mode=0o700, exist_ok=True)
     work, base_sha, work_clone, company_clone, company_base_sha = await _prepare_run_clones(
-        rt, work=work, agent=agent, ws=ws, company_ws=company_ws, run_clone_root=sandbox_root
+        rt,
+        work=work,
+        agent=agent,
+        ws=ws,
+        company_ws=company_ws,
+        run_clone_root=sandbox_root,
+        capabilities=capabilities,
     )
     _persist_sandbox_bases_tx(rt, work.work_id, base_sha, company_base_sha)
     return work, base_sha, work_clone, company_clone, company_base_sha, harness_home, False
@@ -800,7 +780,13 @@ async def execute_claimed_run(
     trace_id: str,
 ) -> None:
     """Prepare work-scoped or clean-room sandbox, register `0ms` tokens, run, and settle."""
-    is_persistent = work.mode == "execute"
+    capabilities = resolve_run_capabilities(
+        work.mode,
+        trust_level=work.trust_level,
+        agent_allowed_connectors=agent.allowed_connectors,
+        overrides=work.capabilities,
+    )
+    is_persistent = work.mode == "execute" and capabilities.can_use_git_workspace
     run_clone_root = rt.clones_dir / run_id
     mcp_token = new_ephemeral_token()
     llm_token: str | None = None
@@ -834,7 +820,12 @@ async def execute_claimed_run(
                 harness_home,
                 resumed_sandbox,
             ) = await _prepare_persistent_work_sandbox(
-                rt, work=work, agent=agent, ws=ws, company_ws=company_ws
+                rt,
+                work=work,
+                agent=agent,
+                ws=ws,
+                company_ws=company_ws,
+                capabilities=capabilities,
             )
         else:
             work, base_sha, work_clone, company_clone, company_base_sha = await _prepare_run_clones(
@@ -844,6 +835,7 @@ async def execute_claimed_run(
                 ws=ws,
                 company_ws=company_ws,
                 run_clone_root=run_clone_root,
+                capabilities=capabilities,
             )
 
         run_live = rt.db.fetchone(
@@ -880,6 +872,7 @@ async def execute_claimed_run(
             trace_id=trace_id,
             company_base_sha=company_base_sha,
             observed_update_seq=work.latest_update_seq,
+            capabilities=capabilities,
         )
         rt.mcp_tokens.register(ctx)
 
@@ -913,9 +906,7 @@ async def execute_claimed_run(
         )
         resume_session_id = work.harness_session_id if can_resume else None
         used_resume = resume_session_id is not None
-        prompt = await _build_run_prompt(
-            rt, work=work, agent=agent, resume_session_id=resume_session_id
-        )
+        prompt = _build_run_prompt(work=work, agent=agent, resume_session_id=resume_session_id)
 
         spec = WorkerRunSpec(
             run_id=run_id,
@@ -936,7 +927,7 @@ async def execute_claimed_run(
             log_path=rt.logs_dir / f"{run_id}.jsonl",
             timeout_seconds=company.policy.default_lease_seconds,
             trace_id=trace_id,
-            writable=(work.mode != "isolated_research"),
+            writable=capabilities.can_use_git_workspace,
             internal_network=rt.internal_network,
             is_production=rt.is_production,
             allow_host_auth=(not rt.is_production and not has_vault_provider),
@@ -1138,15 +1129,6 @@ def _finalize_run(
                 window_key=day_k,
                 spent_delta_micros=res.cost_micros,
             )
-            if work.mode == "audit":
-                add_budget_window(
-                    rt,
-                    tx,
-                    window_kind="audit_daily",
-                    scope_ref=company.company_id,
-                    window_key=day_k,
-                    spent_delta_micros=res.cost_micros,
-                )
 
         if run_owned:
             w_row = tx.fetchone(
@@ -1166,10 +1148,8 @@ def _finalize_run(
                     settled_natural_status = settle_natural_exit_tx(
                         rt,
                         tx,
-                        company=company,
                         work=work,
                         agent=agent,
-                        run_id=run_id,
                         trace_id=trace_id,
                         summary=res.summary or "",
                         now=now_iso,
@@ -1225,13 +1205,12 @@ class WorkScheduler:
         rt: CompanyRuntime,
         *,
         poll_interval_seconds: float = 1.0,
-        memory_gc_interval_seconds: float = 60.0,
+        sandbox_sweep_interval_seconds: float = 60.0,
     ) -> None:
         """Bind scheduler loop to `CompanyRuntime`."""
         self._rt = rt
         self._poll_interval = poll_interval_seconds
-        self._gc_interval = dt.timedelta(seconds=memory_gc_interval_seconds)
-        self._last_gc_at: dt.datetime | None = None
+        self._sweep_interval = dt.timedelta(seconds=sandbox_sweep_interval_seconds)
         self._last_sandbox_sweep_at: dt.datetime | None = None
         self._stop = asyncio.Event()
         self._loop_task: asyncio.Task[None] | None = None
@@ -1284,18 +1263,10 @@ class WorkScheduler:
         now_dt = self._rt.clock.now()
         if (
             self._last_sandbox_sweep_at is None
-            or (now_dt - self._last_sandbox_sweep_at) >= self._gc_interval
+            or (now_dt - self._last_sandbox_sweep_at) >= self._sweep_interval
         ):
             self._last_sandbox_sweep_at = now_dt
             await sweep_terminal_sandboxes(self._rt)
-        if (
-            launched == 0
-            and not self._run_tasks
-            and (self._last_gc_at is None or (now_dt - self._last_gc_at) >= self._gc_interval)
-        ):
-            self._last_gc_at = now_dt
-            with contextlib.suppress(ConflictError, NotFoundError):
-                await run_sleep_time_memory_gc(self._rt)
         return launched
 
     async def _loop(self) -> None:

@@ -30,6 +30,8 @@ from sourdough.domain.errors import (
     ValidationError,
 )
 from sourdough.domain.ids import new_id
+from sourdough.domain.policy import validate_capability_overrides
+from sourdough.domain.types import MIN_TRIGGER_INTERVAL_SECONDS
 from sourdough.platform.git_cli import clone_standalone, resolve_ref_sha
 
 if TYPE_CHECKING:
@@ -102,6 +104,14 @@ def _validate_work_template(raw: Mapping[str, object] | None) -> dict[str, objec
                     "invalid_work_template",
                     f"work_template.{key} must be a non-empty string.",
                 )
+    if "capabilities" in tpl and tpl["capabilities"] is not None:
+        raw_caps = tpl["capabilities"]
+        if not isinstance(raw_caps, dict):
+            raise ValidationError(
+                "invalid_work_template",
+                "work_template.capabilities must be an object.",
+            )
+        tpl["capabilities"] = validate_capability_overrides(raw_caps)
     return tpl
 
 
@@ -123,22 +133,12 @@ def create_trigger(
     now = rt.now_iso()
     tid = new_id("trigger")
     with rt.db.write_tx() as tx:
-        company = get_company_required(rt, tx=tx)
-        if precheck_cmd and actor_type == "agent" and not company.policy.allow_agent_prechecks:
+        get_company_required(rt, tx=tx)
+        if precheck_cmd and actor_type == "agent":
             raise ForbiddenError(
                 "agent_precheck_forbidden",
-                "Policy forbids agent-registered precheck commands.",
+                "Agents cannot register host precheck commands.",
             )
-        if agent_id is not None:
-            cnt_row = tx.fetchone(
-                "SELECT COUNT(*) AS cnt FROM triggers WHERE agent_id = ? AND enabled = 1",
-                (agent_id,),
-            )
-            if int(cnt_row["cnt"] if cnt_row else 0) >= company.policy.max_triggers_per_agent:
-                raise ForbiddenError(
-                    "trigger_cap_reached",
-                    f"Agent trigger cap ({company.policy.max_triggers_per_agent}) reached.",
-                )
         connector_id: str | None = None
         if kind == "signal":
             if not connector_slug:
@@ -157,7 +157,7 @@ def create_trigger(
             kind=kind,
             schedule_expr=schedule_expr,
             base_time=rt.clock.now(),
-            min_interval_seconds=company.policy.min_trigger_interval_seconds,
+            min_interval_seconds=MIN_TRIGGER_INTERVAL_SECONDS,
         )
         tx.execute(
             """
@@ -253,7 +253,7 @@ async def evaluate_due_triggers(rt: CompanyRuntime) -> int:
         trg = row_to_trigger(dict(row))
         try:
             if await _fire_single_trigger(
-                rt, trg, now_dt=now_dt, min_interval=company.policy.min_trigger_interval_seconds
+                rt, trg, now_dt=now_dt, min_interval=MIN_TRIGGER_INTERVAL_SECONDS
             ):
                 fired += 1
         except Exception as exc:
@@ -265,7 +265,7 @@ async def evaluate_due_triggers(rt: CompanyRuntime) -> int:
                     kind=trg.kind,
                     schedule_expr=trg.schedule_expr,
                     base_time=now_dt,
-                    min_interval_seconds=company.policy.min_trigger_interval_seconds,
+                    min_interval_seconds=MIN_TRIGGER_INTERVAL_SECONDS,
                 )
             except ValidationError, ValueError, OverflowError:
                 fallback_next = None
@@ -328,6 +328,8 @@ async def _fire_single_trigger(
     claim_key = str(tpl.get("claim_key") or f"trg:{trg.trigger_id}")
     prio_raw = int(tpl.get("priority", 2))
     prio: WorkPriority = 1 if prio_raw == 1 else (3 if prio_raw == 3 else 2)
+    raw_caps = tpl.get("capabilities")
+    tpl_caps = raw_caps if isinstance(raw_caps, dict) else None
     try:
         with rt.db.write_tx() as tx:
             assert_company_active(rt, tx=tx)
@@ -350,6 +352,7 @@ async def _fire_single_trigger(
                 partition_key=str(tpl.get("partition_key") or f"trg:{trg.trigger_id}"),
                 priority=prio,
                 claim_key=claim_key,
+                capabilities=tpl_caps,
                 trigger_id=trg.trigger_id,
                 actor_type="system",
                 actor_id="trigger_engine",

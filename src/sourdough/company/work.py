@@ -1,4 +1,4 @@
-"""Unified Work Board, open claiming, owned-path leases, findings, and Signal-Before-Wait."""
+"""Unified Work Board, open claiming, findings, and Signal-Before-Wait."""
 
 from __future__ import annotations
 
@@ -7,10 +7,8 @@ from typing import TYPE_CHECKING, Final
 
 from sourdough.company.runtime import (
     CompanyRuntime,
-    add_budget_window,
     destroy_work_sandbox,
     get_company_required,
-    read_budget_window,
     row_to_agent,
     row_to_changeset,
     row_to_finding,
@@ -20,21 +18,18 @@ from sourdough.company.runtime import (
     write_audit,
 )
 from sourdough.company.workspaces import get_workspace_by_id, get_workspace_by_slug
-from sourdough.domain.clock import format_utc, parse_utc, utc_hour_key
+from sourdough.domain.clock import format_utc, parse_utc
 from sourdough.domain.errors import (
     BudgetExceededError,
     ConflictError,
-    ForbiddenError,
     NotFoundError,
-    RateLimitError,
     ValidationError,
 )
 from sourdough.domain.ids import new_id
 from sourdough.domain.policy import (
     canonical_json_sha256,
     check_origin_trust_invariant,
-    normalize_scoped_glob,
-    paths_overlap,
+    validate_capability_overrides,
 )
 from sourdough.domain.scheduling import has_dependency_cycle
 
@@ -79,46 +74,6 @@ def _resolve_agent_id(
     return None
 
 
-def _ancestor_work_ids(tx: WriteTransaction, parent_work_id: str | None) -> frozenset[str]:
-    """Return `parent_work_id` and all ancestor work IDs up to root."""
-    ancestors: set[str] = set()
-    cur = parent_work_id
-    while cur and cur not in ancestors:
-        ancestors.add(cur)
-        row = tx.fetchone("SELECT parent_work_id FROM work WHERE work_id = ?", (cur,))
-        if row is None or row["parent_work_id"] is None:
-            break
-        cur = str(row["parent_work_id"])
-    return frozenset(ancestors)
-
-
-def _check_owned_paths_disjoint(
-    tx: WriteTransaction,
-    *,
-    candidate_paths: Sequence[str],
-    exclude_work_ids: frozenset[str] = frozenset(),
-) -> None:
-    if not candidate_paths:
-        return
-    rows = tx.fetchall(
-        """
-        SELECT work_id, owned_paths_json FROM work
-        WHERE status IN ('open', 'queued', 'running', 'waiting', 'blocked')
-        """
-    )
-    for row in rows:
-        wid = str(row["work_id"])
-        if wid in exclude_work_ids:
-            continue
-        existing = tuple(str(x) for x in json.loads(str(row["owned_paths_json"] or "[]")))
-        if existing and paths_overlap(candidate_paths, existing):
-            raise ConflictError(
-                "owned_paths_conflict",
-                f"owned_paths overlaps active work {wid}.",
-                detail={"conflicting_work_id": wid},
-            )
-
-
 def _check_dependency_acyclic(
     tx: WriteTransaction, *, work_id: str, depends_on: Sequence[str]
 ) -> None:
@@ -157,34 +112,6 @@ def _check_tree_budget_tx(
             "tree_budget_exceeded",
             f"Work tree {root_work_id} reached max_tree_cost_micros ({spent} >= {cap_micros}).",
         )
-
-
-def _enforce_peer_post_cap(
-    rt: CompanyRuntime,
-    tx: WriteTransaction,
-    *,
-    sender_agent_id: str,
-    target_agent_id: str | None,
-    cap_per_hour: int,
-) -> None:
-    hour_key = utc_hour_key(rt.clock.now())
-    scope_ref = f"{sender_agent_id}:{target_agent_id or 'open'}"
-    _, _, calls = read_budget_window(
-        tx, window_kind="peer_post_window", scope_ref=scope_ref, window_key=hour_key
-    )
-    if calls >= cap_per_hour:
-        raise RateLimitError(
-            "peer_post_rate_limited",
-            f"Hourly peer post cap ({cap_per_hour}) reached for {scope_ref}.",
-        )
-    add_budget_window(
-        rt,
-        tx,
-        window_kind="peer_post_window",
-        scope_ref=scope_ref,
-        window_key=hour_key,
-        call_delta=1,
-    )
 
 
 def _resolve_tree_root_and_cap(
@@ -229,7 +156,7 @@ def create_work(
     priority: WorkPriority = 2,
     available_at: str | None = None,
     claim_key: str | None = None,
-    owned_paths: Sequence[str] = (),
+    capabilities: Mapping[str, object] | None = None,
     depends_on: Sequence[str] = (),
     parent_work_id: str | None = None,
     trigger_id: str | None = None,
@@ -237,13 +164,13 @@ def create_work(
     max_tree_cost_micros: int | None = None,
     actor_type: ActorType = "founder",
     actor_id: str = "founder",
-    sender_agent_id: str | None = None,
     tx: WriteTransaction | None = None,
 ) -> WorkRecord:
     """Create one unified `Work` item (`open` if unassigned, `queued` if assigned)."""
     check_origin_trust_invariant(origin, trust_level)
     if not title.strip():
         raise ValidationError("invalid_title", "Work title cannot be blank.")
+    valid_caps = validate_capability_overrides(capabilities)
     scrubbed_title = rt.scrubber.scrub_text(title.strip())
     scrubbed_instr = rt.scrubber.scrub_text(instructions)
     now = rt.now_iso()
@@ -258,17 +185,6 @@ def create_work(
             else get_workspace_by_slug(rt, workspace_slug or "company", tx=inner_tx)
         )
         resolved_agent = _resolve_agent_id(inner_tx, agent_id=agent_id, agent_slug=agent_slug)
-        norm_owned = tuple(
-            f"{ws_s}:{glob_s}"
-            for ws_s, glob_s in (
-                normalize_scoped_glob(p, default_workspace=ws.slug) for p in owned_paths
-            )
-        )
-        _check_owned_paths_disjoint(
-            inner_tx,
-            candidate_paths=norm_owned,
-            exclude_work_ids=_ancestor_work_ids(inner_tx, parent_work_id),
-        )
         _check_dependency_acyclic(inner_tx, work_id=wid, depends_on=depends_on)
         root_id, effective_tree_cap = _resolve_tree_root_and_cap(
             inner_tx,
@@ -277,14 +193,6 @@ def create_work(
             requested_cap=max_tree_cost_micros,
             policy_cap=company.policy.max_tree_cost_micros,
         )
-        if origin == "peer" and sender_agent_id is not None:
-            _enforce_peer_post_cap(
-                rt,
-                inner_tx,
-                sender_agent_id=sender_agent_id,
-                target_agent_id=resolved_agent,
-                cap_per_hour=company.policy.max_peer_posts_per_hour,
-            )
 
         status = "open" if resolved_agent is None else "queued"
         part = (partition_key or f"{ws.slug}:{wid}").strip()
@@ -293,7 +201,7 @@ def create_work(
             INSERT INTO work (
               work_id, parent_work_id, root_work_id, agent_id, trigger_id, workspace_id,
               title, instructions, origin, trust_level, mode, status,
-              partition_key, priority, available_at, claim_key, owned_paths_json,
+              partition_key, priority, available_at, claim_key, capabilities_json,
               depends_on_json, target_changeset_id, updates_json, latest_update_seq,
               failure_retries, audit_rounds, max_tree_cost_micros, created_at, updated_at
             ) VALUES (
@@ -317,7 +225,7 @@ def create_work(
                 int(priority),
                 avail,
                 claim_key,
-                json.dumps(list(norm_owned)),
+                json.dumps(valid_caps, sort_keys=True) if valid_caps else None,
                 json.dumps(list(depends_on)),
                 target_changeset_id,
                 effective_tree_cap,
@@ -992,26 +900,13 @@ def request_decision_proposal(
     payload_sha = canonical_json_sha256(payload)
     payload_json = rt.scrubber.scrub_text(json.dumps(payload, sort_keys=True))
     with rt.db.write_tx() as tx:
-        company = get_company_required(rt, tx=tx)
+        get_company_required(rt, tx=tx)
         if dedup_key is not None:
             existing = tx.fetchone(
                 "SELECT * FROM proposals WHERE dedup_key = ? AND status = 'pending'", (dedup_key,)
             )
             if existing is not None:
                 return row_to_proposal(dict(existing))
-        cnt_row = tx.fetchone(
-            """
-            SELECT COUNT(*) AS cnt FROM proposals
-            WHERE action_kind = 'decision' AND status = 'pending'
-            """
-        )
-        pending_cnt = int(cnt_row["cnt"]) if cnt_row is not None else 0
-        if pending_cnt >= company.policy.max_pending_decision_proposals:
-            cap = company.policy.max_pending_decision_proposals
-            raise ForbiddenError(
-                "decision_proposal_cap_reached",
-                f"Pending decision proposal cap ({cap}) reached.",
-            )
         tx.execute(
             """
             INSERT INTO proposals (

@@ -81,10 +81,7 @@ BudgetWindowKind = Literal[
     "company_daily",
     "company_monthly",
     "agent_daily",
-    "audit_daily",
     "connector_window",
-    "connector_agent_window",
-    "peer_post_window",
 ]
 ActorType = Literal["founder", "agent", "system"]
 PresenceState = Literal["waiting_on_you", "working", "quiet"]
@@ -99,67 +96,55 @@ TERMINAL_WORK_STATUSES: Final[frozenset[WorkStatus]] = frozenset(
 )
 SLUG_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_-]{0,63}\Z")
 HARNESS_SLUG_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
+MAX_AUDIT_ROUNDS: Final[int] = 3
+MIN_TRIGGER_INTERVAL_SECONDS: Final[int] = 60
 BUILT_IN_PROTECTED_COMPANY_PATHS: Final[tuple[str, ...]] = (
     "company.md",
     ".sourdough/**",
     "memory/company/founder-decisions.md",
-    "skills/learning/skill.md",
-    "skills/verification/skill.md",
 )
 
 
 @dataclass(frozen=True, slots=True)
+class RunCapabilities:
+    """Composable per-run capability grants replacing rigid 3-mode gates."""
+
+    can_push_main: bool = True
+    can_write_external: bool = True
+    can_read_external: bool = True
+    can_post_work: bool = True
+    can_manage_triggers: bool = True
+    can_record_verdict: bool = False
+    can_use_git_workspace: bool = True
+    allowed_connectors: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class CompanyPolicy:
-    """Hard deterministic operating ceilings and governance rules for one company."""
+    """Hard deterministic operating ceilings and governance stops for one company."""
 
     company_daily_limit_micros: int = 50_000_000
     company_monthly_limit_micros: int = 1_000_000_000
-    audit_budget_cap_bps: int = 2_000
     financial_auto_approve_micros: int = 0
     financial_monthly_limit_micros: int = 0
     max_concurrent_runs: int = 4
-    p1_reserved_slots: int = 1
-    priority_aging_seconds: int = 1_800
     default_lease_seconds: int = 600
-    max_submit_attempts_per_run: int = 5
-    max_audit_rounds_per_work: int = 3
     max_tree_cost_micros: int = 25_000_000
-    max_peer_posts_per_hour: int = 10
-    max_pending_decision_proposals: int = 5
-    max_triggers_per_agent: int = 10
-    min_trigger_interval_seconds: int = 60
-    max_company_memory_bytes: int = 256 * 1024
-    allow_agent_prechecks: bool = False
-    audit_external_actions: bool = False
     require_owner_approval_paths: tuple[str, ...] = ()
     audit_required_paths: tuple[str, ...] = ()
-    audit_allowed_read_connectors: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         """Serialize policy fields to a JSON-safe dictionary."""
         return {
             "company_daily_limit_micros": self.company_daily_limit_micros,
             "company_monthly_limit_micros": self.company_monthly_limit_micros,
-            "audit_budget_cap_bps": self.audit_budget_cap_bps,
             "financial_auto_approve_micros": self.financial_auto_approve_micros,
             "financial_monthly_limit_micros": self.financial_monthly_limit_micros,
             "max_concurrent_runs": self.max_concurrent_runs,
-            "p1_reserved_slots": self.p1_reserved_slots,
-            "priority_aging_seconds": self.priority_aging_seconds,
             "default_lease_seconds": self.default_lease_seconds,
-            "max_submit_attempts_per_run": self.max_submit_attempts_per_run,
-            "max_audit_rounds_per_work": self.max_audit_rounds_per_work,
             "max_tree_cost_micros": self.max_tree_cost_micros,
-            "max_peer_posts_per_hour": self.max_peer_posts_per_hour,
-            "max_pending_decision_proposals": self.max_pending_decision_proposals,
-            "max_triggers_per_agent": self.max_triggers_per_agent,
-            "min_trigger_interval_seconds": self.min_trigger_interval_seconds,
-            "max_company_memory_bytes": self.max_company_memory_bytes,
-            "allow_agent_prechecks": self.allow_agent_prechecks,
-            "audit_external_actions": self.audit_external_actions,
             "require_owner_approval_paths": list(self.require_owner_approval_paths),
             "audit_required_paths": list(self.audit_required_paths),
-            "audit_allowed_read_connectors": list(self.audit_allowed_read_connectors),
         }
 
 
@@ -189,12 +174,10 @@ class ReconcileRule:
 
 @dataclass(frozen=True, slots=True)
 class RateLimitPolicy:
-    """Shared connector commons quota parameters."""
+    """Per-connector outbound rate limit window."""
 
     window_seconds: int = 3600
     max_calls: int = 100
-    per_agent_max_calls: int = 50
-    p1_reserved_calls: int = 10
 
 
 @dataclass(frozen=True, slots=True)
@@ -307,7 +290,6 @@ class WorkRecord:
     available_at: str
     lease_until: str | None
     claim_key: str | None
-    owned_paths: tuple[str, ...]
     depends_on: tuple[str, ...]
     wait_connector_id: str | None
     wait_correlation_key: str | None
@@ -323,6 +305,7 @@ class WorkRecord:
     updated_at: str
     completed_at: str | None
     company_wip_ref: str | None = None
+    capabilities: tuple[tuple[str, object], ...] = ()
     harness_session_id: str | None = None
     harness_session_harness: str | None = None
     harness_session_agent_id: str | None = None

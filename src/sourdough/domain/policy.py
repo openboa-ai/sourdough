@@ -14,15 +14,18 @@ from sourdough.domain.errors import ForbiddenError, ValidationError
 from sourdough.domain.types import (
     BUILT_IN_PROTECTED_COMPANY_PATHS,
     HARNESS_SLUG_RE,
+    MAX_AUDIT_ROUNDS,
     SLUG_RE,
     ActionRisk,
     CompanyPolicy,
     CompanyStatus,
     OperationRule,
     PresenceState,
+    RunCapabilities,
     StopKind,
     TrustLevel,
     VerificationTier,
+    WorkMode,
     WorkOrigin,
 )
 
@@ -155,76 +158,193 @@ def is_audit_required_path(workspace_slug: str, rel_path: str, policy: CompanyPo
     return False
 
 
-def check_agent_memory_access(agent_slug: str, workspace_slug: str, rel_path: str) -> bool:
-    """Return True if `agent_slug` may mutate `rel_path` under `company:memory/agents/`."""
-    if workspace_slug != "company":
-        return True
-    norm = normalize_repo_path(rel_path)
-    lower = norm.lower()
-    prefix = "memory/agents/"
-    if not lower.startswith(prefix):
-        return True
-    rest = lower[len(prefix) :]
-    owner_slug = rest.split("/", 1)[0]
-    return owner_slug == agent_slug.lower() and "/" in rest
-
-
 def check_writable_paths(
-    agent_slug: str,
     workspace_slug: str,
     changed_paths: Sequence[str],
     writable_globs: Sequence[str],
 ) -> tuple[str, ...]:
-    """Return any paths in `changed_paths` denied to `agent_slug` in `workspace_slug`."""
+    """Return paths denied to an agent (`writable_globs == ()` means unrestricted)."""
+    normalized = tuple(normalize_repo_path(p) for p in changed_paths)
+    if not writable_globs:
+        return ()
     parsed_rules = tuple(normalize_scoped_glob(g) for g in writable_globs)
-    own_memory_glob = f"memory/agents/{agent_slug}/**"
-    denied: list[str] = []
-    for raw_path in changed_paths:
-        norm = normalize_repo_path(raw_path)
-        if not check_agent_memory_access(agent_slug, workspace_slug, norm):
-            denied.append(norm)
-            continue
-        if workspace_slug == "company" and matches_path_glob(
-            norm, own_memory_glob, case_insensitive=True
-        ):
-            continue
-        allowed = any(
+    return tuple(
+        norm
+        for norm in normalized
+        if not any(
             rule_ws == workspace_slug and matches_path_glob(norm, rule_glob)
             for rule_ws, rule_glob in parsed_rules
         )
-        if not allowed:
-            denied.append(norm)
-    return tuple(denied)
+    )
 
 
-def _strip_glob_prefix(pattern: str) -> str:
-    """Extract the literal directory/file prefix before the first glob wildcard."""
-    cut = len(pattern)
-    for ch in ("*", "?"):
-        pos = pattern.find(ch)
-        if pos != -1 and pos < cut:
-            cut = pos
-    return pattern[:cut].rstrip("/")
+def _intersect_connectors(
+    base: Sequence[str] | None,
+    narrow: Sequence[str] | None,
+) -> tuple[str, ...] | None:
+    if base is None:
+        return tuple(narrow) if narrow is not None else None
+    if narrow is None:
+        return tuple(base)
+    narrow_set = frozenset(narrow)
+    return tuple(slug for slug in base if slug in narrow_set)
 
 
-def _single_scope_overlaps(scope_a: str, scope_b: str) -> bool:
-    ws_a, glob_a = normalize_scoped_glob(scope_a)
-    ws_b, glob_b = normalize_scoped_glob(scope_b)
-    if ws_a != ws_b:
-        return False
-    if glob_a == glob_b:
-        return True
-    pref_a, pref_b = _strip_glob_prefix(glob_a), _strip_glob_prefix(glob_b)
-    if not pref_a or not pref_b:
-        return True
-    if pref_a == pref_b:
-        return True
-    return pref_a.startswith(f"{pref_b}/") or pref_b.startswith(f"{pref_a}/")
+_CAPABILITY_BOOL_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "can_push_main",
+        "can_write_external",
+        "can_read_external",
+        "can_post_work",
+        "can_manage_triggers",
+        "can_use_git_workspace",
+    }
+)
+_ALLOWED_CAPABILITY_OVERRIDE_KEYS: Final[frozenset[str]] = _CAPABILITY_BOOL_KEYS | frozenset(
+    {"allowed_connectors"}
+)
 
 
-def paths_overlap(paths_a: Sequence[str], paths_b: Sequence[str]) -> bool:
-    """Return True if any scoped path lease in `paths_a` overlaps any in `paths_b`."""
-    return any(_single_scope_overlaps(a, b) for a in paths_a for b in paths_b)
+def _validate_connector_slug_list(val: object) -> list[str]:
+    if isinstance(val, (str, bytes)) or not isinstance(val, (list, tuple)):
+        raise ValidationError(
+            "invalid_capabilities", "Capability 'allowed_connectors' must be a list."
+        )
+    slugs: list[str] = []
+    for item in val:
+        if not isinstance(item, str) or not item.strip():
+            raise ValidationError(
+                "invalid_capabilities",
+                "Capability 'allowed_connectors' items must be non-empty strings.",
+            )
+        slugs.append(validate_slug(item.strip(), label="connector_slug"))
+    return slugs
+
+
+def validate_capability_overrides(raw: Mapping[str, object] | None) -> dict[str, object]:
+    """Validate optional per-Work capability narrowing overrides (never elevates presets)."""
+    if not raw:
+        return {}
+    out: dict[str, object] = {}
+    for key, val in raw.items():
+        if key not in _ALLOWED_CAPABILITY_OVERRIDE_KEYS:
+            raise ValidationError("invalid_capabilities", f"Unsupported capability key: {key!r}.")
+        if key in _CAPABILITY_BOOL_KEYS:
+            if not isinstance(val, bool):
+                raise ValidationError(
+                    "invalid_capabilities", f"Capability {key!r} must be a boolean."
+                )
+            out[key] = val
+        elif val is not None:
+            out[key] = _validate_connector_slug_list(val)
+    return out
+
+
+def resolve_run_capabilities(
+    mode: WorkMode,
+    *,
+    trust_level: TrustLevel = "founder",
+    agent_allowed_connectors: Sequence[str] | None = None,
+    overrides: Mapping[str, object] | Sequence[tuple[str, object]] | None = None,
+) -> RunCapabilities:
+    """Resolve composable `RunCapabilities` from preset mode + trust + narrowing overrides."""
+    if mode == "audit":
+        preset = RunCapabilities(
+            can_push_main=False,
+            can_write_external=False,
+            can_read_external=True,
+            can_post_work=False,
+            can_manage_triggers=False,
+            can_record_verdict=True,
+            can_use_git_workspace=True,
+            allowed_connectors=(
+                tuple(agent_allowed_connectors) if agent_allowed_connectors is not None else None
+            ),
+        )
+    elif mode == "isolated_research":
+        preset = RunCapabilities(
+            can_push_main=False,
+            can_write_external=False,
+            can_read_external=True,
+            can_post_work=False,
+            can_manage_triggers=False,
+            can_record_verdict=False,
+            can_use_git_workspace=False,
+            allowed_connectors=(
+                tuple(agent_allowed_connectors) if agent_allowed_connectors is not None else None
+            ),
+        )
+    else:
+        preset = RunCapabilities(
+            can_push_main=True,
+            can_write_external=True,
+            can_read_external=True,
+            can_post_work=True,
+            can_manage_triggers=trust_level != "untrusted_external",
+            can_record_verdict=False,
+            can_use_git_workspace=True,
+            allowed_connectors=(
+                tuple(agent_allowed_connectors) if agent_allowed_connectors is not None else None
+            ),
+        )
+    if not overrides:
+        return preset
+    ov_map = dict(overrides)
+    raw_conns = ov_map.get("allowed_connectors")
+    narrow_conns = (
+        tuple(str(c) for c in raw_conns) if isinstance(raw_conns, (list, tuple)) else None
+    )
+    # Overrides may only narrow preset grants (logical AND for booleans, intersection for slugs).
+    return RunCapabilities(
+        can_push_main=preset.can_push_main and bool(ov_map.get("can_push_main", True)),
+        can_write_external=(
+            preset.can_write_external and bool(ov_map.get("can_write_external", True))
+        ),
+        can_read_external=preset.can_read_external and bool(ov_map.get("can_read_external", True)),
+        can_post_work=preset.can_post_work and bool(ov_map.get("can_post_work", True)),
+        can_manage_triggers=(
+            preset.can_manage_triggers and bool(ov_map.get("can_manage_triggers", True))
+        ),
+        can_record_verdict=preset.can_record_verdict,
+        can_use_git_workspace=(
+            preset.can_use_git_workspace and bool(ov_map.get("can_use_git_workspace", True))
+        ),
+        allowed_connectors=_intersect_connectors(preset.allowed_connectors, narrow_conns),
+    )
+
+
+def _extract_connector_tuple(raw: object) -> tuple[str, ...] | None:
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(item) for item in raw)
+    return None
+
+
+def narrow_child_capability_overrides(
+    parent_caps: RunCapabilities,
+    *,
+    parent_work_overrides: Sequence[tuple[str, object]] = (),
+    requested: Mapping[str, object] | None = None,
+    same_agent_or_open: bool = True,
+) -> dict[str, object] | None:
+    """Inherit narrowed `parent_caps` and intersect with optional requested child overrides."""
+    validated_req = validate_capability_overrides(requested)
+    parent_ov = dict(parent_work_overrides)
+    out: dict[str, object] = {}
+    for key in sorted(_CAPABILITY_BOOL_KEYS):
+        if not bool(getattr(parent_caps, key)):
+            out[key] = False
+        elif isinstance(validated_req.get(key), bool):
+            out[key] = validated_req[key]
+    parent_conns: Sequence[str] | None = (
+        parent_caps.allowed_connectors
+        if same_agent_or_open
+        else _extract_connector_tuple(parent_ov.get("allowed_connectors"))
+    )
+    req_conns = _extract_connector_tuple(validated_req.get("allowed_connectors"))
+    merged_conns = _intersect_connectors(parent_conns, req_conns)
+    if merged_conns is not None:
+        out["allowed_connectors"] = list(merged_conns)
+    return out or None
 
 
 def classify_changeset_tier(
@@ -241,22 +361,7 @@ def classify_changeset_tier(
     needs_audit = any(is_audit_required_path(workspace_slug, p, policy) for p in changed_paths)
     if not needs_audit:
         return "tier0_auto"
-    if not has_distinct_peer or audit_rounds >= policy.max_audit_rounds_per_work:
-        return "tier2_proposal"
-    return "tier1_audit"
-
-
-def classify_external_audit_tier(
-    *,
-    has_external_action_effect: bool,
-    policy: CompanyPolicy,
-    has_distinct_peer: bool,
-    audit_rounds: int,
-) -> VerificationTier:
-    """Classify a zero-diff completion with external actions into Tier-0, Tier-1, or Tier-2."""
-    if not policy.audit_external_actions or not has_external_action_effect:
-        return "tier0_auto"
-    if not has_distinct_peer or audit_rounds >= policy.max_audit_rounds_per_work:
+    if not has_distinct_peer or audit_rounds >= MAX_AUDIT_ROUNDS:
         return "tier2_proposal"
     return "tier1_audit"
 

@@ -23,7 +23,6 @@ from sourdough.company.company import (
     pause_company,
     start_recover,
 )
-from sourdough.company.memory import validate_memory_and_skill_changes
 from sourdough.company.outbound import (
     create_connector,
     discover_visible_mcp_tools,
@@ -334,6 +333,7 @@ async def test_audit_and_isolated_research_fail_closed_and_checkpoint_audit_no_o
             harness="scripted",
             model="scripted-v1",
             writable_paths=("company:docs/**",),
+            allowed_connectors=(),
         )
         create_connector(
             rt,
@@ -385,7 +385,7 @@ async def test_audit_and_isolated_research_fail_closed_and_checkpoint_audit_no_o
                 method="POST",
                 path="/v1/mutate",
             )
-        assert exc_iso.value.code == "isolated_research_write_forbidden"
+        assert exc_iso.value.code == "external_write_forbidden"
 
         # Tier-1 checkpoint audit: empty audit allowlist fails closed, wrong target rejected,
         # and approved checkpoint keeps parent work queued (NOT prematurely done!)
@@ -427,7 +427,7 @@ async def test_audit_and_isolated_research_fail_closed_and_checkpoint_audit_no_o
                 method="GET",
                 path="/v1/items",
             )
-        assert exc_aud_read.value.code == "audit_connector_not_allowlisted"
+        assert exc_aud_read.value.code == "connector_not_permitted_for_agent"
         assert await discover_visible_mcp_tools(rt, agent_id=bob.agent_id, mode="audit") == []
 
         # Create a second pending changeset and verify audit work pinned to chg_id cannot approve it
@@ -720,7 +720,6 @@ async def test_amount_pointer_enforcement_budget_release_memory_and_signal_harde
             policy=CompanyPolicy(
                 financial_auto_approve_micros=1_000_000,
                 financial_monthly_limit_micros=5_000_000,
-                max_company_memory_bytes=100,
             ),
         )
         ag = create_agent(
@@ -819,30 +818,8 @@ async def test_amount_pointer_enforcement_budget_release_memory_and_signal_harde
             )
         assert committed == 0
 
-        # 4) founder-decisions.md protected; [EXPIRED] line cannot bypass byte cap; nested .git
+        # 4) founder-decisions.md protected; nested .git and .gitmodules rejected
         assert is_protected_path("company", "memory/company/founder-decisions.md", co.policy)
-        with pytest.raises(ValidationError) as exc_cap:
-            validate_memory_and_skill_changes(
-                agent_slug="ops",
-                retired_agent_slugs=frozenset(),
-                workspace_slug="company",
-                changed_paths=("memory/company/bloat.md",),
-                workspace_files={
-                    "memory/company/bloat.md": ("[EXPIRED] old\n" + ("A" * 200)).encode("utf-8")
-                },
-                policy=co.policy,
-            )
-        assert exc_cap.value.code == "company_memory_cap_exceeded"
-        with pytest.raises(ValidationError) as exc_yaml:
-            validate_memory_and_skill_changes(
-                agent_slug="ops",
-                retired_agent_slugs=frozenset(),
-                workspace_slug="company",
-                changed_paths=("skills/bad/SKILL.md",),
-                workspace_files={"skills/bad/SKILL.md": b"---\nname: [unclosed\n---\nbody"},
-                policy=co.policy,
-            )
-        assert exc_yaml.value.code == "invalid_skill_frontmatter"
         with pytest.raises(ForbiddenError):
             normalize_repo_path("sub/.git/config")
         with pytest.raises(ForbiddenError):
@@ -1603,7 +1580,7 @@ async def test_codex_pr467_review_regressions(tmp_path: pathlib.Path) -> None:
         run_git,
     )
 
-    rt, clock = make_mbt_runtime(tmp_path / "codex_r_co", allow_loopback=True)
+    rt, _clock = make_mbt_runtime(tmp_path / "codex_r_co", allow_loopback=True)
     try:
         await init_company(
             rt,
@@ -1845,7 +1822,7 @@ async def test_codex_pr467_review_regressions(tmp_path: pathlib.Path) -> None:
                 body_bytes=b'{"model":"gpt-6-luna"}',
             )
 
-        # 6) Codex P2-2 + Aging: 210 blocked P1 works + 205 fresh P2 works never starve aged P3
+        # 6) 210 blocked P1 works on paused agent never starve eligible work on active agent!
         with rt.db.write_tx() as tx:
             tx.execute("UPDATE work SET status = 'cancelled' WHERE status IN ('queued', 'running')")
         for idx in range(210):
@@ -1858,30 +1835,18 @@ async def test_codex_pr467_review_regressions(tmp_path: pathlib.Path) -> None:
                 agent_id=paused_ag.agent_id,
                 priority=1,
             )
-        w_aged_p3 = create_work(
+        w_eligible_p2 = create_work(
             rt,
-            title="Aged P3",
-            instructions="Waited past priority_aging_seconds",
+            title="Eligible P2",
+            instructions="Ready on active agent",
             origin="founder",
             trust_level="founder",
             agent_id=bob.agent_id,
-            priority=3,
+            priority=2,
         )
-        # Advance clock past aging threshold (default 1800s) before creating 205 fresh P2 works
-        clock.advance(2000)
-        for idx in range(205):
-            create_work(
-                rt,
-                title=f"Fresh P2 #{idx}",
-                instructions="Newer than aged P3",
-                origin="founder",
-                trust_level="founder",
-                agent_id=bob.agent_id,
-                priority=2,
-            )
         claimed = _claim_next_work_for_run(rt)
         assert claimed is not None
-        assert claimed[0].work_id == w_aged_p3.work_id
+        assert claimed[0].work_id == w_eligible_p2.work_id
 
         # 7) Skeptic P1-4 + P1-3: Tier-0 checkpoint 3-way merge sync preserves concurrent edits
         #    on the same file AND syncs `.gitignore` / `.github/**` without silent revert!
@@ -2164,12 +2129,7 @@ async def test_codex_pr467_round2_review_regressions(tmp_path: pathlib.Path) -> 
             base_url=base_url,
             allowed_methods=("GET",),
             allowed_paths=("/status",),
-            rate_limit_policy={
-                "window_seconds": 60,
-                "max_calls": 1,
-                "per_agent_max_calls": 1,
-                "p1_reserved_calls": 0,
-            },
+            rate_limit_policy={"window_seconds": 60, "max_calls": 1},
         )
         w_q = create_work(
             rt,
@@ -2204,40 +2164,6 @@ async def test_codex_pr467_round2_review_regressions(tmp_path: pathlib.Path) -> 
                 method="GET",
                 path="/status",
             )
-
-        # 5) Parent work leasing `company:src/**` can delegate `company:src/api/**` to a child
-        w_par = create_work(
-            rt,
-            title="Parent lease",
-            instructions="Delegate subdir",
-            origin="founder",
-            trust_level="founder",
-            agent_id=alice.agent_id,
-            owned_paths=("company:src/**",),
-        )
-        w_child = create_work(
-            rt,
-            title="Child lease",
-            instructions="Own api subdir",
-            origin="agent",
-            trust_level="system",
-            agent_id=alice.agent_id,
-            parent_work_id=w_par.work_id,
-            owned_paths=("company:src/api/**",),
-        )
-        assert w_child.parent_work_id == w_par.work_id
-        # Unrelated work overlapping child/parent still conflicts!
-        with pytest.raises(ConflictError) as exc_own:
-            create_work(
-                rt,
-                title="Foreign overlap",
-                instructions="Must fail",
-                origin="founder",
-                trust_level="founder",
-                agent_id=alice.agent_id,
-                owned_paths=("company:src/api/routes.py",),
-            )
-        assert exc_own.value.code == "owned_paths_conflict"
 
         # 6) Repeated `ext__*` calls without `client_call_id` get distinct per-call IDs
         from unittest.mock import AsyncMock, patch
@@ -2880,36 +2806,7 @@ async def test_codex_pr467_round4_review_regressions(tmp_path: pathlib.Path) -> 
             "saved-before-stop\n"
         )
 
-        # 7) Foreign active `owned_paths` lease enforced on unleased submit;
-        #    audit `changes_requested` preserves rejected candidate in `work.wip_ref`
-        w_lease = create_work(
-            rt,
-            title="Leased subtree",
-            instructions="Own work/leased/**",
-            origin="founder",
-            trust_level="founder",
-            agent_id=alice.agent_id,
-            owned_paths=("company:work/leased/**",),
-        )
-        w_unleased = create_work(
-            rt,
-            title="Unleased intruder",
-            instructions="Try editing work/leased/a.txt",
-            origin="founder",
-            trust_level="founder",
-            agent_id=bob.agent_id,
-        )
-        ctx_unl = await bind_running_run_ctx(
-            rt, work_id=w_unleased.work_id, agent_id=bob.agent_id, agent_slug="bob"
-        )
-        (ctx_unl.work_clone_dir / "work/leased").mkdir(parents=True, exist_ok=True)
-        (ctx_unl.work_clone_dir / "work/leased/a.txt").write_text("intrude\n", encoding="utf-8")
-        with pytest.raises(ConflictError) as exc_lease:
-            await commit_and_submit_clone(rt, ctx=ctx_unl, action="complete", summary="Intrude")
-        assert exc_lease.value.code == "owned_paths_conflict"
-        assert w_lease.work_id != w_unleased.work_id
-
-        # Audit changes_requested restores submitted candidate into author's `wip_ref`
+        # 7) Audit changes_requested restores submitted candidate into author's `wip_ref`
         w_aud = create_work(
             rt,
             title="Audited rework",
@@ -3122,7 +3019,7 @@ async def test_issue_468_hardening_regressions(
                 slug="bad_rl",
                 kind="http",
                 base_url="https://api.example.com",
-                rate_limit_policy={"max_calls": 5, "p1_reserved_calls": 10},
+                rate_limit_policy={"max_calls": 0},
             )
         with pytest.raises(ValidationError):
             create_connector(
@@ -3206,7 +3103,6 @@ async def test_issue_468_hardening_regressions(
             agent_id=alice.agent_id,
         )
         with rt.db.write_tx() as tx:
-            co_now = get_company_required(rt, tx=tx)
             w_z_row = tx.fetchone("SELECT * FROM work WHERE work_id = ?", (w_zdiff.work_id,))
             a_z_row = tx.fetchone("SELECT * FROM agents WHERE agent_id = ?", (alice.agent_id,))
             assert w_z_row is not None
@@ -3214,10 +3110,8 @@ async def test_issue_468_hardening_regressions(
             st_z = settle_natural_exit_tx(
                 rt,
                 tx,
-                company=co_now,
                 work=row_to_work(dict(w_z_row)),
                 agent=row_to_agent(dict(a_z_row)),
-                run_id=ctx_zdiff.run_id,
                 trace_id=ctx_zdiff.trace_id,
                 summary="Done",
                 now=rt.now_iso(),
@@ -3697,12 +3591,11 @@ async def test_issue_470_start_recover_resumes_retired_agent_drain(
         )
         w_b1 = create_work(
             rt,
-            title="Bob leased backlog 1",
-            instructions="Own work/bob/**",
+            title="Bob backlog 1",
+            instructions="Item 1",
             origin="founder",
             trust_level="founder",
             agent_id=bob.agent_id,
-            owned_paths=("company:work/bob/**",),
         )
         w_b2 = create_work(
             rt,
@@ -3773,15 +3666,14 @@ async def test_issue_470_start_recover_resumes_retired_agent_drain(
             assert str(row["status"]) == "queued"
             assert json.loads(str(row["depends_on_json"])) == []
 
-        # Owned-path lease previously held by Bob's cancelled work is now free for Alice
+        # Alice can create fresh work cleanly after Bob's retirement
         w_reclaim = create_work(
             rt,
-            title="Alice reclaims subtree",
-            instructions="Own work/bob/**",
+            title="Alice follow-up",
+            instructions="Continue work",
             origin="founder",
             trust_level="founder",
             agent_id=alice.agent_id,
-            owned_paths=("company:work/bob/**",),
         )
         assert w_reclaim.status == "queued"
 
@@ -3890,11 +3782,7 @@ async def test_graceful_post_settlement_drain_and_live_mcp_discovery_cache(
     rt, clock = make_mbt_runtime(tmp_path / "drain_cache_co", allow_loopback=True)
     rt.settlement_grace_seconds = 0.25
     try:
-        await init_company(
-            rt,
-            name="Drain Cache Co",
-            policy=CompanyPolicy(audit_allowed_read_connectors=("ext_mcp",)),
-        )
+        await init_company(rt, name="Drain Cache Co")
         alice = create_agent(
             rt,
             slug="alice",
@@ -4723,16 +4611,7 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
 
     rt, _ = make_mbt_runtime(tmp_path)
     try:
-        co = await init_company(
-            rt,
-            name="PR3 Audit Co",
-            policy=CompanyPolicy(
-                max_company_memory_bytes=80,
-                max_submit_attempts_per_run=2,
-                audit_external_actions=True,
-                audit_allowed_read_connectors=("ext_crm",),
-            ),
-        )
+        co = await init_company(rt, name="PR3 Audit Co")
         ops = create_agent(
             rt,
             slug="ops",
@@ -4740,7 +4619,6 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
             mandate="Operate",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("company:**",),
         )
         create_agent(
             rt,
@@ -4749,81 +4627,10 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
             mandate="Audit",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("company:**",),
             allowed_connectors=("ext_crm",),
         )
-        create_connector(
-            rt,
-            slug="ext_crm",
-            kind="http",
-            base_url="https://api.crm.example",
-            allowed_methods=("POST",),
-            allowed_paths=("/v1/notes",),
-        )
-        conn_row = rt.db.fetchone("SELECT connector_id FROM connectors WHERE slug = 'ext_crm'")
-        assert conn_row is not None
-        conn_id = str(conn_row["connector_id"])
 
-        # 1) P0-4: Tier-0 push THEN unaudited external write THEN natural exit MUST trigger audit!
-        w_ext = create_work(
-            rt,
-            title="External write after Tier-0 push",
-            instructions="Push memory then external write",
-            origin="founder",
-            trust_level="founder",
-            agent_id=ops.agent_id,
-        )
-        ctx_ext = await bind_running_run_ctx(
-            rt, work_id=w_ext.work_id, agent_id=ops.agent_id, agent_slug="ops"
-        )
-        (ctx_ext.work_clone_dir / "memory" / "agents" / "ops").mkdir(parents=True, exist_ok=True)
-        (ctx_ext.work_clone_dir / "memory" / "agents" / "ops" / "note.md").write_text(
-            "ok\n", encoding="utf-8"
-        )
-        sub_t0 = await commit_and_submit_clone(rt, ctx=ctx_ext, action="complete")
-        assert sub_t0["status"] == "merged"
-        with rt.db.write_tx() as tx:
-            tx.execute(
-                """
-                INSERT INTO external_actions(
-                    external_action_id, idempotency_key, work_id, run_id, agent_id, connector_id,
-                    action_risk, method, path, request_sha256, request_json, status,
-                    created_at, updated_at
-                ) VALUES (?, 'idem-after-t0', ?, ?, ?, ?, 'external_write', 'POST', '/v1/notes',
-                          ?, '{}', 'succeeded', ?, ?)
-                """,
-                (
-                    new_id("external_action"),
-                    w_ext.work_id,
-                    ctx_ext.run_id,
-                    ops.agent_id,
-                    conn_id,
-                    "a" * 64,
-                    rt.now_iso(),
-                    rt.now_iso(),
-                ),
-            )
-            tx.execute("UPDATE runs SET status = 'completed' WHERE run_id = ?", (ctx_ext.run_id,))
-            status_ext = settle_natural_exit_tx(
-                rt,
-                tx,
-                company=co,
-                work=w_ext,
-                agent=ops,
-                run_id=ctx_ext.run_id,
-                trace_id="a" * 32,
-                summary="done after tier0 + ext",
-                now=rt.now_iso(),
-                observed_update_seq=ctx_ext.observed_update_seq,
-            )
-        assert status_ext == "waiting"
-        aud_spawn = rt.db.fetchone(
-            "SELECT work_id, mode FROM work WHERE parent_work_id = ? AND mode = 'audit'",
-            (w_ext.work_id,),
-        )
-        assert aud_spawn is not None
-
-        # 2) P1-1: Mid-run founder steer blocks git push until sourdough_company_state refresh,
+        # 1) P1-1: Mid-run founder steer blocks git push until sourdough_company_state refresh,
         #    and causes natural exit 0 to requeue `queued` (NOT `done`)!
         w_steer = create_work(
             rt,
@@ -4869,10 +4676,8 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
             status_requeue = settle_natural_exit_tx(
                 rt,
                 tx,
-                company=co,
                 work=w_steer,
                 agent=ops,
-                run_id=live_ctx.run_id,
                 trace_id="b" * 32,
                 summary="finished before steer",
                 now=rt.now_iso(),
@@ -4880,121 +4685,9 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
             )
         assert status_requeue == "queued"
 
-        # 3) P1-5 & Round-2 P1-1: Case-insensitive AND non-ASCII `memory/company/café.md` capped!
-        w_mem = create_work(
-            rt,
-            title="Case memory & symlink",
-            instructions="Check policy",
-            origin="founder",
-            trust_level="founder",
-            agent_id=ops.agent_id,
-        )
-        ctx_mem = await bind_running_run_ctx(
-            rt, work_id=w_mem.work_id, agent_id=ops.agent_id, agent_slug="ops"
-        )
-        (ctx_mem.work_clone_dir / "Memory" / "Company").mkdir(parents=True, exist_ok=True)
-        (ctx_mem.work_clone_dir / "Memory" / "Company" / "bloat.md").write_text(
-            "X" * 200, encoding="utf-8"
-        )
-        with pytest.raises(ValidationError) as exc_case:
-            await commit_and_submit_clone(rt, ctx=ctx_mem, action="complete")
-        assert exc_case.value.code == "company_memory_cap_exceeded"
-
-        w_utf = create_work(
-            rt,
-            title="Non-ASCII company memory cap",
-            instructions="Check core.quotePath bypass",
-            origin="founder",
-            trust_level="founder",
-            agent_id=ops.agent_id,
-        )
-        ctx_utf = await bind_running_run_ctx(
-            rt, work_id=w_utf.work_id, agent_id=ops.agent_id, agent_slug="ops"
-        )
-        (ctx_utf.work_clone_dir / "memory" / "company").mkdir(parents=True, exist_ok=True)
-        (ctx_utf.work_clone_dir / "memory" / "company" / "café.md").write_text(
-            "Y" * 200, encoding="utf-8"
-        )
-        with pytest.raises(ValidationError) as exc_utf_cap:
-            await commit_and_submit_clone(rt, ctx=ctx_utf, action="complete")
-        assert exc_utf_cap.value.code == "company_memory_cap_exceeded"
-
-        # 3b) Round-2 P0-2: Checkpoint audit finding MUST NOT bypass external-action audit on run 2!
-        w_cp_ext = create_work(
-            rt,
-            title="Checkpoint finding cannot bypass external audit",
-            instructions="External write then checkpoint finding then natural exit",
-            origin="founder",
-            trust_level="founder",
-            agent_id=ops.agent_id,
-        )
-        ctx_cp_r1 = await bind_running_run_ctx(
-            rt, work_id=w_cp_ext.work_id, agent_id=ops.agent_id, agent_slug="ops"
-        )
-        aud_row = rt.db.fetchone("SELECT agent_id FROM agents WHERE slug = 'aud'")
-        assert aud_row is not None
-        with rt.db.write_tx() as tx:
-            tx.execute(
-                """
-                INSERT INTO external_actions(
-                    external_action_id, idempotency_key, work_id, run_id, agent_id, connector_id,
-                    action_risk, method, path, request_sha256, request_json, status,
-                    created_at, updated_at
-                ) VALUES (?, 'idem-cp-bypass', ?, ?, ?, ?, 'external_write', 'POST', '/v1/notes',
-                          ?, '{}', 'succeeded', ?, ?)
-                """,
-                (
-                    new_id("external_action"),
-                    w_cp_ext.work_id,
-                    ctx_cp_r1.run_id,
-                    ops.agent_id,
-                    conn_id,
-                    "b" * 64,
-                    rt.now_iso(),
-                    rt.now_iso(),
-                ),
-            )
-            tx.execute(
-                """
-                INSERT INTO findings(
-                    finding_id, work_id, run_id, agent_id, severity, title, summary,
-                    evidence_json, outcome, status, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, 'info', 'Checkpoint code ok', 'ok', '{}',
-                          'approved', 'open', ?, ?)
-                """,
-                (
-                    new_id("finding"),
-                    w_cp_ext.work_id,
-                    ctx_cp_r1.run_id,
-                    str(aud_row["agent_id"]),
-                    rt.now_iso(),
-                    rt.now_iso(),
-                ),
-            )
-            tx.execute("UPDATE runs SET status = 'completed' WHERE run_id = ?", (ctx_cp_r1.run_id,))
-            tx.execute("UPDATE work SET status = 'queued' WHERE work_id = ?", (w_cp_ext.work_id,))
-        ctx_cp_r2 = await bind_running_run_ctx(
-            rt, work_id=w_cp_ext.work_id, agent_id=ops.agent_id, agent_slug="ops"
-        )
-        with rt.db.write_tx() as tx:
-            tx.execute("UPDATE runs SET status = 'completed' WHERE run_id = ?", (ctx_cp_r2.run_id,))
-            st_cp_ext = settle_natural_exit_tx(
-                rt,
-                tx,
-                company=co,
-                work=w_cp_ext,
-                agent=ops,
-                run_id=ctx_cp_r2.run_id,
-                trace_id="c" * 32,
-                summary="try bypassing ext audit on run 2",
-                now=rt.now_iso(),
-                observed_update_seq=ctx_cp_r2.observed_update_seq,
-            )
-        assert st_cp_ext == "waiting"
-
-        # 3c) Round-3 P1-1 & P1-2:
+        # 2) Round-3 P1-1 & P1-2:
         # - `.sourdough` exact path is protected across all workspaces & `.sourdough` symlink denied
-        from sourdough.platform.git_cli import commit_direct_files_cas, resolve_ref_sha, run_git
+        from sourdough.platform.git_cli import resolve_ref_sha, run_git
         from sourdough.platform.git_http import validate_pushed_tree_boundaries
 
         assert is_protected_path("app", ".sourdough", co.policy) is True
@@ -5009,7 +4702,6 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
             mandate="Code",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("app:**",),
         )
         w_sd = create_work(
             rt,
@@ -5048,77 +4740,8 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
                 forbid_symlink_prefixes=(".sourdough/",),
             )
         assert exc_sd_sym.value.code == "symlink_rejected"
-
-        # - P1-1: Concurrent main memory-cap overflow during Tier-1 audit approval cleanly rejects
-        #   changeset & requeues parent work (zero permanent 'merging' / 'waiting' deadlock!)
-        from sourdough.company.company import update_company_policy
-
-        update_company_policy(
-            rt,
-            {
-                "audit_required_paths": ["company:memory/company/**"],
-                "audit_external_actions": False,
-            },
-        )
-        w_ov = create_work(
-            rt,
-            title="Audit memory overflow test",
-            instructions="Add 50B memory note",
-            origin="founder",
-            trust_level="founder",
-            agent_id=ops.agent_id,
-        )
-        ctx_ov = await bind_running_run_ctx(
-            rt, work_id=w_ov.work_id, agent_id=ops.agent_id, agent_slug="ops"
-        )
-        (ctx_ov.work_clone_dir / "memory" / "company").mkdir(parents=True, exist_ok=True)
-        (ctx_ov.work_clone_dir / "memory" / "company" / "m1.md").write_text(
-            "A" * 50, encoding="utf-8"
-        )
-        sub_ov = await commit_and_submit_clone(rt, ctx=ctx_ov, action="complete")
-        assert sub_ov["status"] == "pending_audit"
-        chg_ov_id = str(sub_ov["changeset_id"])
-        # Concurrently land another 50B company memory file onto main (50+50 = 100 > 80 cap!)
         co_ws = get_workspace_by_slug(rt, "company")
         co_head = await resolve_ref_sha(pathlib.Path(co_ws.root_path), "refs/heads/main")
-        await commit_direct_files_cas(
-            pathlib.Path(co_ws.root_path),
-            rt.staging_dir,
-            branch="main",
-            expected_branch_sha=co_head,
-            files={"memory/company/m2.md": "B" * 50},
-            commit_message="Concurrent memory commit",
-        )
-        aud_ov_row = rt.db.fetchone(
-            "SELECT work_id FROM work WHERE target_changeset_id = ?", (chg_ov_id,)
-        )
-        assert aud_ov_row is not None
-        ctx_aud_ov = await bind_running_run_ctx(
-            rt,
-            work_id=str(aud_ov_row["work_id"]),
-            agent_id=str(aud_row["agent_id"]),
-            agent_slug="aud",
-            mode="audit",
-        )
-        with pytest.raises(ValidationError) as exc_ov:
-            await record_audit_verdict(
-                rt,
-                ctx=ctx_aud_ov,
-                audited_changeset_id=chg_ov_id,
-                outcome="approved",
-                title="Approve m1",
-                summary="Looks ok",
-                evidence={"observations": ["m1 is 50B"]},
-            )
-        assert exc_ov.value.code == "company_memory_cap_exceeded"
-        chg_ov_post = rt.db.fetchone(
-            "SELECT status FROM changesets WHERE changeset_id = ?", (chg_ov_id,)
-        )
-        w_ov_post = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_ov.work_id,))
-        assert chg_ov_post is not None
-        assert str(chg_ov_post["status"]) == "rejected"
-        assert w_ov_post is not None
-        assert str(w_ov_post["status"]) == "queued"
 
         # - Codex PR #478 P1/P2 regressions:
         #   1) Tier-0 Phase B->C crash recovery converges changeset='merged' WITHOUT closing work!
@@ -5278,8 +4901,8 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
             assert r_429.status_code == 429
             assert "git_read_limit_exceeded" in r_429.text
 
-        # 4) P1-2 & P1-4: Auth/pause checked BEFORE body read; submit_attempts capped pre-unpack!
-        worker_app = create_worker_app(rt)
+        # 4) P1-2 & P1-4: Auth/pause checked BEFORE body read; write DoS cap enforced pre-body!
+        worker_app = create_worker_app(rt, max_git_writes_per_run=2)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=worker_app), base_url="http://127.0.0.1"
         ) as wclient:
@@ -5290,8 +4913,8 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
             )
             assert r_unauth.status_code == 401
 
-            # Burn max_submit_attempts_per_run=2 with malformed `0004` flood payloads (charged
-            # BEFORE parsing so malformed receive-pack bodies cannot bypass submit_attempts!)
+            # Burn max_git_writes_per_run=2 with malformed `0004` flood + bad gzip (charged
+            # BEFORE body buffering & decompression so flood payloads cannot bypass write limit!)
             from sourdough.platform.git_http import parse_receive_pack_commands
 
             with pytest.raises(ValidationError) as exc_flood:
@@ -5299,7 +4922,7 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
             assert exc_flood.value.code == "invalid_git_command"
             w_cap = create_work(
                 rt,
-                title="Submit cap test",
+                title="Write DoS cap test",
                 instructions="Spam bad packs",
                 origin="founder",
                 trust_level="founder",
@@ -5314,7 +4937,7 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
             )
             assert r_bad1.status_code == 200
             assert "invalid_git_command" in r_bad1.text
-            # Bad gzip body ALSO charges submit_attempts BEFORE decompression!
+            # Bad gzip body ALSO charges write limit BEFORE decompression!
             r_bad2 = await wclient.post(
                 "/git/company.git/git-receive-pack",
                 headers={**hdr, "Content-Encoding": "gzip"},
@@ -5322,14 +4945,14 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
             )
             assert r_bad2.status_code == 422
             assert "invalid_gzip" in r_bad2.text
-            # 3rd request is rejected 403 BEFORE body buffering or gzip decoding!
+            # 3rd request is rejected 429 BEFORE body buffering or gzip decoding!
             r_third = await wclient.post(
                 "/git/company.git/git-receive-pack",
                 headers={**hdr, "Content-Encoding": "gzip", "Content-Length": str(10**12)},
                 content=b"0004" * 100,
             )
-            assert r_third.status_code == 403
-            assert "submit_attempts_exceeded" in r_third.text
+            assert r_third.status_code == 429
+            assert "git_write_limit_exceeded" in r_third.text
 
             # Pause company revokes all active tokens at 0ms -> 401 BEFORE body read (not 413)!
             await pause_company(rt, reason="Stop now")

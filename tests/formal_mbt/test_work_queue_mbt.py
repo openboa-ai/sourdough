@@ -93,8 +93,6 @@ class _WorkQueueHarness:
             name="WorkQueue MBT",
             policy=CompanyPolicy(
                 max_concurrent_runs=2,
-                p1_reserved_slots=1,
-                priority_aging_seconds=600,
                 max_tree_cost_micros=2_000_000,
             ),
         )
@@ -145,9 +143,9 @@ class _WorkQueueHarness:
     async def apply_step(self, st: dict[str, object]) -> None:
         op = cast("dict[str, str]", st["lastOp"])
         kind, target, actor = op["kind"], op["target"], op["actor"]
-        if kind in {"post_open", "enqueue_assigned", "claim_open", "age_work"}:
-            self._step_board(kind, target, actor, st)
-        elif kind in {"dispatch", "p1_reserve_block", "outbound_action"}:
+        if kind in {"post_open", "enqueue_assigned", "claim_open"}:
+            self._step_board(kind, target, actor)
+        elif kind in {"dispatch", "outbound_action"}:
             self._step_dispatch(kind, target)
         elif kind in {"signal_arrive", "signal_dedup_drop", "signal_hmac_reject"}:
             self._step_signal(kind)
@@ -167,8 +165,7 @@ class _WorkQueueHarness:
             assert await recover_expired_leases(self.rt) >= 1
             self.run_ids.clear()
 
-    def _step_board(self, kind: str, target: str, actor: str, st: dict[str, object]) -> None:
-        paths = as_str_map(st["workPath"])
+    def _step_board(self, kind: str, target: str, actor: str) -> None:
         if kind == "post_open":
             w = create_work(
                 self.rt,
@@ -178,7 +175,6 @@ class _WorkQueueHarness:
                 trust_level="founder",
                 partition_key=_part(target),
                 priority=_prio(target),
-                owned_paths=(f"company:{paths[target]}.txt",),
             )
             self.work_ids[target] = w.work_id
         elif kind == "enqueue_assigned":
@@ -191,7 +187,6 @@ class _WorkQueueHarness:
                 agent_id=self.agents[actor].agent_id,
                 partition_key=_part(target),
                 priority=_prio(target),
-                owned_paths=(f"company:{paths[target]}.txt",),
                 max_tree_cost_micros=2_000_000 if target == "w2" else None,
             )
             self.work_ids[target] = w.work_id
@@ -199,8 +194,6 @@ class _WorkQueueHarness:
             claim_open_work(
                 self.rt, work_id=self.work_ids[target], agent_id=self.agents[actor].agent_id
             )
-        elif kind == "age_work":
-            self.clk.advance(650.0)
 
     def _step_dispatch(self, kind: str, target: str) -> None:
         if kind == "dispatch":
@@ -235,9 +228,6 @@ class _WorkQueueHarness:
             claimed_work, _, rid, _ = claimed
             assert claimed_work.work_id == wid
             self.run_ids[target] = rid
-        elif kind == "p1_reserve_block":
-            claimed = _claim_next_work_for_run(self.rt)
-            assert claimed is None or claimed[0].priority == 1
         elif kind == "outbound_action":
             self.action_sent_at = self.rt.now_iso()
             self.clk.advance(1.0)
@@ -312,7 +302,6 @@ class _WorkQueueHarness:
 
     async def _step_dag(self, kind: str, target: str, st: dict[str, object]) -> None:
         if kind == "post_dep_and_wait":
-            paths = as_str_map(st["workPath"])
             w3 = create_work(
                 self.rt,
                 title="w3",
@@ -322,7 +311,6 @@ class _WorkQueueHarness:
                 parent_work_id=self.work_ids["w2"],
                 partition_key=_part("w3"),
                 priority=3,
-                owned_paths=(f"company:{paths['w3']}.txt",),
             )
             self.work_ids["w3"] = w3.work_id
             wake_at = format_utc(self.clk.now() + dt.timedelta(hours=2))
