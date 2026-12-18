@@ -1,5 +1,5 @@
 -- Authoritative 13-table STRICT SQLite 3.45+ WAL schema for Sourdough Sovereign Node.
--- Schema version: PRAGMA user_version = 4.
+-- Schema version: PRAGMA user_version = 1.
 
 -- =============================================================================
 -- 1. Organization, Work & Workspaces (6 Tables)

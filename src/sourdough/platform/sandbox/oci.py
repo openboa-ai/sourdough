@@ -85,6 +85,7 @@ class OciSandboxProvider:
         host_work_dir: pathlib.Path,
         company_clone_dir: pathlib.Path | None = None,
         staged_config_dir: pathlib.Path | None = None,
+        responses_dir: pathlib.Path | None = None,
     ) -> GuestPaths:
         """Map host clone and config paths to container mount targets."""
         _ = host_work_dir
@@ -92,6 +93,7 @@ class OciSandboxProvider:
             work_dir="/workspace",
             company_dir="/company" if company_clone_dir is not None else None,
             config_dir="/run/sourdough" if staged_config_dir is not None else None,
+            responses_dir="/run/sourdough-responses" if responses_dir is not None else None,
             tmp_dir="/tmp",
         )
 

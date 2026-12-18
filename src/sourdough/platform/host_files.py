@@ -268,7 +268,7 @@ def assert_safe_sandbox_path(company_dir: pathlib.Path, path: pathlib.Path) -> p
         return res
     rel = res.relative_to(c_res).parts
     sb_ok = (
-        len(rel) == 3 and rel[0] == "sandboxes" and rel[2] in {"repo", "company", "harness-home"}
+        len(rel) == 3 and rel[0] == "sandboxes" and rel[2] in {"repo", "harness-home", "responses"}
     )
     if rel == ("company",) or (len(rel) >= 2 and rel[0] in {"clones", "checks"}) or sb_ok:
         return res

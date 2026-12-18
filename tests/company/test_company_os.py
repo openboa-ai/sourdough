@@ -815,12 +815,12 @@ async def test_pause_resume_briefing_scheduler_and_start_recover(
     rec = await start_recover(runtime)
     assert rec["interrupted_runs"] == 0
 
+    from sourdough.domain.errors import ValidationError
+
     updated_co = update_company_policy(runtime, {"max_concurrent_runs": 4})
     assert updated_co.policy.max_concurrent_runs == 4
-    legacy_parsed = parse_policy_json(
-        json.dumps({"max_concurrent_runs": 6, "p1_reserved_slots": 2})
-    )
-    assert legacy_parsed.max_concurrent_runs == 6
+    with pytest.raises(ValidationError):
+        parse_policy_json(json.dumps({"max_concurrent_runs": 6, "unknown_key": 2}))
     sched = WorkScheduler(runtime)
     sched.start()
     await asyncio.sleep(0.05)

@@ -27,13 +27,14 @@ from sourdough.company.triggers import evaluate_due_triggers
 from sourdough.company.work import append_work_update_tx, wake_dependent_works_tx
 from sourdough.company.workspaces import get_workspace_by_id
 from sourdough.domain.clock import format_utc, utc_day_key, utc_month_key
-from sourdough.domain.errors import NotFoundError
+from sourdough.domain.errors import InvariantError, NotFoundError
 from sourdough.domain.ids import new_ephemeral_token, new_id, new_trace_id
 from sourdough.domain.scheduling import select_next_dispatchable
 from sourdough.domain.types import (
     AgentRecord,
     CompanyRecord,
     CostBasis,
+    RunActivityPulse,
     TokenUsage,
     WorkerRunResult,
     WorkerRunSpec,
@@ -48,6 +49,8 @@ from sourdough.platform.host_files import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from sourdough.domain.types import WorkspaceRecord
     from sourdough.platform.db import WriteTransaction
 
@@ -480,8 +483,6 @@ async def _prepare_work_sandbox(
     harness_home.mkdir(mode=0o700, parents=True, exist_ok=True)
     if ws.kind == "company":
         rt.company_workspace_dir.mkdir(parents=True, exist_ok=True)
-        if (leg := sandbox_root / "repo").is_dir() and not leg.is_symlink():
-            return leg, rt.company_workspace_dir, harness_home, resumed
         return rt.company_workspace_dir, None, harness_home, resumed
     safe_root = assert_safe_external_workspace_root(rt.company_dir, pathlib.Path(ws.root_path))
     if ws.kind == "directory":
@@ -496,9 +497,7 @@ async def _prepare_work_sandbox(
             author_name=agent.name,
             author_email=f"{agent.slug}@sourdough.local",
         )
-    leg_co = sandbox_root / "company"
-    co_dir = leg_co if (leg_co.is_dir() and not leg_co.is_symlink()) else rt.company_workspace_dir
-    return work_repo, co_dir, harness_home, resumed
+    return work_repo, rt.company_workspace_dir, harness_home, resumed
 
 
 async def _settle_run_sandbox(rt: CompanyRuntime, *, work_id: str) -> None:
@@ -511,9 +510,7 @@ async def _settle_run_sandbox(rt: CompanyRuntime, *, work_id: str) -> None:
         repo_dir = rt.sandboxes_dir / work_id / "repo"
         has_repo = repo_dir.is_dir() and not repo_dir.is_symlink()
         keep_repo = (
-            w_row is not None
-            and str(w_row["status"]) == "done"
-            and (str(w_row["ws_kind"]) == "git" or has_repo)
+            w_row is not None and str(w_row["status"]) == "done" and str(w_row["ws_kind"]) == "git"
         )
         await destroy_work_sandbox(rt, work_id, preserve_git_repo=keep_repo)
         if keep_repo and has_repo:
@@ -530,6 +527,36 @@ async def _settle_run_sandbox(rt: CompanyRuntime, *, work_id: str) -> None:
                 )
     else:
         await rt.sandbox.hibernate_sandbox(work_id)
+
+
+def _make_lease_renewer(
+    rt: CompanyRuntime, *, work_id: str, run_id: str, lease_seconds: int
+) -> Callable[[], None]:
+    """Build a throttled, race-safe activity heartbeat extending `work.lease_until`."""
+    min_gap = dt.timedelta(seconds=max(0.25, lease_seconds / 3.0))
+    last_renewed = [rt.clock.now()]
+
+    def _renew() -> None:
+        now_dt = rt.clock.now()
+        if (now_dt - last_renewed[0]) < min_gap:
+            return
+        new_lease = format_utc(now_dt + dt.timedelta(seconds=lease_seconds))
+        now_iso = format_utc(now_dt)
+        with contextlib.suppress(InvariantError), rt.db.write_tx() as tx:
+            tx.execute(
+                """
+                UPDATE work SET lease_until = ?, updated_at = ?
+                WHERE work_id = ? AND status = 'running'
+                  AND EXISTS (
+                    SELECT 1 FROM runs
+                    WHERE run_id = ? AND work_id = ? AND status = 'running'
+                  )
+                """,
+                (new_lease, now_iso, work_id, run_id, work_id),
+            )
+        last_renewed[0] = now_dt
+
+    return _renew
 
 
 async def execute_claimed_run(
@@ -583,6 +610,21 @@ async def execute_claimed_run(
             finalized = True
             return
 
+        responses_dir = rt.sandboxes_dir / work.work_id / "responses"
+        responses_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+        guest_paths = rt.sandbox.resolve_guest_paths(
+            host_work_dir=work_dir,
+            company_clone_dir=company_dir,
+            staged_config_dir=harness_home,
+            responses_dir=responses_dir,
+        )
+        renew_lease = _make_lease_renewer(
+            rt,
+            work_id=work.work_id,
+            run_id=run_id,
+            lease_seconds=company.policy.default_lease_seconds,
+        )
+        pulse = RunActivityPulse(on_beat=renew_lease)
         ctx = ActiveRunContext(
             token=mcp_token,
             run_id=run_id,
@@ -595,6 +637,9 @@ async def execute_claimed_run(
             company_clone_dir=company_dir,
             trace_id=trace_id,
             observed_update_seq=work.latest_update_seq,
+            activity_pulse=pulse,
+            response_spill_host_dir=responses_dir,
+            response_spill_guest_dir=guest_paths.responses_dir,
         )
         rt.mcp_tokens.register(ctx)
 
@@ -650,12 +695,15 @@ async def execute_claimed_run(
             llm_provider=provider,
             log_path=rt.logs_dir / f"{run_id}.jsonl",
             timeout_seconds=company.policy.default_lease_seconds,
+            max_wall_seconds=company.policy.default_lease_seconds * 12,
+            activity_pulse=pulse,
             trace_id=trace_id,
             writable=True,
             internal_network=rt.internal_network,
             is_production=rt.is_production,
             allow_host_auth=(not rt.is_production and not has_vault_provider),
             harness_home_dir=harness_home,
+            response_spill_dir=responses_dir,
             resume_session_id=resume_session_id,
             persistent_home=True,
         )

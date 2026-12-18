@@ -148,12 +148,14 @@ class HostOsSandboxProvider:
         host_work_dir: pathlib.Path,
         company_clone_dir: pathlib.Path | None = None,
         staged_config_dir: pathlib.Path | None = None,
+        responses_dir: pathlib.Path | None = None,
     ) -> GuestPaths:
         """Host OS sandbox shares host path namespace directly."""
         return GuestPaths(
             work_dir=str(host_work_dir.resolve()),
             company_dir=str(company_clone_dir.resolve()) if company_clone_dir else None,
             config_dir=str(staged_config_dir.resolve()) if staged_config_dir else None,
+            responses_dir=str(responses_dir.resolve()) if responses_dir else None,
             tmp_dir="/tmp",
         )
 

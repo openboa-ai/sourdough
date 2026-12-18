@@ -143,6 +143,28 @@ async def _pump_sandbox_process(
     return await proc.wait()
 
 
+async def _idle_watchdog(
+    loop: asyncio.AbstractEventLoop,
+    *,
+    deadline_wall: float,
+    idle_limit: float,
+    get_pulse_count: Callable[[], int],
+) -> None:
+    last_active = loop.time()
+    seen_count = get_pulse_count()
+    poll_step = max(0.05, idle_limit / 4.0)
+    while True:
+        cur_count = get_pulse_count()
+        now = loop.time()
+        if cur_count != seen_count:
+            seen_count = cur_count
+            last_active = now
+        remaining = min(deadline_wall - now, (last_active + idle_limit) - now)
+        if remaining <= 0:
+            return
+        await asyncio.sleep(min(remaining, poll_step))
+
+
 class HarnessWorker:
     """Portable `WorkerPort` delegating containment to `SandboxProvider -> SandboxProcess`."""
 
@@ -326,6 +348,7 @@ class HarnessWorker:
                 host_work_dir=spec.work_dir,
                 company_clone_dir=spec.company_clone_dir,
                 staged_config_dir=stage_dir,
+                responses_dir=spec.response_spill_dir,
             )
             inv = driver.prepare_invocation(spec, guest)
             all_ephemeral = (*inv.ephemeral_secrets, *((spec.mcp_token,) if spec.mcp_token else ()))
@@ -336,8 +359,13 @@ class HarnessWorker:
             staged_rel_names = tuple(rel for rel, _ in inv.staged_files)
             self._stage_invocation_files(stage_dir, inv)
             mount_pair = ((stage_dir, guest.config_dir),) if guest.config_dir else ()
+            resp_pair = (
+                ((spec.response_spill_dir, guest.responses_dir),)
+                if (spec.response_spill_dir is not None and guest.responses_dir is not None)
+                else ()
+            )
             extra_ro: tuple[tuple[pathlib.Path, str], ...] = (
-                () if inv.writable_config_dir else mount_pair
+                resp_pair if inv.writable_config_dir else (*mount_pair, *resp_pair)
             )
             extra_rw: tuple[tuple[pathlib.Path, str], ...] = (
                 mount_pair if inv.writable_config_dir else ()
@@ -428,26 +456,65 @@ class HarnessWorker:
         killed = False
         timed_out = False
         exit_code = -1
+        loop = asyncio.get_running_loop()
+        idle_limit = max(1.0, float(spec.timeout_seconds))
+        wall_limit = (
+            max(idle_limit, float(spec.max_wall_seconds))
+            if spec.max_wall_seconds is not None
+            else idle_limit
+        )
+        deadline_wall = loop.time() + wall_limit
+        local_beats = [0]
+
+        def _pulse_count() -> int:
+            ext = spec.activity_pulse.count if spec.activity_pulse is not None else 0
+            return local_beats[0] + ext
+
+        def _wrapped_log(line: str) -> None:
+            local_beats[0] += 1
+            if spec.activity_pulse is not None:
+                spec.activity_pulse.beat()
+            on_log(line)
+
+        pump_task = asyncio.create_task(
+            _pump_sandbox_process(
+                proc=proc,
+                driver=driver,
+                inv=inv,
+                spec=spec,
+                guest=guest,
+                acc=acc,
+                on_log=_wrapped_log,
+            )
+        )
+        watch_task = asyncio.create_task(
+            _idle_watchdog(
+                loop,
+                deadline_wall=deadline_wall,
+                idle_limit=idle_limit,
+                get_pulse_count=_pulse_count,
+            )
+        )
         try:
-            async with asyncio.timeout(spec.timeout_seconds):
-                exit_code = await _pump_sandbox_process(
-                    proc=proc,
-                    driver=driver,
-                    inv=inv,
-                    spec=spec,
-                    guest=guest,
-                    acc=acc,
-                    on_log=on_log,
-                )
-        except TimeoutError:
-            timed_out = True
-            killed = True
-            exit_code = -9
-            await proc.kill()
+            done, _pending = await asyncio.wait(
+                {pump_task, watch_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if pump_task in done:
+                exit_code = pump_task.result()
+            else:
+                timed_out = True
+                killed = True
+                exit_code = -9
+                await proc.kill()
         except asyncio.CancelledError:
             killed = True
             exit_code = -9
             await proc.kill()
+        finally:
+            for t in (watch_task, pump_task):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(watch_task, pump_task, return_exceptions=True)
         with self._lock:
             if spec.run_id in self._killed_runs:
                 killed = True

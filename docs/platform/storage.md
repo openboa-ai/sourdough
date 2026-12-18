@@ -19,7 +19,7 @@ One `sourdough-server` instance binds to **one physically self-contained company
 ├── vault.enc                 # AES-256-GCM encrypted server-side SecretStore
 ├── vault.key                 # 0600 per-company 256-bit master key (or KMS envelope key)
 ├── logs/                     # Append-only scrubbed JSONL logs (<run_id>.jsonl)
-├── sandboxes/                # Work-scoped persistent sandboxes (repo/ + harness-home/)
+├── sandboxes/                # Work-scoped persistent sandboxes (repo/ + harness-home/ + responses/)
 └── clones/                   # Ephemeral per-run work clones (reaped on exit/recovery)
 ```
 
@@ -27,7 +27,7 @@ One `sourdough-server` instance binds to **one physically self-contained company
 
 ## 2. SQLite 3.45+ WAL Durability Contract (`platform/db.py`)
 
-- **Strict Connection Pragmas & Migrations:** Every connection enables `PRAGMA foreign_keys = ON`, `PRAGMA recursive_triggers = ON`, `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`, and `PRAGMA busy_timeout = 5000`. Schema evolution uses declarative `schema.sql` plus explicit sequential SQL migrations tracked via `PRAGMA user_version` (zero ORM runtime dependency).
+- **Strict Connection Pragmas & Fail-Closed Schema Version:** Every connection enables `PRAGMA foreign_keys = ON`, `PRAGMA recursive_triggers = ON`, `PRAGMA journal_mode = WAL`, `PRAGMA synchronous = FULL`, and `PRAGMA busy_timeout = 5000`. Databases initialize from declarative `schema.sql` (`PRAGMA user_version = 1`, zero ORM runtime dependency, zero legacy migration shims) and fail closed with `schema_version_mismatch` on mismatched versions.
 - **Single-Writer Serialization:** Every mutating transaction opens with `BEGIN IMMEDIATE` under the company's exclusive `node.lock`, paired with a concurrent read-only WAL connection for low-latency snapshots. All external network, Git, `SecretStore`, `WorkerPort`, and `SandboxProvider` I/O executes strictly **outside** open SQLite transactions.
 - **Canonical Timestamps, Exact Numerics & Optional Derived Search:** All timestamps use fixed-width 27-character UTC ISO-8601 strings (`YYYY-MM-DDTHH:MM:SS.ffffffZ`) enforced via `GLOB` `CHECK` constraints so lexicographic ordering equals chronological ordering. All money and budget columns use `INTEGER` micro-units (`*_micros >= 0`). Optional lexical memory search uses a strictly disposable SQLite `FTS5` derived index—never treated as primary truth.
 - **Immutability Triggers:** `audit_log` enforces append-only permanence via SQLite `BEFORE UPDATE` and `BEFORE DELETE` triggers calling `RAISE(ABORT, 'audit_log is append-only')`.
@@ -70,4 +70,4 @@ Sourdough separates founder sovereignty physically on disk and lets agents work 
    - `company`: binds directly to `<company_dir>/company/` for shared memory, skills, and operational notes.
    - `git`: provisions a work-scoped persistent standalone clone at `sandboxes/<work_id>/repo` via standard host `git` CLI (`shell=False`, explicit timeouts), preserving the repository's upstream `origin` remote URL so agents use standard Git branches, tests, and upstream PR/CI workflows natively.
    - `directory`: binds directly to a registered local host directory with zero Git clone overhead.
-3. **Work-Scoped Persistent Sandboxes (`sandboxes/<work_id>/`):** Every active `Work` owns `sandboxes/<work_id>/harness-home` (and `repo/` for `git` workspaces), hibernating at `$0` compute across `waiting` and `blocked` turns while preserving local build caches and native harness session state. On terminal `done`, `harness-home/` and compute are destroyed immediately while `git` workspace `repo/` commits remain retained at `sandboxes/<work_id>/repo` (audited via `work.git_artifact_retained`) for offline/OCI handoff; `failed`, `cancelled`, and `company`/`directory` sandboxes purge completely (and are reaped on `start == recover`).
+3. **Work-Scoped Persistent Sandboxes (`sandboxes/<work_id>/`):** Every active `Work` owns `sandboxes/<work_id>/harness-home`, a server-owned read-only `responses/` directory for large HTTP read spills, and `repo/` for `git` workspaces, hibernating at `$0` compute across `waiting` and `blocked` turns while preserving local build caches and native harness session state. On terminal `done`, `harness-home/`, `responses/`, and compute are destroyed immediately while `git` workspace `repo/` commits remain retained at `sandboxes/<work_id>/repo` (audited via `work.git_artifact_retained`) for offline/OCI handoff; `failed`, `cancelled`, and `company`/`directory` sandboxes purge completely (and are reaped on `start == recover`).
