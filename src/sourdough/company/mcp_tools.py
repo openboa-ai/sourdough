@@ -15,10 +15,14 @@ from sourdough.company.runtime import (
     row_to_connector,
     row_to_external_action,
     row_to_external_signal,
+    row_to_run,
+    row_to_trigger,
     row_to_work,
+    write_audit,
 )
-from sourdough.company.triggers import create_trigger
+from sourdough.company.triggers import create_trigger, list_triggers
 from sourdough.company.work import (
+    cancel_work_cascade,
     claim_open_work,
     create_work,
     list_active_agents_roster,
@@ -26,7 +30,7 @@ from sourdough.company.work import (
     request_decision_proposal,
     wait_work,
 )
-from sourdough.domain.errors import ForbiddenError, SourdoughError, ValidationError
+from sourdough.domain.errors import ForbiddenError, NotFoundError, SourdoughError, ValidationError
 from sourdough.domain.policy import (
     canonical_json_sha256,
     classify_external_operation,
@@ -36,7 +40,13 @@ from sourdough.domain.policy import (
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
-    from sourdough.domain.types import ActionRisk, TriggerKind, WorkPriority
+    from sourdough.domain.types import (
+        ActionRisk,
+        TriggerKind,
+        TriggerRecord,
+        WorkPriority,
+        WorkRecord,
+    )
 
 _COMPANY_STATE_SECTIONS: Final[frozenset[str]] = frozenset(
     {
@@ -72,14 +82,18 @@ def _company_tool_specs() -> tuple[dict[str, object], ...]:
         },
         {
             "name": "sourdough_work",
-            "description": "Post open/peer Work or atomically claim an open board Work item.",
+            "description": (
+                "Post peer/open Work, claim open board Work, inspect Work status/summary (`get`), "
+                "or cancel a strict descendant Work you spawned (`cancel`)."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["post", "claim"]},
+                    "action": {"type": "string", "enum": ["post", "claim", "get", "cancel"]},
                     "work_id": {"type": "string"},
                     "title": {"type": "string"},
                     "instructions": {"type": "string"},
+                    "reason": {"type": "string"},
                     "agent_slug": {"type": "string"},
                     "workspace_slug": {"type": "string"},
                     "partition_key": {"type": "string"},
@@ -121,17 +135,20 @@ def _company_tool_specs() -> tuple[dict[str, object], ...]:
         },
         {
             "name": "sourdough_trigger",
-            "description": "Register a $0-idle cron, timer, or signal Trigger.",
+            "description": (
+                "Manage `$0`-idle cron, timer, or signal Triggers (`create`, `list`, `disable`)."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "action": {"type": "string", "enum": ["create", "list", "disable"]},
+                    "trigger_id": {"type": "string"},
                     "kind": {"type": "string", "enum": ["cron", "timer", "signal"]},
                     "schedule_expr": {"type": "string"},
                     "connector_slug": {"type": "string"},
                     "signal_filter": {"type": "object"},
                     "work_template": {"type": "object"},
                 },
-                "required": ["kind"],
             },
         },
         {
@@ -358,6 +375,36 @@ async def _handle_wait_tool(
     return {"status": status, **detail}
 
 
+def _lookup_pending_proposal_id(rt: CompanyRuntime, external_action_id: str) -> str | None:
+    row = rt.db.fetchone(
+        "SELECT proposal_id FROM proposals WHERE external_action_id = ? AND status = 'pending' "
+        "ORDER BY created_at DESC LIMIT 1",
+        (external_action_id,),
+    )
+    return str(row["proposal_id"]) if row is not None else None
+
+
+def _annotate_action_outcome(rt: CompanyRuntime, payload: dict[str, object]) -> dict[str, object]:
+    status = str(payload.get("status", ""))
+    action_id = str(payload.get("external_action_id", ""))
+    if status in {"held", "unknown"} and action_id:
+        pid = _lookup_pending_proposal_id(rt, action_id)
+        if pid is not None:
+            payload["proposal_id"] = pid
+        ref = f" (proposal_id={pid})" if pid is not None else ""
+        if status == "held":
+            payload["hint"] = (
+                f"Held for founder approval{ref}; this work is now blocked—finish closing notes "
+                "and exit cleanly to resume automatically once resolved."
+            )
+        else:
+            payload["hint"] = (
+                f"Write outcome is ambiguous{ref}; do not retry blindly—wait for reconciliation "
+                "or inspect sourdough_company_state(sections=['unknown_actions'])."
+            )
+    return payload
+
+
 async def _handle_external_call_tool(
     rt: CompanyRuntime, ctx: ActiveRunContext, args: Mapping[str, object]
 ) -> dict[str, object]:
@@ -373,8 +420,10 @@ async def _handle_external_call_tool(
         path=str(args.get("path", "/")),
         body=args.get("body"),
         amount_micros=amt,
+        spill_dir=ctx.response_spill_host_dir,
+        spill_guest_dir=ctx.response_spill_guest_dir,
     )
-    return asdict(action)
+    return _annotate_action_outcome(rt, asdict(action))
 
 
 async def _handle_decision_tool(
@@ -417,17 +466,97 @@ def _is_untrusted_work(rt: CompanyRuntime, work_id: str) -> bool:
     return False
 
 
+def _is_strict_descendant_work(
+    rt: CompanyRuntime, *, ancestor_work_id: str, target_work_id: str
+) -> bool:
+    if not target_work_id or target_work_id == ancestor_work_id:
+        return False
+    seen: set[str] = set()
+    cur_id: str | None = target_work_id
+    for _ in range(64):
+        if cur_id is None or cur_id in seen:
+            return False
+        seen.add(cur_id)
+        row = rt.db.fetchone("SELECT parent_work_id FROM work WHERE work_id = ?", (cur_id,))
+        if row is None or row["parent_work_id"] is None:
+            return False
+        parent_id = str(row["parent_work_id"])
+        if parent_id == ancestor_work_id:
+            return True
+        cur_id = parent_id
+    return False
+
+
+def _public_trigger_dict(trg: TriggerRecord) -> dict[str, object]:
+    return {
+        "trigger_id": trg.trigger_id,
+        "agent_id": trg.agent_id,
+        "kind": trg.kind,
+        "schedule_expr": trg.schedule_expr,
+        "connector_id": trg.connector_id,
+        "enabled": trg.enabled,
+        "next_fire_at": trg.next_fire_at,
+        "last_fired_at": trg.last_fired_at,
+        "consecutive_failures": trg.consecutive_failures,
+        "work_template_json": trg.work_template_json,
+    }
+
+
+def _disable_agent_trigger(
+    rt: CompanyRuntime, ctx: ActiveRunContext, tid: str
+) -> dict[str, object]:
+    if not tid:
+        raise ValidationError("missing_trigger_id", "trigger_id is required to disable.")
+    now = rt.now_iso()
+    with rt.db.write_tx() as tx:
+        row = tx.fetchone("SELECT * FROM triggers WHERE trigger_id = ?", (tid,))
+        trg = row_to_trigger(dict(row)) if row is not None else None
+        if trg is None or trg.agent_id != ctx.agent_id or trg.precheck_cmd is not None:
+            raise ForbiddenError(
+                "trigger_not_owned",
+                "Agents may only disable agent-owned triggers without founder prechecks.",
+            )
+        tx.execute(
+            "UPDATE triggers SET enabled = 0, updated_at = ? WHERE trigger_id = ?",
+            (now, tid),
+        )
+        write_audit(
+            rt,
+            tx,
+            actor_type="agent",
+            actor_id=ctx.agent_id,
+            event_type="trigger.disabled",
+            resource_type="trigger",
+            resource_id=tid,
+            trace_id=ctx.trace_id,
+        )
+        updated = tx.fetchone("SELECT * FROM triggers WHERE trigger_id = ?", (tid,))
+    if updated is None:
+        raise NotFoundError("trigger_not_found", f"Trigger {tid!r} not found.")
+    return _public_trigger_dict(row_to_trigger(dict(updated)))
+
+
 def _handle_trigger_tool(
     rt: CompanyRuntime, ctx: ActiveRunContext, args: Mapping[str, object]
 ) -> dict[str, object]:
-    kind_str = str(args.get("kind", ""))
-    if kind_str not in {"cron", "timer", "signal"}:
-        raise ValidationError("invalid_trigger_kind", f"Invalid trigger kind: {kind_str!r}")
     if _is_untrusted_work(rt, ctx.work_id):
         raise ForbiddenError(
             "untrusted_trigger_creation_forbidden",
-            "Untrusted external signal runs cannot register recurring triggers.",
+            "Untrusted external signal runs cannot manage recurring triggers.",
         )
+    action = str(args.get("action") or "create")
+    if action == "list":
+        visible = [_public_trigger_dict(t) for t in list_triggers(rt, agent_id=ctx.agent_id)]
+        return {"triggers": visible}
+    if action == "disable":
+        return _disable_agent_trigger(rt, ctx, str(args.get("trigger_id", "")).strip())
+    if action != "create":
+        raise ValidationError(
+            "invalid_trigger_action", f"Unsupported sourdough_trigger action: {action!r}"
+        )
+    kind_str = str(args.get("kind", ""))
+    if kind_str not in {"cron", "timer", "signal"}:
+        raise ValidationError("invalid_trigger_kind", f"Invalid trigger kind: {kind_str!r}")
     sig_filter = args.get("signal_filter")
     raw_tpl = args.get("work_template")
     if raw_tpl is not None and not isinstance(raw_tpl, dict):
@@ -443,7 +572,7 @@ def _handle_trigger_tool(
         actor_type="agent",
         actor_id=ctx.agent_id,
     )
-    return asdict(trg)
+    return _public_trigger_dict(trg)
 
 
 def _parse_state_sections(raw: object) -> frozenset[str] | None:
@@ -500,11 +629,12 @@ async def _dispatch_tool_call(
         return await _handle_ext_tool(rt, ctx, tool_name, args)
     sync_handlers = {
         "sourdough_company_state": lambda: _handle_company_state_tool(rt, ctx, args),
-        "sourdough_work": lambda: _handle_sourdough_work(rt, ctx, args),
         "sourdough_trigger": lambda: _handle_trigger_tool(rt, ctx, args),
     }
     if tool_name in sync_handlers:
         return sync_handlers[tool_name]()
+    if tool_name == "sourdough_work":
+        return await _handle_sourdough_work(rt, ctx, args)
     if tool_name == "sourdough_request_decision":
         return await _handle_decision_tool(rt, ctx, args)
     if tool_name == "sourdough_wait":
@@ -514,13 +644,137 @@ async def _dispatch_tool_call(
     raise ValidationError("unknown_tool", f"Unknown MCP tool: {tool_name!r}")
 
 
-def _handle_sourdough_work(
+def _scrub_or_fence_text(rt: CompanyRuntime, text: str, *, untrusted: bool) -> str:
+    if untrusted:
+        return _fence_untrusted_external_data(rt, text) or ""
+    return rt.scrubber.scrub_text(text)
+
+
+def _public_work_dict(
+    rt: CompanyRuntime, work_rec: WorkRecord, *, untrusted: bool
+) -> dict[str, object]:
+    safe_updates = [
+        {
+            "seq": u.seq,
+            "occurred_at": u.occurred_at,
+            "actor_type": u.actor_type,
+            "actor_id": u.actor_id,
+            "kind": u.kind,
+            "note": _scrub_or_fence_text(rt, u.note, untrusted=untrusted),
+        }
+        for u in work_rec.updates[-20:]
+    ]
+    return {
+        "work_id": work_rec.work_id,
+        "parent_work_id": work_rec.parent_work_id,
+        "root_work_id": work_rec.root_work_id,
+        "agent_id": work_rec.agent_id,
+        "workspace_id": work_rec.workspace_id,
+        "title": _scrub_or_fence_text(rt, work_rec.title, untrusted=untrusted),
+        "instructions": _scrub_or_fence_text(rt, work_rec.instructions, untrusted=untrusted),
+        "origin": work_rec.origin,
+        "trust_level": work_rec.trust_level,
+        "status": work_rec.status,
+        "partition_key": work_rec.partition_key,
+        "priority": work_rec.priority,
+        "depends_on": list(work_rec.depends_on),
+        "updates": safe_updates,
+        "latest_update_seq": work_rec.latest_update_seq,
+        "created_at": work_rec.created_at,
+        "updated_at": work_rec.updated_at,
+        "completed_at": work_rec.completed_at,
+    }
+
+
+def _inspect_work_for_agent(
+    rt: CompanyRuntime, ctx: ActiveRunContext, target_work_id: str
+) -> dict[str, object]:
+    if not target_work_id:
+        raise ValidationError("missing_work_id", "work_id is required for action='get'.")
+    if _is_untrusted_work(rt, ctx.work_id) and (
+        target_work_id != ctx.work_id
+        and not _is_strict_descendant_work(
+            rt, ancestor_work_id=ctx.work_id, target_work_id=target_work_id
+        )
+    ):
+        raise ForbiddenError(
+            "untrusted_work_inspection_forbidden",
+            "Untrusted external runs may only inspect their own work tree.",
+        )
+    w_row = rt.db.fetchone("SELECT * FROM work WHERE work_id = ?", (target_work_id,))
+    if w_row is None:
+        raise NotFoundError("work_not_found", f"Work {target_work_id!r} not found.")
+    work_rec = row_to_work(dict(w_row))
+    latest_row = rt.db.fetchone(
+        "SELECT * FROM runs WHERE work_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
+        (target_work_id,),
+    )
+    latest = row_to_run(dict(latest_row)) if latest_row is not None else None
+    child_rows = rt.db.fetchall(
+        "SELECT work_id FROM work WHERE parent_work_id = ? ORDER BY created_at ASC LIMIT 50",
+        (target_work_id,),
+    )
+    untrusted_target = _is_untrusted_work(rt, target_work_id)
+    return {
+        "work": _public_work_dict(rt, work_rec, untrusted=untrusted_target),
+        "latest_run": (
+            {
+                "run_id": latest.run_id,
+                "status": latest.status,
+                "exit_code": latest.exit_code,
+                "summary": (
+                    _scrub_or_fence_text(rt, latest.summary, untrusted=untrusted_target)
+                    if latest.summary
+                    else None
+                ),
+                "started_at": latest.started_at,
+                "finished_at": latest.finished_at,
+            }
+            if latest is not None
+            else None
+        ),
+        "child_work_ids": [str(r["work_id"]) for r in child_rows],
+    }
+
+
+async def _handle_sourdough_work(
     rt: CompanyRuntime, ctx: ActiveRunContext, args: Mapping[str, object]
 ) -> dict[str, object]:
     sub = str(args.get("action", ""))
     if sub == "claim":
         claimed = claim_open_work(rt, work_id=str(args.get("work_id", "")), agent_id=ctx.agent_id)
         return asdict(claimed)
+    if sub == "get":
+        return _inspect_work_for_agent(rt, ctx, str(args.get("work_id", "")).strip())
+    if sub == "cancel":
+        target_id = str(args.get("work_id", "")).strip()
+        if not target_id:
+            raise ValidationError("missing_work_id", "work_id is required for action='cancel'.")
+        if _is_untrusted_work(rt, ctx.work_id):
+            raise ForbiddenError(
+                "untrusted_work_cancel_forbidden",
+                "Untrusted external signal runs cannot cancel work items.",
+            )
+        if not _is_strict_descendant_work(
+            rt, ancestor_work_id=ctx.work_id, target_work_id=target_id
+        ):
+            raise ForbiddenError(
+                "work_cancel_not_descendant",
+                "Agents may only cancel strict descendant works they spawned.",
+            )
+        reason = str(args.get("reason") or f"Cancelled by parent work {ctx.work_id}").strip()
+        rec, cancelled_ids = await cancel_work_cascade(
+            rt,
+            work_id=target_id,
+            reason=reason,
+            actor_type="agent",
+            actor_id=ctx.agent_id,
+        )
+        untrusted_target = _is_untrusted_work(rt, target_id)
+        return {
+            "work": _public_work_dict(rt, rec, untrusted=untrusted_target),
+            "cancelled_ids": list(cancelled_ids),
+        }
     if sub == "post":
         raw_prio = args.get("priority", 2)
         prio: WorkPriority = 1 if raw_prio == 1 else (3 if raw_prio == 3 else 2)
@@ -579,6 +833,7 @@ def _format_ext_mcp_result(rt: CompanyRuntime, act_dict: Mapping[str, object]) -
         "status": status,
         "idempotency_key": act_dict.get("idempotency_key"),
     }
+    _annotate_action_outcome(rt, envelope)
     probe = act_dict.get("reconcile_probe_status")
     if probe not in (None, "none"):
         envelope["reconcile_probe_status"] = probe
@@ -601,6 +856,8 @@ async def handle_mcp_jsonrpc(
 ) -> dict[str, object] | None:
     """Process one Streamable HTTP JSON-RPC 2.0 `/mcp` request for an authenticated `Run`."""
     ctx = rt.mcp_tokens.authenticate(bearer_token)
+    if ctx.activity_pulse is not None:
+        ctx.activity_pulse.beat()
     req_id = payload.get("id")
     method = str(payload.get("method", ""))
     params = payload.get("params")

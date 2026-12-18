@@ -50,10 +50,18 @@ from sourdough.domain.policy import (
     validate_mcp_tool_name,
     validate_slug,
 )
-from sourdough.platform.egress.http_client import build_auth_headers, dispatch_connector_http
+from sourdough.platform.egress.http_client import (
+    MAX_READ_RESPONSE_BYTES,
+    MAX_RESPONSE_BYTES,
+    build_auth_headers,
+    dispatch_connector_http,
+)
 from sourdough.platform.egress.mcp_client import call_mcp_tool, discover_mcp_tools
+from sourdough.platform.host_files import write_relpath_nofollow
 
 if TYPE_CHECKING:
+    import pathlib
+
     from sourdough.domain.types import (
         ActionRisk,
         AgentRecord,
@@ -938,6 +946,54 @@ def _admit_new_action_tx(
     return _fetch_action_required(tx, action_id), True
 
 
+INLINE_RESPONSE_SPILL_BYTES: Final[int] = 8 * 1024
+_SPILL_PREVIEW_CHARS: Final[int] = 2_000
+
+
+def _build_http_summary_json(
+    *,
+    action_id: str,
+    status_code: int,
+    body_text: str,
+    truncated: bool,
+    spill_dir: pathlib.Path | None,
+    spill_guest_dir: str | None = None,
+) -> str:
+    body_bytes = body_text.encode("utf-8")
+    if spill_dir is not None and len(body_bytes) > INLINE_RESPONSE_SPILL_BYTES:
+        rel_path = f"{action_id}.body"
+        try:
+            write_relpath_nofollow(spill_dir, rel_path, body_bytes, mode=0o644)
+        except OSError:
+            return json.dumps(
+                {
+                    "status_code": status_code,
+                    "spilled": False,
+                    "response_bytes": len(body_bytes),
+                    "truncated": True,
+                    "body": body_text[:_SPILL_PREVIEW_CHARS],
+                }
+            )
+        guest_path = f"{spill_guest_dir.rstrip('/')}/{rel_path}" if spill_guest_dir else rel_path
+        return json.dumps(
+            {
+                "status_code": status_code,
+                "spilled": True,
+                "response_bytes": len(body_bytes),
+                "response_file": guest_path,
+                "truncated": truncated,
+                "body": body_text[:_SPILL_PREVIEW_CHARS],
+            }
+        )
+    return json.dumps(
+        {
+            "status_code": status_code,
+            "truncated": truncated,
+            "body": body_text,
+        }
+    )
+
+
 async def execute_external_call(
     rt: CompanyRuntime,
     *,
@@ -954,6 +1010,8 @@ async def execute_external_call(
     is_mcp_tool: bool = False,
     mcp_arguments: Mapping[str, object] | None = None,
     founder_override: bool = False,
+    spill_dir: pathlib.Path | None = None,
+    spill_guest_dir: str | None = None,
 ) -> ExternalActionRecord:
     """Single-chokepoint `OutboundGateway` enforcing scope, risk, write policy, and Query-First."""
     now = rt.now_iso()
@@ -1056,6 +1114,8 @@ async def execute_external_call(
         headers=headers,
         is_mcp_tool=is_mcp_tool,
         mcp_arguments=mcp_arguments,
+        spill_dir=spill_dir,
+        spill_guest_dir=spill_guest_dir,
     )
 
 
@@ -1068,6 +1128,8 @@ async def _dispatch_and_settle_action(
     headers: Mapping[str, str] | None,
     is_mcp_tool: bool,
     mcp_arguments: Mapping[str, object] | None,
+    spill_dir: pathlib.Path | None = None,
+    spill_guest_dir: str | None = None,
 ) -> ExternalActionRecord:
     try:
         secret_plain = _load_connector_secret(rt, connector)
@@ -1088,6 +1150,11 @@ async def _dispatch_and_settle_action(
             }
             if action.action_risk != "read":
                 dispatch_headers["Idempotency-Key"] = action.idempotency_key
+            max_bytes = (
+                MAX_READ_RESPONSE_BYTES
+                if (action.action_risk == "read" and spill_dir is not None)
+                else MAX_RESPONSE_BYTES
+            )
             http_res = await dispatch_connector_http(
                 connector,
                 method=action.method,
@@ -1097,15 +1164,16 @@ async def _dispatch_and_settle_action(
                 secret_plaintext=secret_plain,
                 ssrf_policy=rt.ssrf_policy,
                 scrubber=rt.scrubber,
+                max_response_bytes=max_bytes,
             )
             status_code = http_res.status_code
-            summary_json = json.dumps(
-                {
-                    "status_code": http_res.status_code,
-                    "body": http_res.body_text,
-                    "truncated": http_res.truncated,
-                },
-                sort_keys=True,
+            summary_json = _build_http_summary_json(
+                action_id=action.external_action_id,
+                status_code=http_res.status_code,
+                body_text=http_res.body_text,
+                truncated=http_res.truncated,
+                spill_dir=spill_dir if action.action_risk == "read" else None,
+                spill_guest_dir=spill_guest_dir if action.action_risk == "read" else None,
             )
     except (ForbiddenError, ValidationError, NotFoundError) as exc:
         _mark_action_terminal_failed(rt, action, reason=exc.message)

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING
+import re
+from typing import TYPE_CHECKING, Final
 
 import acp
 from acp import schema
@@ -16,11 +17,89 @@ from sourdough.platform.harnesses.registry import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from sourdough.domain.ports import SandboxProcess
     from sourdough.domain.types import GuestPaths, WorkerRunSpec
     from sourdough.platform.harnesses.usage import UsageAccumulator
+
+_SANDBOX_TOOL_KINDS: Final[frozenset[str]] = frozenset(
+    {"read", "edit", "delete", "move", "search", "execute", "fetch"}
+)
+_QUESTION_EXACT_TOKENS: Final[frozenset[str]] = frozenset(
+    {
+        "ask_question",
+        "ask_user_question",
+        "ask_user",
+        "user_question",
+        "request_user_input",
+        "clarify",
+        "model_confirm",
+        "skip_question",
+    }
+)
+_QUESTION_PREFIXES: Final[tuple[str, ...]] = (
+    "ask_question",
+    "ask_user_question",
+    "ask_user",
+    "user_question",
+    "request_user_input",
+    "clarify_",
+    "interaction_",
+    "model_confirm_",
+)
+_QUESTION_IDENT_SUBSTRINGS: Final[tuple[str, ...]] = (
+    "ask_user_question",
+    "request_user_input",
+    "ask_question",
+    "skip_question",
+    "ask_user",
+)
+
+
+def _norm_token(raw: object) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        return ""
+    split_camel = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", raw)
+    split_camel = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", split_camel)
+    return re.sub(r"[^a-z0-9]+", "_", split_camel.lower()).strip("_")
+
+
+def _matches_question_token(token: str, *, allow_ident_substrings: bool) -> bool:
+    if not token:
+        return False
+    if token in _QUESTION_EXACT_TOKENS or token.startswith(_QUESTION_PREFIXES):
+        return True
+    if allow_ident_substrings:
+        return any(sub in token for sub in _QUESTION_IDENT_SUBSTRINGS)
+    return "ask_question" in token or "skip_question" in token
+
+
+def _is_disguised_user_question(
+    tool_call: schema.ToolCallUpdate, options: Sequence[schema.PermissionOption]
+) -> bool:
+    """Detect interactive user questions disguised as tool permission prompts."""
+    kind_tok = _norm_token(getattr(tool_call, "kind", None))
+    ident_fields: list[object] = [
+        getattr(tool_call, "name", None),
+        getattr(tool_call, "tool_call_id", None),
+        *(getattr(opt, "option_id", None) for opt in options),
+    ]
+    if any(
+        _matches_question_token(_norm_token(raw), allow_ident_substrings=True)
+        for raw in ident_fields
+    ):
+        return True
+    if kind_tok in _SANDBOX_TOOL_KINDS:
+        return False
+    label_fields: list[object] = [
+        getattr(tool_call, "title", None),
+        *(getattr(opt, "name", None) for opt in options),
+    ]
+    return any(
+        _matches_question_token(_norm_token(raw), allow_ident_substrings=False)
+        for raw in label_fields
+    )
 
 
 def _deny_host_callback(method: str) -> ForbiddenError:
@@ -39,10 +118,12 @@ class _HeadlessAcpClient:
         on_log: Callable[[str], None],
         *,
         allow_sandbox_tools: bool = True,
+        on_activity: Callable[[], None] | None = None,
     ) -> None:
         self._acc = acc
         self._on_log = on_log
         self._allow_sandbox_tools = allow_sandbox_tools
+        self._on_activity = on_activity
         self._chunks: list[str] = []
 
     def on_connect(self, conn: acp.Agent) -> None:
@@ -55,8 +136,10 @@ class _HeadlessAcpClient:
         update: object,
         **_kwargs: object,
     ) -> None:
-        """Record streamed ACP message chunks."""
+        """Record streamed ACP message chunks and signal live progress on every update."""
         _ = session_id
+        if self._on_activity is not None:
+            self._on_activity()
         if isinstance(update, schema.AgentMessageChunk):
             content = update.content
             if isinstance(content, schema.TextContentBlock) and content.text:
@@ -71,9 +154,11 @@ class _HeadlessAcpClient:
         options: list[schema.PermissionOption],
         **_kwargs: object,
     ) -> schema.RequestPermissionResponse:
-        """Approve strictly inside-sandbox actions when permitted; deny host-level escapes."""
-        _ = (session_id, tool_call)
-        if self._allow_sandbox_tools:
+        """Approve strictly inside-sandbox actions when permitted; deny disguised user questions."""
+        _ = session_id
+        if self._on_activity is not None:
+            self._on_activity()
+        if self._allow_sandbox_tools and not _is_disguised_user_question(tool_call, options):
             for opt in options:
                 if opt.kind in {"allow_once", "allow_always"}:
                     return schema.RequestPermissionResponse(
@@ -289,7 +374,11 @@ async def run_acp_session(
     """Drive one ACP JSON-RPC 2.0 session over the sandboxed process's stdio streams."""
     if proc.stdin is None or proc.stdout is None:
         raise ValidationError("acp_pipes_missing", "SandboxProcess missing stdin/stdout for ACP.")
-    client: acp.Client = _HeadlessAcpClient(acc, on_log)
+    client: acp.Client = _HeadlessAcpClient(
+        acc,
+        on_log,
+        on_activity=spec.activity_pulse.beat if spec.activity_pulse is not None else None,
+    )
     conn = acp.connect_to_agent(client, proc.stdin, proc.stdout)
     try:
         init_resp = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)

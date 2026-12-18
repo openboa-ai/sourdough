@@ -50,7 +50,7 @@ Split cleanly into HTTP egress (`http_client.py`), MCP client mediation (`mcp_cl
 
 All policy decisions execute synchronously in pure `domain/policy.py`:
 
-- **Seven Hard Ceilings (`CompanyPolicy`):** Exact integer `company_daily_limit_micros`, `company_monthly_limit_micros`, `financial_auto_approve_micros`, `financial_monthly_limit_micros`, `max_concurrent_runs`, `default_lease_seconds`, and `max_tree_cost_micros` (enforced alongside per-agent `daily_budget_micros`).
+- **Seven Hard Ceilings (`CompanyPolicy`):** Exact integer `company_daily_limit_micros`, `company_monthly_limit_micros`, `financial_auto_approve_micros`, `financial_monthly_limit_micros`, `max_concurrent_runs`, `default_lease_seconds` (idle-hang watchdog & crash-recovery lease renewed automatically on active run I/O up to a derived `12x` hard wall cap), and `max_tree_cost_micros` (enforced alongside per-agent `daily_budget_micros`). Unknown keys in `policy_json` fail closed.
 - **The 4 Irreducible Human Stops (`proposals`):**
   1. **`financial_threshold`** — Any `financial` `Action` exceeding `financial_auto_approve_micros` or monthly autonomous limit.
   2. **`authority_expansion`** — Requests expanding sovereign authority, policy ceilings, or founder-owned `charter/` boundaries.

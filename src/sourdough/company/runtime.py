@@ -36,6 +36,7 @@ from sourdough.domain.types import (
     ProposalStatus,
     ReconcileProbeStatus,
     ReconcileRule,
+    RunActivityPulse,
     RunRecord,
     RunStatus,
     SecretRecord,
@@ -85,6 +86,9 @@ class ActiveRunContext:
     company_clone_dir: pathlib.Path | None
     trace_id: str
     observed_update_seq: int = 0
+    activity_pulse: RunActivityPulse | None = None
+    response_spill_host_dir: pathlib.Path | None = None
+    response_spill_guest_dir: str | None = None
 
 
 class McpTokenRegistry:
@@ -342,7 +346,7 @@ async def destroy_work_sandbox(
         if sandbox_dir.parent == rt.sandboxes_dir and sandbox_dir.name == work_id:
             if preserve_git_repo and sandbox_dir.is_dir() and not sandbox_dir.is_symlink():
                 for entry in list(sandbox_dir.iterdir()):
-                    if entry.name not in {"repo", "company"}:
+                    if entry.name != "repo":
                         rmtree_nofollow_force(entry)
             else:
                 rmtree_nofollow_force(sandbox_dir)
@@ -367,17 +371,14 @@ async def sweep_terminal_sandboxes(rt: CompanyRuntime) -> int:
             (wid,),
         )
         if row is None or str(row["status"]) in TERMINAL_WORK_STATUSES:
-            has_retained = any(
-                (child / n).is_dir() and not (child / n).is_symlink() for n in ("repo", "company")
-            )
             keep = (
                 row is not None
                 and str(row["status"]) == "done"
                 and child.is_dir()
                 and not child.is_symlink()
-                and (str(row["ws_kind"]) == "git" or has_retained)
+                and str(row["ws_kind"]) == "git"
             )
-            if keep and not any(e.name not in {"repo", "company"} for e in child.iterdir()):
+            if keep and not any(e.name != "repo" for e in child.iterdir()):
                 continue
             await destroy_work_sandbox(rt, wid, preserve_git_repo=keep)
             swept += 1
@@ -392,11 +393,14 @@ def _policy_int(data: Mapping[str, object], key: str, default: int) -> int:
 
 
 def parse_policy_json(raw: str) -> CompanyPolicy:
-    """Decode `company.policy_json` into `CompanyPolicy`, ignoring removed legacy keys."""
+    """Decode `company.policy_json` strictly into `CompanyPolicy`."""
     data = json.loads(raw) if raw else {}
     if not isinstance(data, dict):
-        return CompanyPolicy()
+        raise ValidationError("invalid_policy", "Policy JSON must be an object.")
     d = CompanyPolicy()
+    valid_keys = d.to_dict().keys()
+    if unknown := sorted(k for k in data if k not in valid_keys):
+        raise ValidationError("invalid_policy", f"Unsupported policy keys: {unknown!r}.")
     return CompanyPolicy(
         company_daily_limit_micros=_policy_int(
             data, "company_daily_limit_micros", d.company_daily_limit_micros

@@ -530,6 +530,71 @@ def _fetch_dependent_work_page_tx(
     return [row_to_work(dict(r)) for r in rows]
 
 
+def _is_dep_untrusted_tx(tx: WriteTransaction, *, trust_level: str, root_work_id: str) -> bool:
+    if trust_level == "untrusted_external":
+        return True
+    root_row = tx.fetchone("SELECT trust_level FROM work WHERE work_id = ?", (root_work_id,))
+    return root_row is not None and str(root_row["trust_level"]) == "untrusted_external"
+
+
+def _format_dependency_wake_note(
+    rt: CompanyRuntime,
+    tx: WriteTransaction,
+    dep_ids: Sequence[str],
+    *,
+    newly_finished: frozenset[str],
+    dep_failed: bool,
+    terminal_status: str,
+) -> str:
+    """Build a concise scrubbed handoff note carrying each settled dependency's latest summary."""
+    ordered = [
+        *(d for d in dep_ids if d in newly_finished),
+        *(d for d in dep_ids if d not in newly_finished),
+    ]
+    parts: list[str] = []
+    for dep_id in ordered[:10]:
+        row = tx.fetchone(
+            """
+            SELECT w.title, w.status, w.trust_level, w.root_work_id,
+              (SELECT r.summary FROM runs r WHERE r.work_id = w.work_id
+               ORDER BY r.started_at DESC, r.rowid DESC LIMIT 1) AS latest_summary
+            FROM work w WHERE w.work_id = ?
+            """,
+            (dep_id,),
+        )
+        if row is None:
+            parts.append(f"{dep_id} [{terminal_status}]")
+            continue
+        title = " ".join(rt.scrubber.scrub_text(str(row["title"])).split())[:120]
+        status = str(row["status"])
+        raw_sum = str(row["latest_summary"]) if row["latest_summary"] is not None else ""
+        summary = " ".join(rt.scrubber.scrub_text(raw_sum).split())[:500]
+        is_untrusted = _is_dep_untrusted_tx(
+            tx, trust_level=str(row["trust_level"]), root_work_id=str(row["root_work_id"])
+        )
+        if is_untrusted:
+            raw_untrusted = f'"{title}"' + (f": {summary}" if summary else "")
+            safe_untrusted = raw_untrusted.replace(
+                "<<<END_UNTRUSTED_EXTERNAL_DATA>>>", "[/END_UNTRUSTED_EXTERNAL_DATA]"
+            )
+            entry = (
+                f"{dep_id} [{status}] <<<UNTRUSTED_EXTERNAL_DATA>>> "
+                f"{safe_untrusted} <<<END_UNTRUSTED_EXTERNAL_DATA>>>"
+            )
+        else:
+            entry = f'{dep_id} ("{title}") [{status}]' + (f": {summary}" if summary else "")
+        parts.append(entry)
+    extra = len(ordered) - len(parts)
+    if extra > 0:
+        parts.append(f"... (+{extra} more)")
+    prefix = (
+        f"Dependency terminated ({terminal_status})"
+        if dep_failed
+        else "All work dependencies completed"
+    )
+    return f"{prefix}: " + "; ".join(parts) if parts else f"{prefix}."
+
+
 def wake_dependent_works_tx(
     rt: CompanyRuntime,
     tx: WriteTransaction,
@@ -576,11 +641,18 @@ def wake_dependent_works_tx(
                     "UPDATE work SET depends_on_json = ? WHERE work_id = ?",
                     (json.dumps(remaining_deps), work.work_id),
                 )
-                dep_ids = sorted(finished_set & set(work.depends_on))
-                note = (
-                    f"Dependency {dep_ids} terminated ({terminal_status})."
+                dep_ids = (
+                    sorted(finished_set & set(work.depends_on))
                     if dep_failed
-                    else "All work dependencies completed."
+                    else list(work.depends_on)
+                )
+                note = _format_dependency_wake_note(
+                    rt,
+                    tx,
+                    dep_ids,
+                    newly_finished=frozenset(finished_set),
+                    dep_failed=dep_failed,
+                    terminal_status=terminal_status,
                 )
                 append_work_update_tx(
                     rt,

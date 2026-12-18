@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Final, Literal
 
 if TYPE_CHECKING:
     import pathlib
+    from collections.abc import Callable
 
 CompanyStatus = Literal["active", "paused"]
 AgentStatus = Literal["active", "paused", "retired"]
@@ -390,7 +391,30 @@ class GuestPaths:
     work_dir: str
     company_dir: str | None = None
     config_dir: str | None = None
+    responses_dir: str | None = None
     tmp_dir: str = "/tmp"
+
+
+class RunActivityPulse:
+    """Thread-safe monotonic liveness pulse shared by worker streams and `/mcp` calls."""
+
+    __slots__ = ("_count", "_on_beat")
+
+    def __init__(self, on_beat: Callable[[], None] | None = None) -> None:
+        """Initialize pulse counter with optional lease-renewal callback."""
+        self._count = 0
+        self._on_beat = on_beat
+
+    @property
+    def count(self) -> int:
+        """Return monotonically increasing observed activity count."""
+        return self._count
+
+    def beat(self) -> None:
+        """Record one live run activity signal and invoke the optional callback."""
+        self._count += 1
+        if self._on_beat is not None:
+            self._on_beat()
 
 
 @dataclass(frozen=True, slots=True)
@@ -456,8 +480,11 @@ class WorkerRunSpec:
     is_production: bool = False
     allow_host_auth: bool = True
     harness_home_dir: pathlib.Path | None = None
+    response_spill_dir: pathlib.Path | None = None
     resume_session_id: str | None = None
     persistent_home: bool = False
+    max_wall_seconds: int | None = None
+    activity_pulse: RunActivityPulse | None = None
     scripted_payload: tuple[tuple[str, object], ...] = field(default_factory=tuple)
 
 

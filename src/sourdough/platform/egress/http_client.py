@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from sourdough.platform.secrets import SecretScrubber
 
 MAX_RESPONSE_BYTES: Final[int] = 256 * 1024
+MAX_READ_RESPONSE_BYTES: Final[int] = 4 * 1024 * 1024
 DEFAULT_HTTP_TIMEOUT_SECONDS: Final[float] = 30.0
 
 
@@ -94,6 +95,7 @@ async def dispatch_connector_http(
     ssrf_policy: SsrfPolicy,
     scrubber: SecretScrubber,
     timeout_seconds: float = DEFAULT_HTTP_TIMEOUT_SECONDS,
+    max_response_bytes: int = MAX_RESPONSE_BYTES,
 ) -> HttpDispatchResult:
     """Execute one SSRF-pinned HTTP connector call with bounded response and secret scrubbing."""
     if connector.kind != "http":
@@ -110,6 +112,7 @@ async def dispatch_connector_http(
         req_headers[k] = v
     req_headers.update(build_auth_headers(connector.auth_injection_json, secret_plaintext))
 
+    byte_cap = max(1, max_response_bytes)
     async with build_pinned_async_client(
         allowed_hosts=connector.allowed_hosts,
         policy=ssrf_policy,
@@ -125,7 +128,7 @@ async def dispatch_connector_http(
                 buf = bytearray()
                 truncated = False
                 async for chunk in resp.aiter_bytes():
-                    rem = MAX_RESPONSE_BYTES - len(buf)
+                    rem = byte_cap - len(buf)
                     if rem <= 0:
                         truncated = True
                         break
