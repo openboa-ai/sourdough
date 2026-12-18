@@ -400,14 +400,29 @@ def _build_audit_instructions(
     paths_block = "\n".join(f"- `{p}`" for p in shown)
     clean_title = rt.scrubber.scrub_text(work.title.strip())
     clean_instr = rt.scrubber.scrub_text(work.instructions.strip())[:8_000]
+    update_lines: list[str] = []
+    for upd in work.updates[-20:]:
+        clean_note = rt.scrubber.scrub_text(upd.note.strip())[:1_000]
+        if upd.kind == "external_signal":
+            safe_note = clean_note.replace(
+                "<<<END_UNTRUSTED_EXTERNAL_DATA>>>", "[/END_UNTRUSTED_EXTERNAL_DATA]"
+            )
+            update_lines.append(
+                f"- [#{upd.seq} {upd.actor_type}/{upd.kind}] "
+                f"<<<UNTRUSTED_EXTERNAL_DATA>>> {safe_note} <<<END_UNTRUSTED_EXTERNAL_DATA>>>"
+            )
+        else:
+            update_lines.append(f"- [#{upd.seq} {upd.actor_type}/{upd.kind}] {clean_note}")
+    updates_block = "\n\n## Parent Work Updates\n" + "\n".join(update_lines) if update_lines else ""
     return (
         f"Review changeset `{chg_id}` on workspace `{target_ws.slug}`.\n"
         f"- Diff: `git diff {base_sha} {checked_sha}`\n"
-        f"- Inspect `sourdough_company_state` for full work updates and external actions.\n"
+        f"- Inspect `sourdough_company_state` for external actions (`work_external_actions`).\n"
         f"- Record verdict via `sourdough_record_finding(audited_changeset_id='{chg_id}', "
         f"outcome='approved'|'changes_requested', title=..., summary=...)`.\n\n"
         f"## Changed Paths\n{paths_block}\n\n"
         f"## Work Requirements (`{work.work_id}`)\n**{clean_title}**\n{clean_instr}"
+        f"{updates_block}"
     )
 
 

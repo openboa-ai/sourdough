@@ -1239,6 +1239,7 @@ async def test_composable_capabilities_lossless_ledger_and_sections_filter(
 ) -> None:
     """Verify RunCapabilities narrowing, lossless scrubbed ledger, and focused sections filter."""
     from sourdough.company.mcp_tools import _dispatch_tool_call
+    from sourdough.company.work import steer_work
     from sourdough.domain.policy import resolve_run_capabilities
 
     rt = _make_runtime(tmp_path, allow_loopback_egress=True)
@@ -1554,6 +1555,102 @@ async def test_composable_capabilities_lossless_ledger_and_sections_filter(
                 rt, hop_ctx, "sourdough_trigger", {"kind": "timer", "schedule_expr": "60"}
             )
         assert exc_hop.value.code == "tool_not_allowed_in_mode"
+
+        # 6) Founder-override external call still increments connector_window rate limit counter
+        create_connector(
+            rt,
+            slug="capped",
+            kind="http",
+            base_url=base_url,
+            allowed_hosts=("127.0.0.1",),
+            allowed_methods=("GET", "POST"),
+            allowed_paths=("/v1/state", "/v1/apply"),
+            operation_rules=[
+                {
+                    "action_risk": "external_write",
+                    "requires_approval": True,
+                    "methods": ["POST"],
+                    "path_prefix": "/v1/apply",
+                },
+                {
+                    "action_risk": "read",
+                    "requires_approval": False,
+                    "methods": ["GET"],
+                    "path_prefix": "/v1/state",
+                },
+            ],
+            rate_limit_policy={"window_seconds": 3600, "max_calls": 1},
+        )
+        cap_agent = create_agent(
+            rt,
+            slug="cap_ops",
+            name="Cap Ops",
+            mandate="Run capped ops",
+            harness="scripted",
+            model="scripted-v1",
+            allowed_connectors=("capped",),
+        )
+        w_cap = create_work(
+            rt,
+            title="Capped override",
+            instructions="Check rate limit accounting",
+            origin="founder",
+            trust_level="founder",
+            agent_id=cap_agent.agent_id,
+        )
+        cap_ctx = await _make_running_ctx(
+            rt, work_id=w_cap.work_id, agent_id=cap_agent.agent_id, agent_slug="cap_ops"
+        )
+        ovr_act = await execute_external_call(
+            rt,
+            work_id=w_cap.work_id,
+            run_id=cap_ctx.run_id,
+            agent_id=cap_agent.agent_id,
+            connector_slug="capped",
+            client_call_id="cap-ovr-1",
+            method="POST",
+            path="/v1/apply",
+            founder_override=True,
+        )
+        assert ovr_act.status == "succeeded"
+        with pytest.raises(RateLimitError) as exc_rl:
+            await execute_external_call(
+                rt,
+                work_id=w_cap.work_id,
+                run_id=cap_ctx.run_id,
+                agent_id=cap_agent.agent_id,
+                connector_slug="capped",
+                client_call_id="cap-auto-2",
+                method="GET",
+                path="/v1/state",
+            )
+        assert exc_rl.value.code == "connector_rate_limit_exceeded"
+
+        # 7) Founder steering updates prior to push are preserved in clean-room audit instructions
+        update_company_policy(rt, {"audit_required_paths": ["company:reviewed/**"]})
+        w_steered = create_work(
+            rt,
+            title="Steered audit target",
+            instructions="Initial requirement.",
+            origin="founder",
+            trust_level="founder",
+            agent_id=ops.agent_id,
+        )
+        steer_work(rt, work_id=w_steered.work_id, note="Must also include audit requirement XYZ.")
+        st_ctx = await _make_running_ctx(
+            rt, work_id=w_steered.work_id, agent_id=ops.agent_id, agent_slug="ops"
+        )
+        rev_file = st_ctx.work_clone_dir / "reviewed" / "spec.md"
+        rev_file.parent.mkdir(parents=True, exist_ok=True)
+        rev_file.write_text("# Spec\n", encoding="utf-8")
+        sub_st = await _push_clone(rt, ctx=st_ctx, action="complete")
+        assert sub_st["tier"] == "tier1_audit"
+        audit_row = rt.db.fetchone(
+            "SELECT instructions FROM work WHERE parent_work_id = ? AND mode = 'audit'",
+            (w_steered.work_id,),
+        )
+        assert audit_row is not None
+        assert "Must also include audit requirement XYZ." in str(audit_row["instructions"])
     finally:
         server.shutdown()
         rt.db.close()

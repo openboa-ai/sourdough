@@ -908,21 +908,23 @@ def _charge_connector_rate_limit_tx(
     connector: ConnectorRecord,
     founder_override: bool,
 ) -> None:
-    if connector.rate_limit_policy is None or founder_override:
+    if connector.rate_limit_policy is None:
         return
     rl = connector.rate_limit_policy
     w_key = utc_window_key(rt.clock.now(), rl.window_seconds)
-    _, _, conn_calls = read_budget_window(
-        tx,
-        window_kind="connector_window",
-        scope_ref=connector.connector_id,
-        window_key=w_key,
-    )
-    if conn_calls >= rl.max_calls:
-        raise RateLimitError(
-            "connector_rate_limit_exceeded",
-            f"Connector {connector.slug!r} rate limit ({rl.max_calls}/{rl.window_seconds}s) hit.",
+    if not founder_override:
+        _, _, conn_calls = read_budget_window(
+            tx,
+            window_kind="connector_window",
+            scope_ref=connector.connector_id,
+            window_key=w_key,
         )
+        if conn_calls >= rl.max_calls:
+            raise RateLimitError(
+                "connector_rate_limit_exceeded",
+                f"Connector {connector.slug!r} rate limit "
+                f"({rl.max_calls}/{rl.window_seconds}s) hit.",
+            )
     add_budget_window(
         rt,
         tx,
