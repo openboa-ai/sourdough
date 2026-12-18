@@ -68,7 +68,8 @@ def _extract_legacy_company_git(company_dir: pathlib.Path) -> None:
         if b"\t" not in entry:
             continue
         meta, raw_rel = entry.split(b"\t", 1)
-        if meta.split(b" ", 1)[0] not in {b"100644", b"100755"}:
+        git_mode = meta.split(b" ", 1)[0]
+        if git_mode not in {b"100644", b"100755"}:
             continue
         rel = raw_rel.decode("utf-8")
         mapped = charter_map.get(rel.lower())
@@ -81,9 +82,8 @@ def _extract_legacy_company_git(company_dir: pathlib.Path) -> None:
             check=True,
             timeout=15,
         )
-        write_relpath_nofollow(
-            dst_root, dst_rel, blob.stdout, mode=0o600 if dst_root == charter_dir else 0o644
-        )
+        mode = 0o600 if dst_root == charter_dir else (0o755 if git_mode == b"100755" else 0o644)
+        write_relpath_nofollow(dst_root, dst_rel, blob.stdout, mode=mode)
 
 
 def _copy_shared_cols(conn: sqlite3.Connection, tbl: str, where: str = "") -> None:

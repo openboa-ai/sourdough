@@ -3536,6 +3536,9 @@ async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_an
     )
     (seed_src / "memory" / "playbook.md").write_text("Keep shipping\n", encoding="utf-8")
     (seed_src / "skills" / "deploy.md").write_text("Run tests first\n", encoding="utf-8")
+    check_sh = seed_src / "check.sh"
+    check_sh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    check_sh.chmod(0o755)
     subprocess.run(["git", "init", "-b", "main", str(seed_src)], check=True, capture_output=True)
     subprocess.run(
         ["git", "-C", str(seed_src), "config", "user.name", "Seed"], check=True, capture_output=True
@@ -3749,6 +3752,7 @@ async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_an
         assert (v1_dir / "company" / "skills" / "deploy.md").read_text(encoding="utf-8") == (
             "Run tests first\n"
         )
+        assert ((v1_dir / "company" / "check.sh").stat().st_mode & 0o111) != 0
         w_gated = upgraded_db.fetchone("SELECT status FROM work WHERE work_id = 'wrk_1'")
         w_dec = upgraded_db.fetchone("SELECT status FROM work WHERE work_id = 'wrk_dec'")
         assert w_gated is not None
