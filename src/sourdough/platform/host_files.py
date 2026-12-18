@@ -11,22 +11,18 @@ import tempfile
 import uuid
 from typing import Final
 
-from sourdough.domain.errors import ForbiddenError
+from sourdough.domain.errors import ForbiddenError, NotFoundError, ValidationError
 from sourdough.domain.policy import normalize_repo_path
 
-_DIR_FLAGS: Final[int] = (
-    os.O_RDONLY
-    | getattr(os, "O_DIRECTORY", 0)
-    | getattr(os, "O_NOFOLLOW", 0)
-    | getattr(os, "O_CLOEXEC", 0)
-)
-_WRITE_NOFOLLOW_FLAGS: Final[int] = (
-    os.O_WRONLY
-    | os.O_CREAT
-    | os.O_EXCL
-    | getattr(os, "O_NOFOLLOW", 0)
-    | getattr(os, "O_CLOEXEC", 0)
-)
+_NOFOLLOW: Final[int] = getattr(os, "O_NOFOLLOW", 0)
+_CLOEXEC: Final[int] = getattr(os, "O_CLOEXEC", 0)
+_DIR_FLAGS: Final[int] = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW | _CLOEXEC
+_READ_NOFOLLOW_FLAGS: Final[int] = os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0) | _CLOEXEC
+_WRITE_NOFOLLOW_FLAGS: Final[int] = os.O_WRONLY | os.O_CREAT | os.O_EXCL | _NOFOLLOW | _CLOEXEC
+_APPEND_NOFOLLOW_FLAGS: Final[int] = os.O_WRONLY | os.O_CREAT | os.O_APPEND | _NOFOLLOW | _CLOEXEC
+_MAX_READ_BYTES: Final[int] = 4 * 1024 * 1024
+_MAX_COPY_TREE_BYTES: Final[int] = 32 * 1024 * 1024
+_COPY_CHUNK_BYTES: Final[int] = 65_536
 
 
 def atomic_write_bytes(path: pathlib.Path, data: bytes, *, mode: int = 0o644) -> None:
@@ -128,25 +124,25 @@ def rmtree_nofollow_force(path: pathlib.Path) -> None:
         os.close(parent_fd)
 
 
-def _open_or_create_subdir_nofollow(
-    cur_fd: int, part: str, *, norm_path: str, uid: int, gid: int
+def _open_subdir_nofollow(
+    cur_fd: int, part: str, *, norm_path: str, create: bool, uid: int = 0, gid: int = 0
 ) -> int:
     try:
         return os.open(part, _DIR_FLAGS, dir_fd=cur_fd)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
-            raise ForbiddenError(
-                "symlink_rejected", f"Symlink component rejected during write: {norm_path}"
-            ) from exc
+            raise ForbiddenError("symlink_rejected", f"Symlink component: {norm_path}") from exc
         if exc.errno == errno.ENOTDIR:
-            st_res = os.lstat(part, dir_fd=cur_fd)
-            if stat.S_ISLNK(st_res.st_mode):
-                raise ForbiddenError(
-                    "symlink_rejected", f"Symlink component rejected during write: {norm_path}"
-                ) from exc
+            with contextlib.suppress(OSError):
+                if stat.S_ISLNK(os.lstat(part, dir_fd=cur_fd).st_mode):
+                    raise ForbiddenError("symlink_rejected", f"Symlink: {norm_path}") from exc
+            if not create:
+                raise NotFoundError("workspace_file_not_found", f"Not found: {norm_path}") from exc
             os.unlink(part, dir_fd=cur_fd)
         elif exc.errno != errno.ENOENT:
             raise
+        elif not create:
+            raise NotFoundError("workspace_file_not_found", f"Not found: {norm_path}") from exc
     os.mkdir(part, 0o755, dir_fd=cur_fd)
     child_fd = os.open(part, _DIR_FLAGS, dir_fd=cur_fd)
     if os.geteuid() == 0:
@@ -155,41 +151,51 @@ def _open_or_create_subdir_nofollow(
     return child_fd
 
 
+def _apply_fd_perms(fd: int, *, mode: int, uid: int, gid: int) -> None:
+    os.fchmod(fd, mode)
+    if os.geteuid() == 0:
+        with contextlib.suppress(OSError):
+            os.fchown(fd, uid, gid)
+
+
+def _open_parent_dir_nofollow(
+    root: pathlib.Path, parts: tuple[str, ...], *, norm: str, create: bool
+) -> tuple[int, int, int]:
+    cur_fd = os.open(str(root.resolve()), _DIR_FLAGS)
+    try:
+        uid, gid = (st := os.fstat(cur_fd)).st_uid, st.st_gid
+        for part in parts[:-1]:
+            nxt = _open_subdir_nofollow(
+                cur_fd, part, norm_path=norm, create=create, uid=uid, gid=gid
+            )
+            os.close(cur_fd)
+            cur_fd = nxt
+    except BaseException:
+        os.close(cur_fd)
+        raise
+    return cur_fd, uid, gid
+
+
 def write_relpath_nofollow(
     root: pathlib.Path, rel_path: str, data: bytes, *, mode: int = 0o644
 ) -> None:
     """Atomically write `rel_path` under `root` strictly via `dir_fd` + `O_NOFOLLOW`."""
-    norm = normalize_repo_path(rel_path)
-    parts = pathlib.PurePosixPath(norm).parts
+    parts = pathlib.PurePosixPath(norm := normalize_repo_path(rel_path)).parts
     if not parts or ".git" in parts:
         return
-    cur_fd = os.open(str(root.resolve()), _DIR_FLAGS)
+    cur_fd, uid, gid = _open_parent_dir_nofollow(root, parts, norm=norm, create=True)
     try:
-        root_st = os.fstat(cur_fd)
-        uid, gid = root_st.st_uid, root_st.st_gid
-        for part in parts[:-1]:
-            next_fd = _open_or_create_subdir_nofollow(
-                cur_fd, part, norm_path=norm, uid=uid, gid=gid
-            )
-            os.close(cur_fd)
-            cur_fd = next_fd
         leaf = parts[-1]
-        try:
+        with contextlib.suppress(FileNotFoundError):
             leaf_st = os.lstat(leaf, dir_fd=cur_fd)
-        except FileNotFoundError:
-            leaf_st = None
-        if leaf_st is not None:
             if stat.S_ISLNK(leaf_st.st_mode):
-                raise ForbiddenError("symlink_rejected", f"Symlink rejected during write: {norm}")
+                raise ForbiddenError("symlink_rejected", f"Symlink rejected: {norm}")
             if stat.S_ISDIR(leaf_st.st_mode):
                 _rmtree_dir_fd_nofollow(cur_fd, leaf)
         tmp_name = f".sd-stage-{uuid.uuid4().hex[:12]}"
         w_fd = os.open(tmp_name, _WRITE_NOFOLLOW_FLAGS, mode, dir_fd=cur_fd)
         try:
-            os.fchmod(w_fd, mode)
-            if os.geteuid() == 0:
-                with contextlib.suppress(OSError):
-                    os.fchown(w_fd, uid, gid)
+            _apply_fd_perms(w_fd, mode=mode, uid=uid, gid=gid)
             with os.fdopen(w_fd, "wb") as fh:
                 w_fd = -1
                 fh.write(data)
@@ -203,3 +209,204 @@ def write_relpath_nofollow(
             raise
     finally:
         os.close(cur_fd)
+
+
+def append_relpath_nofollow(
+    root: pathlib.Path, rel_path: str, data: bytes, *, mode: int = 0o600, init_header: bytes = b""
+) -> None:
+    """Append `data` to regular file `rel_path` under `root` via `dir_fd` + `O_NOFOLLOW`."""
+    parts = pathlib.PurePosixPath(norm := normalize_repo_path(rel_path)).parts
+    if not parts or ".git" in parts:
+        return
+    cur_fd, uid, gid = _open_parent_dir_nofollow(root, parts, norm=norm, create=True)
+    a_fd = -1
+    try:
+        try:
+            a_fd = os.open(parts[-1], _APPEND_NOFOLLOW_FLAGS, mode, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ForbiddenError("symlink_rejected", f"Symlink rejected: {norm}") from exc
+            raise
+        if not stat.S_ISREG((a_st := os.fstat(a_fd)).st_mode):
+            raise ForbiddenError("non_regular_file_rejected", f"Non-regular file: {norm}")
+        _apply_fd_perms(a_fd, mode=mode, uid=uid, gid=gid)
+        with os.fdopen(a_fd, "wb") as fh:
+            a_fd = -1
+            fh.write((init_header + data) if (a_st.st_size == 0 and init_header) else data)
+            fh.flush()
+            os.fsync(fh.fileno())
+    finally:
+        if a_fd >= 0:
+            os.close(a_fd)
+        os.close(cur_fd)
+
+
+def assert_safe_external_workspace_root(
+    company_dir: pathlib.Path, candidate: pathlib.Path
+) -> pathlib.Path:
+    """Reject external workspace paths overlapping `<company_dir>`, its ancestors, or subdirs."""
+    res, c_res = candidate.resolve(), company_dir.resolve()
+    if res == c_res or c_res.is_relative_to(res) or res.is_relative_to(c_res):
+        raise ForbiddenError("workspace_overlaps_company_dir", f"Overlaps company_dir: {res}")
+    return res
+
+
+def assert_worker_dir_writable(path: pathlib.Path, *, uid: int, gid: int) -> None:
+    """Fail closed if `(uid, gid)` lacks `rwx` permission on an external directory workspace."""
+    st = path.stat()
+    mask = 0o700 if st.st_uid == uid else (0o070 if st.st_gid == gid else 0o007)
+    if (st.st_mode & mask) != mask:
+        raise ForbiddenError("directory_workspace_not_writable_by_worker", f"{uid}:{gid} {path}")
+
+
+def assert_safe_sandbox_path(company_dir: pathlib.Path, path: pathlib.Path) -> pathlib.Path:
+    """Permit external paths outside `company_dir` or strictly worker-safe subtrees inside it."""
+    res, c_res = path.resolve(), company_dir.resolve()
+    if res == c_res or c_res.is_relative_to(res):
+        raise ForbiddenError("unsafe_sandbox_path", f"Overlaps company_dir root: {res}")
+    if not res.is_relative_to(c_res):
+        return res
+    rel = res.relative_to(c_res).parts
+    sb_ok = (
+        len(rel) == 3 and rel[0] == "sandboxes" and rel[2] in {"repo", "company", "harness-home"}
+    )
+    if rel == ("company",) or (len(rel) >= 2 and rel[0] in {"clones", "checks"}) or sb_ok:
+        return res
+    raise ForbiddenError("unsafe_sandbox_path", f"Forbidden sandbox path: {res}")
+
+
+def _open_leaf_reg_nofollow(cur_fd: int, leaf: str, *, norm: str, rel_path: str) -> int:
+    try:
+        f_fd = os.open(leaf, _READ_NOFOLLOW_FLAGS, dir_fd=cur_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ForbiddenError("symlink_rejected", f"Symlink rejected: {norm}") from exc
+        if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.EISDIR}:
+            raise NotFoundError("workspace_file_not_found", f"Not found: {rel_path}") from exc
+        raise
+    if not stat.S_ISREG(os.fstat(f_fd).st_mode):
+        os.close(f_fd)
+        raise ForbiddenError("non_regular_file_rejected", f"Non-regular file: {norm}")
+    return f_fd
+
+
+def read_relpath_nofollow(
+    root: pathlib.Path,
+    rel_path: str,
+    *,
+    max_bytes: int = _MAX_READ_BYTES,
+    truncate: bool = False,
+    from_tail: bool = False,
+) -> bytes:
+    """Read regular file `rel_path` under `root` strictly via `dir_fd` + `O_NOFOLLOW`."""
+    parts = pathlib.PurePosixPath(norm := normalize_repo_path(rel_path)).parts
+    if not parts:
+        raise NotFoundError("workspace_file_not_found", f"File {rel_path!r} not found.")
+    try:
+        cur_fd, _, _ = _open_parent_dir_nofollow(root, parts, norm=norm, create=False)
+    except OSError as exc:
+        raise NotFoundError("workspace_file_not_found", f"File {rel_path!r} not found.") from exc
+    f_fd = -1
+    try:
+        f_fd = _open_leaf_reg_nofollow(cur_fd, parts[-1], norm=norm, rel_path=rel_path)
+        if truncate and from_tail and (sz := os.fstat(f_fd).st_size) > max_bytes:
+            os.lseek(f_fd, sz - max_bytes, os.SEEK_SET)
+        with os.fdopen(f_fd, "rb") as fh:
+            f_fd = -1
+            data = fh.read(max_bytes + 1)
+        if len(data) <= max_bytes:
+            return data
+        if truncate:
+            return data[-max_bytes:] if from_tail else data[:max_bytes]
+        raise ValidationError("file_too_large", f"File {norm!r} exceeds maximum readable size.")
+    finally:
+        if f_fd >= 0:
+            os.close(f_fd)
+        os.close(cur_fd)
+
+
+def _copy_reg_file_nofollow(s_fd: int, d_fd: int, name: str, *, remaining_bytes: int) -> int:
+    try:
+        r_fd = os.open(name, _READ_NOFOLLOW_FLAGS, dir_fd=s_fd)
+    except OSError as exc:
+        if exc.errno in {errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EACCES}:
+            return 0
+        raise
+    try:
+        if not stat.S_ISREG((f_st := os.fstat(r_fd)).st_mode):
+            return 0
+        dst_mode = 0o700 if (f_st.st_mode & stat.S_IXUSR) else 0o600
+        w_fd = os.open(name, _WRITE_NOFOLLOW_FLAGS, dst_mode, dir_fd=d_fd)
+        copied = 0
+        try:
+            os.fchmod(w_fd, dst_mode)
+            while chunk := os.read(r_fd, _COPY_CHUNK_BYTES):
+                if (copied := copied + len(chunk)) > remaining_bytes:
+                    raise ValidationError("precheck_copy_too_large", "Precheck copy exceeded cap.")
+                os.write(w_fd, chunk)
+            return copied
+        finally:
+            os.close(w_fd)
+    finally:
+        os.close(r_fd)
+
+
+def _open_copy_pair(
+    src_name: str, dst_name: str, *, s_parent: int | None, d_parent: int | None
+) -> tuple[int, int, list[str]] | None:
+    try:
+        s_fd = os.open(src_name, _DIR_FLAGS, dir_fd=s_parent)
+    except OSError:
+        return None
+    d_fd = -1
+    try:
+        if d_parent is not None:
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(dst_name, 0o700, dir_fd=d_parent)
+        d_fd = os.open(dst_name, _DIR_FLAGS, dir_fd=d_parent)
+        with os.scandir(s_fd) as cit:
+            return s_fd, d_fd, [e.name for e in cit]
+    except BaseException:
+        if d_fd >= 0:
+            os.close(d_fd)
+        os.close(s_fd)
+        raise
+
+
+def copy_tree_nofollow(
+    src_dir: pathlib.Path, dst_dir: pathlib.Path, *, max_total_bytes: int = _MAX_COPY_TREE_BYTES
+) -> None:
+    """Copy regular files from `src_dir` to `dst_dir` via `O_NOFOLLOW`, skipping symlinks/FIFOs."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    if (
+        roots := _open_copy_pair(
+            str(src_dir.resolve()), str(dst_dir.resolve()), s_parent=None, d_parent=None
+        )
+    ) is None:
+        return
+    stack: list[tuple[int, int, list[str], int]] = [(*roots, 0)]
+    copied_total = 0
+    try:
+        while stack:
+            s_fd, d_fd, names, idx = stack[-1]
+            if idx >= len(names):
+                stack.pop()
+                os.close(s_fd)
+                os.close(d_fd)
+                continue
+            stack[-1] = (s_fd, d_fd, names, idx + 1)
+            with contextlib.suppress(OSError):
+                st_res = os.lstat((name := names[idx]), dir_fd=s_fd)
+                if stat.S_ISDIR(st_res.st_mode):
+                    if (
+                        sub := _open_copy_pair(name, name, s_parent=s_fd, d_parent=d_fd)
+                    ) is not None:
+                        stack.append((*sub, 0))
+                elif stat.S_ISREG(st_res.st_mode):
+                    copied_total += _copy_reg_file_nofollow(
+                        s_fd, d_fd, name, remaining_bytes=max_total_bytes - copied_total
+                    )
+    finally:
+        for rem_s, rem_d, _, _ in stack:
+            os.close(rem_s)
+            os.close(rem_d)

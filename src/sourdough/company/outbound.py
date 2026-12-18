@@ -26,7 +26,7 @@ from sourdough.company.runtime import (
     row_to_work,
     write_audit,
 )
-from sourdough.company.work import append_work_update_tx, record_finding
+from sourdough.company.work import append_work_update_tx
 from sourdough.domain.clock import utc_month_key, utc_window_key
 from sourdough.domain.errors import (
     ConflictError,
@@ -46,7 +46,6 @@ from sourdough.domain.policy import (
     is_connector_allowed_for_agent,
     match_external_operation_rule,
     normalize_http_connector_path,
-    resolve_run_capabilities,
     validate_slug,
 )
 from sourdough.platform.egress.http_client import build_auth_headers, dispatch_connector_http
@@ -66,10 +65,8 @@ if TYPE_CHECKING:
         ExternalActionRecord,
         OperationRule,
         ReconcileProbeStatus,
-        RunCapabilities,
         SecretRecord,
         SecretScope,
-        WorkMode,
         WorkRecord,
     )
     from sourdough.platform.db import WriteTransaction
@@ -636,14 +633,17 @@ async def _discover_connector_tools_cached(
         )
     except McpRugPullError as exc:
         rt.invalidate_mcp_tool_cache(conn.connector_id)
-        record_finding(
-            rt,
-            severity="critical",
-            title=f"MCP tool definition drift blocked: {conn.slug}",
-            summary=exc.message,
-            evidence=dict(exc.detail),
-            dedup_key=f"mcp_rug_pull:{conn.connector_id}",
-        )
+        with rt.db.write_tx() as tx:
+            write_audit(
+                rt,
+                tx,
+                actor_type="system",
+                actor_id="outbound_gateway",
+                event_type="connector.mcp_rug_pull_blocked",
+                resource_type="connector",
+                resource_id=conn.connector_id,
+                detail={"slug": conn.slug, "message": exc.message, **dict(exc.detail)},
+            )
         return None
     except ExternalGatewayError, ForbiddenError, ValidationError:
         return None
@@ -661,46 +661,30 @@ async def discover_visible_mcp_tools(
     rt: CompanyRuntime,
     *,
     agent_id: str,
-    mode: WorkMode = "execute",
-    capabilities: RunCapabilities | None = None,
 ) -> list[dict[str, object]]:
     """Discover allowlisted `ext__<connector>__<tool>` descriptors with 60s per-connector cache."""
     ag_row = rt.db.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
     if ag_row is None:
         return []
     agent = row_to_agent(dict(ag_row))
-    caps = (
-        capabilities
-        if capabilities is not None
-        else resolve_run_capabilities(mode, agent_allowed_connectors=agent.allowed_connectors)
-    )
-    if not caps.can_read_external and not caps.can_write_external:
-        return []
     rows = rt.db.fetchall("SELECT * FROM connectors WHERE kind = 'mcp' AND enabled = 1")
     now_ts = rt.clock.now().timestamp()
     tools_out: list[dict[str, object]] = []
     for row in rows:
         conn = row_to_connector(dict(row))
-        if not is_connector_allowed_for_agent(
-            conn.slug, agent.allowed_connectors
-        ) or not is_connector_allowed_for_agent(conn.slug, caps.allowed_connectors):
+        if not is_connector_allowed_for_agent(conn.slug, agent.allowed_connectors):
             continue
         discovered_tools = await _discover_connector_tools_cached(rt, conn=conn, now_ts=now_ts)
         if discovered_tools is None:
             continue
-        for t in discovered_tools:
-            risk, _ = classify_external_operation("MCP", t.name, conn.operation_rules, is_mcp=True)
-            if (risk == "read" and not caps.can_read_external) or (
-                risk != "read" and not caps.can_write_external
-            ):
-                continue
-            tools_out.append(
-                {
-                    "name": f"ext__{conn.slug}__{t.name}",
-                    "description": t.description,
-                    "inputSchema": t.input_schema,
-                }
-            )
+        tools_out.extend(
+            {
+                "name": f"ext__{conn.slug}__{t.name}",
+                "description": t.description,
+                "inputSchema": t.input_schema,
+            }
+            for t in discovered_tools
+        )
     return tools_out
 
 
@@ -745,7 +729,6 @@ def _load_call_context_tx(
     method: str,
     path: str,
     is_mcp_tool: bool,
-    capabilities: RunCapabilities | None = None,
 ) -> tuple[
     CompanyRecord,
     WorkRecord,
@@ -775,38 +758,12 @@ def _load_call_context_tx(
             "connector_not_permitted_for_agent",
             f"Agent {agent.slug!r} is not allowed to call connector {connector.slug!r}.",
         )
-    work_caps = resolve_run_capabilities(
-        work.mode,
-        agent_allowed_connectors=agent.allowed_connectors,
-        overrides=work.capabilities,
-    )
-    can_read = work_caps.can_read_external and (
-        capabilities.can_read_external if capabilities is not None else True
-    )
-    can_write = work_caps.can_write_external and (
-        capabilities.can_write_external if capabilities is not None else True
-    )
-    if not is_connector_allowed_for_agent(connector.slug, work_caps.allowed_connectors) or (
-        capabilities is not None
-        and not is_connector_allowed_for_agent(connector.slug, capabilities.allowed_connectors)
-    ):
-        raise ForbiddenError(
-            "connector_not_permitted_for_run",
-            f"Connector {connector.slug!r} is outside this run's capability grant.",
-        )
     matched_rule = match_external_operation_rule(
         method, path, connector.operation_rules, is_mcp=is_mcp_tool
     )
     action_risk, req_approval = classify_external_operation(
         method, path, connector.operation_rules, is_mcp=is_mcp_tool
     )
-    if action_risk == "read" and not can_read:
-        raise ForbiddenError("external_read_forbidden", "External reads forbidden for this run.")
-    if action_risk != "read" and not can_write:
-        raise ForbiddenError(
-            "external_write_forbidden",
-            f"External writes forbidden for this run (mode={work.mode!r}).",
-        )
     return company, work, agent, connector, action_risk, req_approval, matched_rule
 
 
@@ -1071,7 +1028,6 @@ async def execute_external_call(
     is_mcp_tool: bool = False,
     mcp_arguments: Mapping[str, object] | None = None,
     founder_override: bool = False,
-    capabilities: RunCapabilities | None = None,
 ) -> ExternalActionRecord:
     """Single-chokepoint `OutboundGateway` enforcing scope, risk, rate limits, and Query-First."""
     now = rt.now_iso()
@@ -1092,7 +1048,6 @@ async def execute_external_call(
                 method=method,
                 path=path,
                 is_mcp_tool=is_mcp_tool,
-                capabilities=capabilities,
             )
         )
         effective_amount = amount_micros
@@ -1231,17 +1186,22 @@ async def _dispatch_and_settle_action(
                 sort_keys=True,
             )
     except McpRugPullError as exc:
-        record_finding(
-            rt,
-            severity="critical",
-            title=f"MCP rug-pull blocked on {connector.slug}",
-            summary=exc.message,
-            evidence=dict(exc.detail),
-            work_id=action.work_id,
-            run_id=action.run_id,
-            agent_id=action.agent_id,
-            dedup_key=f"mcp_rug_pull:{connector.connector_id}",
-        )
+        with rt.db.write_tx() as tx:
+            write_audit(
+                rt,
+                tx,
+                actor_type="system",
+                actor_id="outbound_gateway",
+                event_type="connector.mcp_rug_pull_blocked",
+                resource_type="connector",
+                resource_id=connector.connector_id,
+                detail={
+                    "slug": connector.slug,
+                    "work_id": action.work_id,
+                    "message": exc.message,
+                    **dict(exc.detail),
+                },
+            )
         return _mark_action_terminal_failed(rt, action, reason=exc.message)
     except (ForbiddenError, ValidationError, NotFoundError) as exc:
         _mark_action_terminal_failed(rt, action, reason=exc.message)

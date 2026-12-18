@@ -1,8 +1,8 @@
--- Authoritative 15-table STRICT SQLite 3.45+ WAL schema for Sourdough Sovereign Node.
--- Schema version: PRAGMA user_version = 1.
+-- Authoritative 13-table STRICT SQLite 3.45+ WAL schema for Sourdough Sovereign Node.
+-- Schema version: PRAGMA user_version = 2.
 
 -- =============================================================================
--- 1. Organization, Work & Workspaces (8 Tables)
+-- 1. Organization, Work & Workspaces (6 Tables)
 -- =============================================================================
 
 CREATE TABLE IF NOT EXISTS company (
@@ -24,7 +24,6 @@ CREATE TABLE IF NOT EXISTS agents (
     harness TEXT NOT NULL CHECK (length(trim(harness)) > 0),
     harness_options_json TEXT NOT NULL DEFAULT '{}',
     model TEXT NOT NULL CHECK (length(trim(model)) > 0),
-    writable_paths_json TEXT NOT NULL DEFAULT '[]',
     allowed_connectors_json TEXT,
     daily_budget_micros INTEGER NOT NULL CHECK (daily_budget_micros >= 0),
     max_concurrent_runs INTEGER NOT NULL CHECK (max_concurrent_runs >= 1),
@@ -36,10 +35,9 @@ CREATE TABLE IF NOT EXISTS agents (
 CREATE TABLE IF NOT EXISTS workspaces (
     workspace_id TEXT PRIMARY KEY,
     slug TEXT NOT NULL UNIQUE,
-    kind TEXT NOT NULL CHECK (kind IN ('company', 'attached_git')),
+    kind TEXT NOT NULL CHECK (kind IN ('company', 'git', 'directory')),
     root_path TEXT NOT NULL CHECK (length(trim(root_path)) > 0),
     default_branch TEXT NOT NULL DEFAULT 'main',
-    check_policy_json TEXT NOT NULL DEFAULT '{}',
     enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
     created_at TEXT NOT NULL CHECK (created_at GLOB '????-??-??T??:??:??.??????Z'),
     updated_at TEXT NOT NULL CHECK (updated_at GLOB '????-??-??T??:??:??.??????Z')
@@ -75,7 +73,6 @@ CREATE TABLE IF NOT EXISTS work (
     trust_level TEXT NOT NULL CHECK (
         trust_level IN ('founder', 'system', 'internal_peer', 'untrusted_external')
     ),
-    mode TEXT NOT NULL CHECK (mode IN ('execute', 'audit', 'isolated_research')),
     status TEXT NOT NULL CHECK (
         status IN (
             'open', 'queued', 'running', 'waiting', 'blocked',
@@ -87,26 +84,18 @@ CREATE TABLE IF NOT EXISTS work (
     available_at TEXT NOT NULL CHECK (available_at GLOB '????-??-??T??:??:??.??????Z'),
     lease_until TEXT CHECK (lease_until IS NULL OR lease_until GLOB '????-??-??T??:??:??.??????Z'),
     claim_key TEXT,
-    owned_paths_json TEXT NOT NULL DEFAULT '[]',
     depends_on_json TEXT NOT NULL DEFAULT '[]',
     wait_connector_id TEXT REFERENCES connectors(connector_id),
     wait_correlation_key TEXT,
     wait_since_at TEXT CHECK (wait_since_at IS NULL OR wait_since_at GLOB '????-??-??T??:??:??.??????Z'),
-    target_changeset_id TEXT,
     updates_json TEXT NOT NULL DEFAULT '[]',
     latest_update_seq INTEGER NOT NULL DEFAULT 0 CHECK (latest_update_seq >= 0),
     failure_retries INTEGER NOT NULL DEFAULT 0 CHECK (failure_retries >= 0),
-    audit_rounds INTEGER NOT NULL DEFAULT 0 CHECK (audit_rounds >= 0),
     max_tree_cost_micros INTEGER CHECK (max_tree_cost_micros IS NULL OR max_tree_cost_micros >= 0),
-    wip_ref TEXT,
-    company_wip_ref TEXT,
-    capabilities_json TEXT,
     harness_session_id TEXT,
     harness_session_harness TEXT,
     harness_session_agent_id TEXT,
     harness_session_update_seq INTEGER NOT NULL DEFAULT 0 CHECK (harness_session_update_seq >= 0),
-    sandbox_base_sha TEXT,
-    sandbox_company_base_sha TEXT,
     created_at TEXT NOT NULL CHECK (created_at GLOB '????-??-??T??:??:??.??????Z'),
     updated_at TEXT NOT NULL CHECK (updated_at GLOB '????-??-??T??:??:??.??????Z'),
     completed_at TEXT CHECK (completed_at IS NULL OR completed_at GLOB '????-??-??T??:??:??.??????Z'),
@@ -140,13 +129,11 @@ CREATE TABLE IF NOT EXISTS runs (
     agent_id TEXT NOT NULL REFERENCES agents(agent_id),
     harness TEXT NOT NULL,
     model TEXT NOT NULL,
-    mode TEXT NOT NULL CHECK (mode IN ('execute', 'audit', 'isolated_research')),
     status TEXT NOT NULL CHECK (
         status IN ('running', 'completed', 'failed', 'cancelled', 'interrupted')
     ),
     sandbox_id TEXT,
     trace_id TEXT NOT NULL,
-    submit_attempts INTEGER NOT NULL DEFAULT 0 CHECK (submit_attempts >= 0),
     started_at TEXT NOT NULL CHECK (started_at GLOB '????-??-??T??:??:??.??????Z'),
     finished_at TEXT CHECK (finished_at IS NULL OR finished_at GLOB '????-??-??T??:??:??.??????Z'),
     input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
@@ -169,50 +156,6 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_runs_one_running_per_work
 
 CREATE INDEX IF NOT EXISTS idx_runs_work
     ON runs(work_id, started_at);
-
-CREATE TABLE IF NOT EXISTS changesets (
-    changeset_id TEXT PRIMARY KEY,
-    work_id TEXT NOT NULL REFERENCES work(work_id),
-    run_id TEXT NOT NULL REFERENCES runs(run_id),
-    workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
-    agent_id TEXT NOT NULL REFERENCES agents(agent_id),
-    base_sha TEXT NOT NULL,
-    checked_sha TEXT NOT NULL,
-    status TEXT NOT NULL CHECK (
-        status IN ('pending_audit', 'pending_proposal', 'merging', 'merged', 'rejected', 'reverted')
-    ),
-    pending_merge_id TEXT,
-    merge_sha TEXT,
-    reverted_sha TEXT,
-    undone_at TEXT CHECK (undone_at IS NULL OR undone_at GLOB '????-??-??T??:??:??.??????Z'),
-    check_receipt_json TEXT,
-    created_at TEXT NOT NULL CHECK (created_at GLOB '????-??-??T??:??:??.??????Z'),
-    updated_at TEXT NOT NULL CHECK (updated_at GLOB '????-??-??T??:??:??.??????Z')
-) STRICT;
-
-CREATE INDEX IF NOT EXISTS idx_changesets_work
-    ON changesets(work_id, created_at);
-
-CREATE TABLE IF NOT EXISTS findings (
-    finding_id TEXT PRIMARY KEY,
-    work_id TEXT REFERENCES work(work_id),
-    run_id TEXT REFERENCES runs(run_id),
-    agent_id TEXT REFERENCES agents(agent_id),
-    audited_changeset_id TEXT REFERENCES changesets(changeset_id),
-    supersedes_finding_id TEXT REFERENCES findings(finding_id),
-    dedup_key TEXT,
-    severity TEXT NOT NULL CHECK (severity IN ('info', 'warning', 'critical')),
-    title TEXT NOT NULL CHECK (length(trim(title)) > 0),
-    summary TEXT NOT NULL,
-    evidence_json TEXT NOT NULL DEFAULT '{}',
-    outcome TEXT CHECK (outcome IS NULL OR outcome IN ('approved', 'changes_requested')),
-    status TEXT NOT NULL CHECK (status IN ('open', 'acknowledged', 'dismissed')),
-    created_at TEXT NOT NULL CHECK (created_at GLOB '????-??-??T??:??:??.??????Z'),
-    updated_at TEXT NOT NULL CHECK (updated_at GLOB '????-??-??T??:??:??.??????Z')
-) STRICT;
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_findings_open_dedup
-    ON findings(dedup_key) WHERE status = 'open' AND dedup_key IS NOT NULL;
 
 -- =============================================================================
 -- 2. External World, Governance & Audit (7 Tables)
@@ -287,7 +230,6 @@ CREATE TABLE IF NOT EXISTS proposals (
     work_id TEXT REFERENCES work(work_id),
     run_id TEXT REFERENCES runs(run_id),
     agent_id TEXT REFERENCES agents(agent_id),
-    changeset_id TEXT REFERENCES changesets(changeset_id),
     external_action_id TEXT REFERENCES external_actions(external_action_id),
     dedup_key TEXT,
     stop_kind TEXT NOT NULL CHECK (
@@ -297,11 +239,10 @@ CREATE TABLE IF NOT EXISTS proposals (
         )
     ),
     action_kind TEXT NOT NULL CHECK (
-        action_kind IN ('gated_changeset', 'external_action', 'decision')
+        action_kind IN ('external_action', 'decision')
     ),
     title TEXT NOT NULL CHECK (length(trim(title)) > 0),
     summary TEXT NOT NULL,
-    base_main_sha TEXT,
     payload_sha256 TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     status TEXT NOT NULL CHECK (
@@ -314,9 +255,6 @@ CREATE TABLE IF NOT EXISTS proposals (
     created_at TEXT NOT NULL CHECK (created_at GLOB '????-??-??T??:??:??.??????Z'),
     resolved_at TEXT CHECK (resolved_at IS NULL OR resolved_at GLOB '????-??-??T??:??:??.??????Z')
 ) STRICT;
-
-CREATE UNIQUE INDEX IF NOT EXISTS idx_proposals_pending_changeset
-    ON proposals(changeset_id) WHERE status = 'pending' AND changeset_id IS NOT NULL;
 
 CREATE UNIQUE INDEX IF NOT EXISTS idx_proposals_pending_action
     ON proposals(external_action_id) WHERE status = 'pending' AND external_action_id IS NOT NULL;
@@ -343,8 +281,7 @@ CREATE INDEX IF NOT EXISTS idx_external_signals_corr
 CREATE TABLE IF NOT EXISTS budget_windows (
     window_kind TEXT NOT NULL CHECK (
         window_kind IN (
-            'company_daily', 'company_monthly', 'agent_daily', 'audit_daily',
-            'connector_window', 'connector_agent_window', 'peer_post_window'
+            'company_daily', 'company_monthly', 'agent_daily', 'connector_window'
         )
     ),
     scope_ref TEXT NOT NULL,

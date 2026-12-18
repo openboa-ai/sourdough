@@ -19,25 +19,16 @@ from sourdough.domain.types import (
     TokenUsage,
     WorkerRunSpec,
 )
-from sourdough.platform.db import CompanyDatabase
+from sourdough.platform.db import SCHEMA_VERSION, CompanyDatabase
 from sourdough.platform.egress.llm_proxy import LlmBudgetProxy, RegisteredProxyGrant
 from sourdough.platform.egress.mcp_client import McpRugPullError, _filter_and_sanitize_tools
 from sourdough.platform.egress.pricing import calculate_cost_micros
 from sourdough.platform.egress.ssrf import SsrfPolicy, is_ip_allowed, validate_outbound_url
 from sourdough.platform.git_cli import (
-    clone_standalone,
-    fetch_verified_commit,
-    find_commit_by_trailer,
-    init_bare_company_repo,
-    merge_changeset_cas,
+    clone_work_repo,
     read_file_at_ref,
     resolve_ref_sha,
-    revert_changeset_cas,
     run_git,
-)
-from sourdough.platform.git_http import (
-    assert_safe_intra_repo_symlink,
-    build_worker_git_env,
 )
 from sourdough.platform.harnesses.runner import HarnessWorker, build_default_registry
 from sourdough.platform.sandbox.host_os import HostOsSandboxProvider
@@ -52,7 +43,7 @@ if TYPE_CHECKING:
 def test_sqlite_wal_node_lock_and_append_only_audit_log(tmp_path: pathlib.Path) -> None:
     db = CompanyDatabase(tmp_path)
     try:
-        assert db.schema_version == 1
+        assert db.schema_version == SCHEMA_VERSION
         with pytest.raises(ConflictError):
             CompanyDatabase(tmp_path)
 
@@ -117,61 +108,37 @@ def test_aes_gcm_secrets_and_drain_safe_scrubber(tmp_path: pathlib.Path) -> None
 
 
 @pytest.mark.asyncio
-async def test_git_zero_trust_mirror_cas_merge_trailer_and_revert(
+async def test_git_cli_clone_work_repo_and_read_file_at_ref(
     tmp_path: pathlib.Path,
 ) -> None:
-    bare = tmp_path / "company.git"
-    staging = tmp_path / "staging"
-    clone = tmp_path / "clones" / "run_1"
-    base_sha = await init_bare_company_repo(
-        bare, initial_files={"COMPANY.md": "# Acme\n", "src/app.txt": "v1\n"}
+    src_repo = tmp_path / "src_repo"
+    src_repo.mkdir()
+    await run_git(("init", "-b", "main", str(src_repo)))
+    (src_repo / "src").mkdir()
+    (src_repo / "src" / "app.txt").write_text("v1\n", encoding="utf-8")
+    await run_git(("add", "-A"), cwd=src_repo)
+    await run_git(
+        ("-c", "user.name=Founder", "-c", "user.email=founder@local", "commit", "-m", "init"),
+        cwd=src_repo,
     )
-    await clone_standalone(bare, clone, commit_sha=base_sha)
-    (clone / "src" / "app.txt").write_text("v2\n", encoding="utf-8")
+    await run_git(("remote", "add", "origin", "https://example.com/org/repo.git"), cwd=src_repo)
 
-    # Symlink boundary: relative intra-repo OK; absolute / escaping / .git rejected!
-    assert_safe_intra_repo_symlink("docs/link.md", b"../COMPANY.md")
-    for bad_path, bad_target in (
-        ("evil_link", b"/etc/hosts"),
-        ("docs/escape", b"../../etc/passwd"),
-        ("docs/git_link", b"../.git/config"),
-    ):
-        with pytest.raises(ForbiddenError):
-            assert_safe_intra_repo_symlink(bad_path, bad_target)
+    head_sha = await resolve_ref_sha(src_repo, "refs/heads/main")
+    assert len(head_sha) == 40
+    assert await read_file_at_ref(src_repo, "src/app.txt") == "v1\n"
 
-    await run_git(("add", "-A"), cwd=clone)
-    await run_git(("commit", "-m", "Update app"), cwd=clone)
-    _, head_out, _ = await run_git(("rev-parse", "HEAD"), cwd=clone)
-    checked_sha = head_out.strip()
-    await fetch_verified_commit(
-        bare, clone, commit_sha=checked_sha, target_ref="refs/changesets/chg_1"
+    work_clone = tmp_path / "work_clone"
+    cloned_sha = await clone_work_repo(
+        src_repo,
+        work_clone,
+        default_branch="main",
+        author_name="Quant Bot",
+        author_email="quant@sourdough.local",
     )
-    merge_sha = await merge_changeset_cas(
-        bare,
-        staging,
-        branch="main",
-        checked_sha=checked_sha,
-        expected_branch_sha=base_sha,
-        commit_subject="Merge chg_1",
-        trailers={"Sourdough-Merge-Id": "mrg_123", "Sourdough-Changeset-Id": "chg_1"},
-    )
-    found = await find_commit_by_trailer(
-        bare, branch="main", trailer_key="Sourdough-Merge-Id", trailer_value="mrg_123"
-    )
-    assert found == merge_sha
-    assert await read_file_at_ref(bare, "src/app.txt") == "v2\n"
-
-    head_after_merge = await resolve_ref_sha(bare, "refs/heads/main")
-    rev_sha = await revert_changeset_cas(
-        bare,
-        staging,
-        branch="main",
-        merge_sha=merge_sha,
-        expected_branch_sha=head_after_merge,
-        reason="Founder 1-click undo",
-    )
-    assert len(rev_sha) == 40
-    assert await read_file_at_ref(bare, "src/app.txt") == "v1\n"
+    assert cloned_sha == head_sha
+    assert (work_clone / "src" / "app.txt").read_text(encoding="utf-8") == "v1\n"
+    _, remote_url, _ = await run_git(("remote", "get-url", "origin"), cwd=work_clone)
+    assert remote_url.strip() == "https://example.com/org/repo.git"
 
 
 def test_ssrf_pricing_and_mcp_rug_pull_pinning() -> None:
@@ -314,7 +281,6 @@ async def test_host_sandbox_containment_and_worker_registry(tmp_path: pathlib.Pa
         harness="scripted",
         harness_options=(),
         model="gpt-4o",
-        mode="execute",
         prompt="{}",
         work_dir=work_dir,
         company_clone_dir=None,
@@ -364,7 +330,6 @@ def test_codex_driver_flags_and_nonprod_oauth_staging(
         harness="codex",
         harness_options=(("reasoning_effort", "high"),),
         model="gpt-6-luna",
-        mode="execute",
         prompt="hello",
         work_dir=tmp_path,
         company_clone_dir=None,
@@ -537,7 +502,6 @@ async def test_harness_worker_stages_writable_codex_home_outside_tmp(
         harness="codex",
         harness_options=(),
         model="gpt-6.2-sol",
-        mode="audit",
         prompt="audit",
         work_dir=work_dir,
         company_clone_dir=None,
@@ -1038,7 +1002,6 @@ def test_harness_option_passthrough_security_denylist_and_oci_defaults(
             harness=harness,
             harness_options=opts,
             model="gpt-6.2-sol",
-            mode="execute",
             prompt="run",
             work_dir=tmp_path,
             company_clone_dir=None,
@@ -1197,7 +1160,6 @@ async def test_resumable_harness_sessions_and_persistent_home_config_scrubbing(
             harness=harness,
             harness_options=(),
             model="gpt-6.2-sol",
-            mode="execute",
             prompt="continue",
             work_dir=tmp_path,
             company_clone_dir=None,
@@ -1328,7 +1290,6 @@ async def test_resumable_harness_sessions_and_persistent_home_config_scrubbing(
             harness="echo_sess",
             harness_options=(),
             model="test",
-            mode="execute",
             prompt="go",
             work_dir=work_dir,
             company_clone_dir=None,
@@ -1418,7 +1379,6 @@ async def test_hostile_harness_home_scrub_and_acp_resume_fail_closed(
         harness="acp_custom",
         harness_options=(),
         model="gpt-6.2-sol",
-        mode="execute",
         prompt="delta",
         work_dir=tmp_path,
         company_clone_dir=None,
@@ -1476,7 +1436,6 @@ async def test_hostile_harness_home_scrub_and_acp_resume_fail_closed(
         harness="acp_custom",
         harness_options=(),
         model="gpt-6.2-sol",
-        mode="execute",
         prompt="full",
         work_dir=tmp_path,
         company_clone_dir=None,
@@ -1500,647 +1459,3 @@ async def test_hostile_harness_home_scrub_and_acp_resume_fail_closed(
             on_log=lambda _: None,
         )
     assert acc_noload.session_id is None
-
-
-@pytest.mark.asyncio
-async def test_git_http_push_guard_and_clone_isolation(tmp_path: pathlib.Path) -> None:
-    """Lock P0/P1/P2 Git Smart-HTTP & push-guard invariants with real Git repositories."""
-    import asyncio
-    import gzip
-
-    from sourdough.domain.errors import (
-        ForbiddenError,
-        InvariantError,
-        NotFoundError,
-        ValidationError,
-    )
-    from sourdough.platform.git_cli import init_bare_company_repo, run_git
-    from sourdough.platform.git_http import (
-        ZERO_SHA,
-        assert_safe_intra_repo_symlink,
-        decompress_git_body,
-        parse_receive_pack_commands,
-        pkt_line,
-        run_pack_service,
-        stage_receive_pack_push,
-        validate_pushed_tree_boundaries,
-    )
-
-    # 1) P0-1: Chained symlink escape & symlink loop rejected in unit and full-tree validation
-    with pytest.raises(ForbiddenError) as exc_chain:
-        assert_safe_intra_repo_symlink(
-            "a/b/escape",
-            b"up/../../../etc/passwd",
-            symlink_map={"a/b/up": "../..", "a/b/escape": "up/../../../etc/passwd"},
-        )
-    assert exc_chain.value.code == "symlink_rejected"
-    with pytest.raises(ForbiddenError) as exc_loop:
-        assert_safe_intra_repo_symlink("a/l1", b"l2", symlink_map={"a/l1": "l2", "a/l2": "l1"})
-    assert exc_loop.value.code == "symlink_rejected"
-
-    # 2) P1-6 & P2-4: Non-UTF8 command, malformed ref format, and truncated/trailing gzip rejected
-    with pytest.raises(ValidationError) as exc_utf8:
-        parse_receive_pack_commands(pkt_line(b"a" * 40 + b" " + b"b" * 40 + b" refs/heads/\xff\n"))
-    assert exc_utf8.value.code == "invalid_git_command"
-    good_gz = gzip.compress(b"hello world")
-    with pytest.raises(ValidationError) as exc_trunc:
-        decompress_git_body(good_gz[:-4], "gzip", max_bytes=1024)
-    assert exc_trunc.value.code == "invalid_gzip"
-    with pytest.raises(ValidationError) as exc_trail:
-        decompress_git_body(good_gz + b"EXTRA", "gzip", max_bytes=1024)
-    assert exc_trail.value.code == "invalid_gzip"
-
-    # 3) Real bare repo with hidden refs/changesets/* and refs/wip/* for P0-2, P0-3, P2-3..5
-    bare = tmp_path / "repo.git"
-    await init_bare_company_repo(bare, initial_files={"README.md": "hello\n"})
-    base_sha = await resolve_ref_sha(bare, "refs/heads/main")
-
-    # P2-3: resolve_ref_sha failure omits host bare path
-    with pytest.raises(NotFoundError) as exc_ref:
-        await resolve_ref_sha(bare, "refs/heads/does-not-exist")
-    assert str(bare) not in str(exc_ref.value)
-
-    async def _mk_commit(work: pathlib.Path, fname: str, content: str, msg: str) -> str:
-        (work / fname).parent.mkdir(parents=True, exist_ok=True)
-        (work / fname).write_text(content, encoding="utf-8")
-        await run_git(("-C", str(work), "add", "-A"))
-        await run_git(("-C", str(work), "commit", "-m", msg))
-        _, out, _ = await run_git(("-C", str(work), "rev-parse", "HEAD"))
-        return out.strip()
-
-    # Seed two hidden changesets & one hidden wip ref directly in bare repo
-    seed_clone = tmp_path / "seed"
-    await clone_standalone(bare, seed_clone, commit_sha=base_sha, checkout_branch=True)
-    chg_a_sha = await _mk_commit(seed_clone, "a.txt", "secret-a-work\n", "Changeset A")
-    await run_git(("-C", str(seed_clone), "push", str(bare), f"{chg_a_sha}:refs/changesets/chg_a"))
-    await run_git(("-C", str(seed_clone), "reset", "--hard", base_sha))
-    chg_b_sha = await _mk_commit(seed_clone, "b.txt", "secret-b-work\n", "Changeset B")
-    await run_git(("-C", str(seed_clone), "push", str(bare), f"{chg_b_sha}:refs/changesets/chg_b"))
-    await run_git(("-C", str(seed_clone), "reset", "--hard", base_sha))
-    wip_sha = await _mk_commit(seed_clone, "w.txt", "wip-secret\n", "WIP")
-    await run_git(("-C", str(seed_clone), "push", str(bare), f"{wip_sha}:refs/wip/wrk_1"))
-
-    # P0-3 #1: `allow_ref` exposes ONLY `refs/changesets/chg_a`, hiding chg_b and wip!
-    adv_aud = await run_pack_service(
-        bare, service="git-upload-pack", allow_ref="refs/changesets/chg_a", advertise=True
-    )
-    assert b"refs/changesets/chg_a" in adv_aud
-    assert b"refs/changesets/chg_b" not in adv_aud
-    assert b"refs/wip/wrk_1" not in adv_aud
-
-    # P0-3 #2: upload-pack rejects wanting hidden chg_b_sha directly (allowAnySHA1InWant=false)
-    want_body = pkt_line(f"want {chg_b_sha}\n".encode("ascii")) + b"0000" + pkt_line(b"done\n")
-    with pytest.raises(InvariantError) as exc_want:
-        await run_pack_service(bare, service="git-upload-pack", advertise=False, body=want_body)
-    assert exc_want.value.code == "git_rpc_failed"
-
-    # P0-3 #3: receive-pack info/refs strips `.have` hidden SHAs completely
-    adv_rp = await run_pack_service(bare, service="git-receive-pack", advertise=True)
-    assert b".have" not in adv_rp
-    assert chg_a_sha.encode("ascii") not in adv_rp
-    assert chg_b_sha.encode("ascii") not in adv_rp
-    assert wip_sha.encode("ascii") not in adv_rp
-
-    # P0-3 #4 & P2-3: clone_standalone uses --no-local --single-branch (no hidden ODB objects/logs)
-    iso_clone = tmp_path / "iso_clone"
-    await clone_standalone(bare, iso_clone, commit_sha=base_sha, checkout_branch=True)
-    rc_cat, _, _ = await run_git(("-C", str(iso_clone), "cat-file", "-e", chg_b_sha), check=False)
-    assert rc_cat != 0
-    assert not (iso_clone / ".git" / "logs").exists()
-    assert not (iso_clone / ".git" / "FETCH_HEAD").exists()
-
-    # P1-3: invalid ref format rejected both by _validate_ref and git check-ref-format
-    bad_ref_body = pkt_line(f"{ZERO_SHA} {chg_a_sha} refs/heads/bad..ref\n".encode()) + b"0000"
-    with pytest.raises(ValidationError) as exc_badref:
-        await stage_receive_pack_push(
-            bare,
-            tmp_path / "st",
-            default_branch="main",
-            pinned_main_sha=base_sha,
-            body=bad_ref_body,
-        )
-    assert exc_badref.value.code == "invalid_git_ref"
-    lock_ref_body = pkt_line(f"{ZERO_SHA} {chg_a_sha} refs/heads/foo.lock\n".encode()) + b"0000"
-    with pytest.raises(ValidationError) as exc_lockref:
-        await stage_receive_pack_push(
-            bare,
-            tmp_path / "st",
-            default_branch="main",
-            pinned_main_sha=base_sha,
-            body=lock_ref_body,
-        )
-    assert exc_lockref.value.code == "invalid_push_ref"
-
-    # P0-2, P2-4, P2-5: intermediate commit escaping symlink, orphan merge, secret in commit msg &
-    # filename, and symlink under memory/ all rejected by validate_pushed_tree_boundaries!
-    scrubber = SecretScrubber()
-    scrubber.register_secret("s1", "sk-hidden-token-777")
-
-    # (a) Intermediate commit adds & deletes escaping symlink -> STILL rejected!
-    work_inter = tmp_path / "work_inter"
-    await clone_standalone(bare, work_inter, commit_sha=base_sha, checkout_branch=True)
-    (work_inter / "bad_sym").symlink_to("../../etc/passwd")
-    await run_git(("-C", str(work_inter), "add", "-A"))
-    await run_git(("-C", str(work_inter), "commit", "-m", "Add escaping symlink"))
-    (work_inter / "bad_sym").unlink()
-    (work_inter / "ok.txt").write_text("clean\n", encoding="utf-8")
-    await run_git(("-C", str(work_inter), "add", "-A"))
-    await run_git(("-C", str(work_inter), "commit", "-m", "Delete escaping symlink"))
-    _, tip_inter, _ = await run_git(("-C", str(work_inter), "rev-parse", "HEAD"))
-    with pytest.raises(ForbiddenError) as exc_inter:
-        await validate_pushed_tree_boundaries(
-            work_inter / ".git",
-            excluded_base_sha=base_sha,
-            new_sha=tip_inter.strip(),
-            entries=(("ok.txt", "100644", base_sha, "A"),),
-            scrubber=scrubber,
-        )
-    assert exc_inter.value.code == "symlink_rejected"
-
-    # (b) Orphan branch merge rejected (`untrusted_merge_parent`), while local branch merge passes!
-    work_mrg = tmp_path / "work_mrg"
-    await clone_standalone(bare, work_mrg, commit_sha=base_sha, checkout_branch=True)
-    await run_git(("-C", str(work_mrg), "checkout", "-b", "feat"))
-    await _mk_commit(work_mrg, "feat.txt", "ok\n", "Local feature")
-    await run_git(("-C", str(work_mrg), "checkout", "main"))
-    await run_git(("-C", str(work_mrg), "merge", "--no-ff", "feat", "-m", "Merge local feat"))
-    _, tip_good_mrg, _ = await run_git(("-C", str(work_mrg), "rev-parse", "HEAD"))
-    changed_ok = await validate_pushed_tree_boundaries(
-        work_mrg / ".git",
-        excluded_base_sha=base_sha,
-        new_sha=tip_good_mrg.strip(),
-        entries=(("feat.txt", "100644", base_sha, "A"),),
-        scrubber=scrubber,
-    )
-    assert changed_ok == ("feat.txt",)
-
-    await run_git(("-C", str(work_mrg), "checkout", "--orphan", "evil_orphan"))
-    await run_git(("-C", str(work_mrg), "rm", "-rf", "."))
-    await _mk_commit(work_mrg, "evil.txt", "orphan\n", "Orphan root")
-    await run_git(("-C", str(work_mrg), "checkout", "main"))
-    await run_git(
-        (
-            "-C",
-            str(work_mrg),
-            "merge",
-            "--allow-unrelated-histories",
-            "evil_orphan",
-            "-m",
-            "Merge orphan",
-        )
-    )
-    _, tip_orphan, _ = await run_git(("-C", str(work_mrg), "rev-parse", "HEAD"))
-    with pytest.raises(ForbiddenError) as exc_orph:
-        await validate_pushed_tree_boundaries(
-            work_mrg / ".git",
-            excluded_base_sha=base_sha,
-            new_sha=tip_orphan.strip(),
-            entries=(("evil.txt", "100644", base_sha, "A"),),
-            scrubber=scrubber,
-        )
-    assert exc_orph.value.code == "untrusted_merge_parent"
-
-    # (c) P2-4 & P2-5: secret in commit message/filename & symlink under memory/ rejected
-    work_sec = tmp_path / "work_sec"
-    await clone_standalone(bare, work_sec, commit_sha=base_sha, checkout_branch=True)
-    tip_msg = await _mk_commit(work_sec, "clean.txt", "hi\n", "Leak sk-hidden-token-777 in msg")
-    with pytest.raises(ForbiddenError) as exc_msg:
-        await validate_pushed_tree_boundaries(
-            work_sec / ".git",
-            excluded_base_sha=base_sha,
-            new_sha=tip_msg,
-            entries=(("clean.txt", "100644", base_sha, "A"),),
-            scrubber=scrubber,
-        )
-    assert exc_msg.value.code == "secret_leak_detected"
-
-    await run_git(("-C", str(work_sec), "reset", "--hard", base_sha))
-    # Reused blob content ("hello\n", identical to README.md in base_sha) omitted by `rev-list
-    # --objects` MUST STILL be caught by full-tree filename secret scanning!
-    tip_fn = await _mk_commit(work_sec, "sk-hidden-token-777.txt", "hello\n", "Clean msg")
-    with pytest.raises(ForbiddenError) as exc_fn:
-        await validate_pushed_tree_boundaries(
-            work_sec / ".git",
-            excluded_base_sha=base_sha,
-            new_sha=tip_fn,
-            entries=(("sk-hidden-token-777.txt", "100644", base_sha, "A"),),
-            scrubber=scrubber,
-        )
-    assert exc_fn.value.code == "secret_leak_detected"
-
-    await run_git(("-C", str(work_sec), "reset", "--hard", base_sha))
-    (work_sec / "memory").mkdir(exist_ok=True)
-    (work_sec / "memory" / "link.md").symlink_to("../README.md")
-    await run_git(("-C", str(work_sec), "add", "-A"))
-    await run_git(("-C", str(work_sec), "commit", "-m", "Symlink in memory"))
-    _, tip_memsym, _ = await run_git(("-C", str(work_sec), "rev-parse", "HEAD"))
-    with pytest.raises(ForbiddenError) as exc_ms:
-        await validate_pushed_tree_boundaries(
-            work_sec / ".git",
-            excluded_base_sha=base_sha,
-            new_sha=tip_memsym.strip(),
-            entries=(("memory/link.md", "120000", base_sha, "A"),),
-            scrubber=scrubber,
-            forbid_symlink_prefixes=("memory/", "skills/"),
-        )
-    assert exc_ms.value.code == "symlink_rejected"
-
-    # (d) Round-2 P0-1, P1-1, P1-2, P1-3, P2-4:
-    # - Case-insensitive chained symlink & backslash rejected
-    with pytest.raises(ForbiddenError) as exc_ci:
-        assert_safe_intra_repo_symlink(
-            "a/b/c/d/escape",
-            b"up/../../../../etc/passwd",
-            symlink_map={"a/b/c/d/Up": "../../../.."},
-        )
-    assert exc_ci.value.code == "symlink_rejected"
-    with pytest.raises(ForbiddenError) as exc_bs:
-        assert_safe_intra_repo_symlink("a/esc", b"x\\y\\z/../../../etc/passwd")
-    assert exc_bs.value.code == "symlink_rejected"
-
-    # - Non-canonical trailing-space path rejected
-    with pytest.raises(ValidationError) as exc_nc:
-        await validate_pushed_tree_boundaries(
-            work_sec / ".git",
-            excluded_base_sha=base_sha,
-            new_sha=tip_memsym.strip(),
-            entries=(("a/b/up ", "120000", base_sha, "A"),),
-            scrubber=scrubber,
-        )
-    assert exc_nc.value.code == "non_canonical_git_path"
-
-    # - Top-level `memory` symlink rejected (P2-4)
-    await run_git(("-C", str(work_sec), "reset", "--hard", base_sha))
-    (work_sec / "memory").symlink_to("README.md")
-    await run_git(("-C", str(work_sec), "add", "-A"))
-    await run_git(("-C", str(work_sec), "commit", "-m", "Top-level memory symlink"))
-    _, tip_topmem, _ = await run_git(("-C", str(work_sec), "rev-parse", "HEAD"))
-    with pytest.raises(ForbiddenError) as exc_top:
-        await validate_pushed_tree_boundaries(
-            work_sec / ".git",
-            excluded_base_sha=base_sha,
-            new_sha=tip_topmem.strip(),
-            entries=(("memory", "120000", base_sha, "A"),),
-            scrubber=scrubber,
-            forbid_symlink_prefixes=("memory/", "skills/"),
-        )
-    assert exc_top.value.code == "symlink_rejected"
-
-    # - Oversized commit object (> 1 MiB) rejected before `git log` (P1-2)
-    await run_git(("-C", str(work_sec), "reset", "--hard", base_sha))
-    (work_sec / "tiny.txt").write_text("x\n", encoding="utf-8")
-    await run_git(("-C", str(work_sec), "add", "-A"))
-    msg_file = tmp_path / "huge_msg.txt"
-    msg_file.write_text("A" * (1_100_000), encoding="utf-8")
-    await run_git(("-C", str(work_sec), "commit", "-F", str(msg_file)))
-    _, tip_huge, _ = await run_git(("-C", str(work_sec), "rev-parse", "HEAD"))
-    with pytest.raises(ValidationError) as exc_huge:
-        await validate_pushed_tree_boundaries(
-            work_sec / ".git",
-            excluded_base_sha=base_sha,
-            new_sha=tip_huge.strip(),
-            entries=(("tiny.txt", "100644", base_sha, "A"),),
-            scrubber=scrubber,
-        )
-    assert exc_huge.value.code == "commit_too_large"
-
-    # - Non-ASCII filename listed without C-quoting (P1-1 #1)
-    from sourdough.platform.git_cli import list_files_at_ref, prepare_merged_check_tree
-
-    await run_git(("-C", str(work_sec), "reset", "--hard", base_sha))
-    tip_utf = await _mk_commit(work_sec, "memory/company/café.md", "hi\n", "Unicode memory")
-    listed = await list_files_at_ref(work_sec / ".git", ref=tip_utf)
-    assert "memory/company/café.md" in listed
-
-    # - `prepare_merged_check_tree` works on attached repo whose HEAD != default_branch (P1-3)
-    att = tmp_path / "attached_other_head"
-    att.mkdir()
-    await run_git(("-C", str(att), "init", "-b", "main"))
-    await run_git(("-C", str(att), "config", "user.name", "Test"))
-    await run_git(("-C", str(att), "config", "user.email", "t@local"))
-    main_sha_att = await _mk_commit(att, "README.md", "main\n", "Main init")
-    await run_git(("-C", str(att), "checkout", "-b", "wip-ui"))
-    await _mk_commit(att, "ui.txt", "wip\n", "Wip branch")
-    chk_out = tmp_path / "chk_att"
-    await prepare_merged_check_tree(
-        att,
-        chk_out,
-        branch_head_sha=main_sha_att,
-        checked_sha=main_sha_att,
-        default_branch="main",
-    )
-    assert (chk_out / "README.md").read_text(encoding="utf-8") == "main\n"
-    assert not (chk_out / "ui.txt").exists()
-
-    # - Non-`main` sole branch (`trunk`) works with both explicit `default_branch="trunk"` and None
-    trunk_repo = tmp_path / "trunk_only_repo"
-    trunk_repo.mkdir()
-    await run_git(("-C", str(trunk_repo), "init", "-b", "trunk"))
-    await run_git(("-C", str(trunk_repo), "config", "user.name", "Test"))
-    await run_git(("-C", str(trunk_repo), "config", "user.email", "t@local"))
-    trunk_sha = await _mk_commit(trunk_repo, "README.md", "trunk\n", "Trunk init")
-    await clone_standalone(trunk_repo, tmp_path / "trunk_cl_none", commit_sha=trunk_sha)
-    await clone_standalone(
-        trunk_repo, tmp_path / "trunk_cl_explicit", commit_sha=trunk_sha, default_branch="trunk"
-    )
-    await prepare_merged_check_tree(
-        trunk_repo, tmp_path / "trunk_chk_none", branch_head_sha=trunk_sha, checked_sha=trunk_sha
-    )
-    await prepare_merged_check_tree(
-        trunk_repo,
-        tmp_path / "trunk_chk_explicit",
-        branch_head_sha=trunk_sha,
-        checked_sha=trunk_sha,
-        default_branch="trunk",
-    )
-    assert (tmp_path / "trunk_chk_explicit" / "README.md").read_text(encoding="utf-8") == "trunk\n"
-
-    # - P0-3: `stage_receive_pack_push` does NOT mount `alternates` to hidden `refs/changesets/*`!
-    #   Craft a push referencing `chg_b_sha` (which exists ONLY in bare `refs/changesets/chg_b`)
-    #   with an empty packfile -> MUST be rejected (cannot resolve hidden object from alternates!).
-    empty_pack = (
-        b"PACK\x00\x00\x00\x02\x00\x00\x00\x00"
-        b"\x02\x9d\x08\x82;\xd8\xa8\xea\xb5\x10\xad\xac\xde\xc7\xab\xd9\x0b\xd6\xdd\xba"
-    )
-    steal_body = (
-        pkt_line(f"{base_sha} {chg_b_sha} refs/heads/main\n".encode()) + b"0000" + empty_pack
-    )
-    with pytest.raises(ValidationError) as exc_steal:
-        await stage_receive_pack_push(
-            bare,
-            tmp_path / "st_iso",
-            default_branch="main",
-            pinned_main_sha=base_sha,
-            body=steal_body,
-        )
-    assert exc_steal.value.code == "git_receive_pack_rejected"
-    assert str(bare) not in exc_steal.value.message
-    assert asyncio.get_running_loop() is not None
-
-
-@pytest.mark.asyncio
-async def test_worker_plane_git_smart_http_live_push_fetch_and_security(
-    tmp_path: pathlib.Path,
-) -> None:
-    """Real `git` CLI push/fetch/rebase over live Worker Plane Smart-HTTP enforces boundaries."""
-    import asyncio
-    import json
-    import os
-    import socket
-
-    import uvicorn
-
-    from sourdough.api.worker_app import create_worker_app
-    from sourdough.company.company import create_agent, init_company, pause_company
-    from sourdough.company.events import EventBroker
-    from sourdough.company.runtime import ActiveRunContext, CompanyRuntime
-    from sourdough.company.work import create_work
-    from sourdough.company.workspaces import get_workspace_by_slug
-    from sourdough.domain.clock import SystemClock
-    from sourdough.domain.ids import new_ephemeral_token
-    from sourdough.platform.git_cli import commit_direct_files_cas
-
-    company_dir = tmp_path / "live_git_co"
-    company_dir.mkdir(parents=True, exist_ok=True)
-    scrubber = SecretScrubber()
-    ssrf = SsrfPolicy(is_production=False, allow_dev_loopback=True, allow_private_hosts=True)
-    sandbox = HostOsSandboxProvider(company_dir=company_dir, is_production=False)
-    llm_proxy = LlmBudgetProxy(ssrf_policy=ssrf, scrubber=scrubber)
-    rt = CompanyRuntime(
-        company_dir=company_dir,
-        db=CompanyDatabase(company_dir),
-        clock=SystemClock(),
-        secret_store=LocalAesGcmSecretStore(company_dir),
-        scrubber=scrubber,
-        sandbox=sandbox,
-        worker=HarnessWorker(
-            sandbox=sandbox,
-            scrubber=scrubber,
-            registry=build_default_registry(),
-            llm_proxy=llm_proxy,
-        ),
-        llm_proxy=llm_proxy,
-        events=EventBroker(),
-        ssrf_policy=ssrf,
-    )
-    await init_company(rt, name="GitCo", charter_md="# GitCo\n")
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-    worker_url = f"http://127.0.0.1:{port}"
-    server = uvicorn.Server(
-        uvicorn.Config(create_worker_app(rt), host="127.0.0.1", port=port, log_level="warning")
-    )
-    srv_task = asyncio.create_task(server.serve())
-    try:
-        for _ in range(50):
-            if server.started:
-                break
-            await asyncio.sleep(0.05)
-        assert server.started
-
-        ws = get_workspace_by_slug(rt, "company")
-        repo_path = tmp_path / "live_git_co" / "company.git"
-        assert str(repo_path) == ws.root_path
-        ag = create_agent(
-            rt,
-            slug="dev",
-            name="Dev",
-            mandate="Ship cleanly",
-            harness="scripted",
-            model="scripted-v1",
-            writable_paths=("company:**",),
-        )
-        w = create_work(
-            rt,
-            title="Git Smart-HTTP flow",
-            instructions="push commits",
-            agent_id=ag.agent_id,
-            workspace_id=ws.workspace_id,
-        )
-        base_sha = await resolve_ref_sha(repo_path, "refs/heads/main")
-        with rt.db.write_tx() as tx:
-            tx.execute(
-                "INSERT INTO runs(run_id, work_id, agent_id, mode, harness, model, status, "
-                "cost_basis, started_at, trace_id) VALUES ('run_git_1', ?, ?, 'execute', "
-                "'scripted', 'scripted-v1', 'running', 'harness_reported', ?, ?)",
-                (w.work_id, ag.agent_id, rt.now_iso(), "a" * 32),
-            )
-            tx.execute("UPDATE work SET status = 'running' WHERE work_id = ?", (w.work_id,))
-        clone = tmp_path / "worker_clone"
-        await clone_standalone(
-            repo_path,
-            clone,
-            commit_sha=base_sha,
-            remote_url="http://sourdough.local/git/company.git",
-            default_branch="main",
-            checkout_branch=True,
-            author_name=ag.name,
-            author_email="dev@sourdough.local",
-        )
-        git_cfg = (clone / ".git" / "config").read_text(encoding="utf-8")
-        assert "http://sourdough.local/git/company.git" in git_cfg
-        assert str(tmp_path) not in git_cfg
-        assert str(port) not in git_cfg
-
-        tok = new_ephemeral_token()
-        rt.mcp_tokens.register(
-            ActiveRunContext(
-                token=tok,
-                run_id="run_git_1",
-                work_id=w.work_id,
-                agent_id=ag.agent_id,
-                agent_slug=ag.slug,
-                mode="execute",
-                workspace_id=ws.workspace_id,
-                workspace_slug=ws.slug,
-                work_clone_dir=clone,
-                base_sha=base_sha,
-                company_clone_dir=clone,
-                company_base_sha=base_sha,
-                trace_id="a" * 32,
-            )
-        )
-        env = {**os.environ, **dict(build_worker_git_env(worker_url, tok))}
-
-        async def _git(*args: str, git_env: dict[str, str] = env) -> tuple[int, str]:
-            proc = await asyncio.create_subprocess_exec(
-                "git",
-                *args,
-                cwd=str(clone),
-                env=git_env,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            out_b, err_b = await proc.communicate()
-            rc = proc.returncode if proc.returncode is not None else -1
-            return rc, (out_b + err_b).decode("utf-8", errors="replace")
-
-        # 1) Normal commit + safe intra-repo relative symlink -> Tier-0 landing
-        (clone / "src").mkdir(exist_ok=True)
-        (clone / "src" / "hello.py").write_text("X = 1\n", encoding="utf-8")
-        (clone / "src" / "charter_link.md").symlink_to("../COMPANY.md")
-        assert (await _git("add", "-A"))[0] == 0
-        assert (await _git("commit", "-m", "Add hello and safe symlink"))[0] == 0
-        rc, out = await _git("push", "origin", "main")
-        assert rc == 0, out
-        assert "Sourdough: landed changeset" in out
-        assert await read_file_at_ref(repo_path, "src/hello.py") == "X = 1\n"
-
-        # 2) Concurrent main advance -> push rejected -> git pull --rebase -> second push succeeds
-        cur_main = await resolve_ref_sha(repo_path, "refs/heads/main")
-        await commit_direct_files_cas(
-            repo_path,
-            rt.staging_dir,
-            branch="main",
-            expected_branch_sha=cur_main,
-            files={"src/peer.py": "PEER = True\n"},
-            commit_message="Peer commit",
-        )
-        (clone / "src" / "hello.py").write_text("X = 2\n", encoding="utf-8")
-        assert (await _git("commit", "-am", "Update X=2"))[0] == 0
-        rc_stale, _ = await _git("push", "origin", "main")
-        assert rc_stale != 0
-        rc_rb, out_rb = await _git("pull", "--rebase", "origin", "main")
-        assert rc_rb == 0, out_rb
-        rc_p2, out_p2 = await _git("push", "origin", "main")
-        assert rc_p2 == 0, out_p2
-        assert await read_file_at_ref(repo_path, "src/hello.py") == "X = 2\n"
-        assert await read_file_at_ref(repo_path, "src/peer.py") == "PEER = True\n"
-
-        # 3) Escaping symlink rejected
-        assert (await _git("pull", "--rebase", "origin", "main"))[0] == 0
-        (clone / "src" / "bad_link").symlink_to("../../../etc/hosts")
-        assert (await _git("add", "-A"))[0] == 0
-        assert (await _git("commit", "-m", "Bad symlink"))[0] == 0
-        rc_sym, out_sym = await _git("push", "origin", "main")
-        assert rc_sym != 0
-        assert "symlink_rejected" in out_sym
-        assert (await _git("reset", "--hard", "origin/main"))[0] == 0
-
-        # 4) Secret committed in intermediate commit and deleted in tip -> STILL rejected!
-        secret_val = "sk-live-git-push-secret-987654321"
-        rt.scrubber.register_secret("sec_live", secret_val)
-        (clone / "src" / "leak.txt").write_text(f"token={secret_val}\n", encoding="utf-8")
-        assert (await _git("add", "-A"))[0] == 0
-        assert (await _git("commit", "-m", "Oops secret"))[0] == 0
-        (clone / "src" / "leak.txt").unlink()
-        (clone / "src" / "clean.txt").write_text("clean\n", encoding="utf-8")
-        assert (await _git("add", "-A"))[0] == 0
-        assert (await _git("commit", "-m", "Delete secret"))[0] == 0
-        rc_sec, out_sec = await _git("push", "origin", "main")
-        assert rc_sec != 0
-        assert "secret_leak_detected" in out_sec
-        assert (await _git("reset", "--hard", "origin/main"))[0] == 0
-
-        # 5) Failing standing check returns sideband diagnostics and rejects push
-        cur_main = await resolve_ref_sha(repo_path, "refs/heads/main")
-        checks_cfg = json.dumps(
-            {
-                "checks": [
-                    {
-                        "name": "require_ok",
-                        "command": [
-                            sys.executable,
-                            "-c",
-                            "import sys; print('FAIL_MARKER'); sys.exit(1)",
-                        ],
-                        "timeout_seconds": 15,
-                    }
-                ]
-            }
-        )
-        await commit_direct_files_cas(
-            repo_path,
-            rt.staging_dir,
-            branch="main",
-            expected_branch_sha=cur_main,
-            files={".sourdough/checks.json": checks_cfg},
-            commit_message="Install failing check",
-        )
-        assert (await _git("pull", "--rebase", "origin", "main"))[0] == 0
-        (clone / "src" / "checked.py").write_text("Z = 1\n", encoding="utf-8")
-        assert (await _git("add", "-A"))[0] == 0
-        assert (await _git("commit", "-m", "Should fail check"))[0] == 0
-        rc_chk, out_chk = await _git("push", "origin", "main")
-        assert rc_chk != 0
-        assert "standing_checks_failed" in out_chk
-        assert "FAIL_MARKER" in out_chk
-        assert (await _git("reset", "--hard", "origin/main"))[0] == 0
-
-        # 6) Audit run token: allowed git fetch, denied git push (403)
-        aud_tok = new_ephemeral_token()
-        rt.mcp_tokens.register(
-            ActiveRunContext(
-                token=aud_tok,
-                run_id="run_git_aud",
-                work_id=w.work_id,
-                agent_id=ag.agent_id,
-                agent_slug=ag.slug,
-                mode="audit",
-                workspace_id=ws.workspace_id,
-                workspace_slug=ws.slug,
-                work_clone_dir=clone,
-                base_sha=base_sha,
-                company_clone_dir=clone,
-                company_base_sha=base_sha,
-                trace_id="b" * 32,
-            )
-        )
-        aud_env = {**os.environ, **dict(build_worker_git_env(worker_url, aud_tok))}
-        assert (await _git("fetch", "origin", git_env=aud_env))[0] == 0
-        (clone / "src" / "aud_try.py").write_text("NO = 1\n", encoding="utf-8")
-        assert (await _git("add", "-A"))[0] == 0
-        assert (await _git("commit", "-m", "Audit push attempt"))[0] == 0
-        rc_aud_push, _ = await _git("push", "origin", "main", git_env=aud_env)
-        assert rc_aud_push != 0
-
-        # 7) 0ms Company Pause revokes Git access immediately
-        await pause_company(rt, reason="Emergency stop")
-        rc_paused, _ = await _git("fetch", "origin")
-        assert rc_paused != 0
-    finally:
-        server.should_exit = True
-        await srv_task
-        rt.db.close()
-        assert isinstance(rt, CompanyRuntime)

@@ -21,18 +21,13 @@ from sourdough.domain.ids import (
 )
 from sourdough.domain.policy import (
     check_origin_trust_invariant,
-    check_writable_paths,
-    classify_changeset_tier,
     classify_external_operation,
     compute_mcp_tools_sha256,
     compute_presence,
     evaluate_financial_stop,
     is_connector_allowed_for_agent,
-    is_protected_path,
     normalize_repo_path,
-    resolve_run_capabilities,
     sanitize_tool_description,
-    validate_capability_overrides,
     validate_harness_slug,
     validate_slug,
 )
@@ -71,7 +66,6 @@ def _make_work(
         instructions="Do it",
         origin="founder",
         trust_level="founder",
-        mode="execute",
         status=status,
         partition_key=partition_key,
         priority=priority,
@@ -82,20 +76,17 @@ def _make_work(
         wait_connector_id=None,
         wait_correlation_key=None,
         wait_since_at=None,
-        target_changeset_id=None,
         updates=(),
         latest_update_seq=0,
         failure_retries=0,
-        audit_rounds=0,
         max_tree_cost_micros=None,
-        wip_ref=None,
         created_at="2026-01-01T00:00:00.000000Z",
         updated_at="2026-01-01T00:00:00.000000Z",
         completed_at=None,
     )
 
 
-def test_all_14_entity_ids_and_traces() -> None:
+def test_all_12_entity_ids_and_traces() -> None:
     entities: tuple[EntityName, ...] = (
         "company",
         "agent",
@@ -103,8 +94,6 @@ def test_all_14_entity_ids_and_traces() -> None:
         "trigger",
         "work",
         "run",
-        "changeset",
-        "finding",
         "proposal",
         "connector",
         "secret",
@@ -141,60 +130,6 @@ def test_policy_invariants_and_mcp_security() -> None:
     with pytest.raises(ValidationError):
         normalize_repo_path("../secret")
 
-    policy = CompanyPolicy(
-        require_owner_approval_paths=("company:policies/**",),
-        audit_required_paths=("engine:src/risk/**",),
-    )
-    assert is_protected_path("company", "COMPANY.md", policy)
-    assert is_protected_path("company", ".Sourdough/checks.json", policy)
-    assert is_protected_path("company", "memory/company/founder-decisions.md", policy)
-    assert not is_protected_path("company", "skills/learning/SKILL.md", policy)
-    # Empty writable_paths stays fail-closed deny-all; explicit `*:**` opts into all workspaces
-    assert check_writable_paths("company", ["memory/agents/bob/notes.md", "docs/a.md"], ()) == (
-        "memory/agents/bob/notes.md",
-        "docs/a.md",
-    )
-    assert (
-        check_writable_paths("company", ["memory/agents/bob/notes.md", "docs/a.md"], ("*:**",))
-        == ()
-    )
-    assert check_writable_paths("repo", ["src/app.py"], ("*:**",)) == ()
-    assert check_writable_paths(
-        "company",
-        ["docs/a.md", "src/secret.py"],
-        ("company:docs/**",),
-    ) == ("src/secret.py",)
-    # Composable RunCapabilities strictly narrow presets and never elevate
-    exec_narrow = resolve_run_capabilities(
-        "execute",
-        agent_allowed_connectors=("github", "slack"),
-        overrides={"can_push_main": False, "allowed_connectors": ["github", "stripe"]},
-    )
-    assert not exec_narrow.can_push_main
-    assert exec_narrow.can_write_external
-    assert exec_narrow.allowed_connectors == ("github",)
-    audit_caps = resolve_run_capabilities(
-        "audit",
-        agent_allowed_connectors=("github",),
-        overrides={"can_push_main": True, "can_write_external": True},
-    )
-    assert not audit_caps.can_push_main
-    assert not audit_caps.can_write_external
-    assert audit_caps.can_record_verdict
-    with pytest.raises(ValidationError):
-        validate_capability_overrides({"can_record_verdict": True})
-    assert (
-        classify_changeset_tier(
-            "engine", ["src/risk/limits.py"], policy, has_distinct_peer=True, audit_rounds=0
-        )
-        == "tier1_audit"
-    )
-    assert (
-        classify_changeset_tier(
-            "engine", ["src/risk/limits.py"], policy, has_distinct_peer=True, audit_rounds=3
-        )
-        == "tier2_proposal"
-    )
     assert is_connector_allowed_for_agent("mail", None)
     assert not is_connector_allowed_for_agent("mail", ())
     assert is_connector_allowed_for_agent("mail", ("mail",))

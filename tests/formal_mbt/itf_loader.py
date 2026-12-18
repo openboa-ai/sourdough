@@ -7,7 +7,7 @@ import json
 import os
 import pathlib
 import subprocess
-from typing import TYPE_CHECKING, cast
+from typing import cast
 
 from scripts.verify_formal import TRACES_ENV_VAR, get_target, trace_slot_names
 
@@ -19,17 +19,10 @@ from sourdough.domain.ids import new_ephemeral_token, new_id
 from sourdough.platform.db import CompanyDatabase
 from sourdough.platform.egress.llm_proxy import LlmBudgetProxy
 from sourdough.platform.egress.ssrf import SsrfPolicy
-from sourdough.platform.git_cli import clone_standalone, resolve_git_dir, resolve_ref_sha, run_git
-from sourdough.platform.git_http import (
-    _parse_raw_z_diff_entries,
-    validate_pushed_tree_boundaries,
-)
+from sourdough.platform.git_cli import clone_work_repo
 from sourdough.platform.harnesses.runner import HarnessWorker, build_default_registry
 from sourdough.platform.sandbox.host_os import HostOsSandboxProvider
 from sourdough.platform.secrets import LocalAesGcmSecretStore, SecretScrubber
-
-if TYPE_CHECKING:
-    from sourdough.domain.types import SubmitAction, WorkMode
 
 
 def decode_itf(value: object) -> object:
@@ -130,7 +123,7 @@ def make_mbt_runtime(
     start_dt: dt.datetime | None = None,
     allow_loopback: bool = False,
 ) -> tuple[CompanyRuntime, FakeClock]:
-    """Construct a real SQLite WAL + Git + SecretStore + SandboxProvider runtime for MBT."""
+    """Construct a real SQLite WAL + SecretStore + SandboxProvider runtime for MBT."""
     cdir = tmp_path / "mbt_node"
     cdir.mkdir(parents=True, exist_ok=True)
     clk = FakeClock(start_dt or dt.datetime(2026, 6, 15, 10, 0, 0, tzinfo=dt.UTC))
@@ -165,7 +158,7 @@ def make_mbt_runtime(
     return rt, clk
 
 
-def init_attached_git_repo(repo_dir: pathlib.Path) -> None:
+def init_external_git_repo(repo_dir: pathlib.Path) -> None:
     """Create a real non-bare external Git repo with one initial commit on `main`."""
     repo_dir.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init", "-b", "main", str(repo_dir)], check=True, capture_output=True)
@@ -193,11 +186,9 @@ async def bind_running_run_ctx(
     agent_id: str,
     agent_slug: str,
     workspace_slug: str = "company",
-    mode: WorkMode = "execute",
 ) -> ActiveRunContext:
-    """Transition `work` to `running`, insert a real `runs` row, and clone workspace(s)."""
+    """Transition `work` to `running`, insert a real `runs` row, and prepare work dir."""
     ws = get_workspace_by_slug(rt, workspace_slug)
-    company_ws = get_workspace_by_slug(rt, "company")
     run_id = new_id("run")
     now = rt.now_iso()
     lease = format_utc(rt.clock.now() + dt.timedelta(minutes=5))
@@ -218,25 +209,24 @@ async def bind_running_run_ctx(
         tx.execute(
             """
             INSERT INTO runs
-              (run_id, work_id, agent_id, mode, harness, model, status,
+              (run_id, work_id, agent_id, harness, model, status,
                trace_id, cost_basis, started_at)
-            VALUES (?, ?, ?, ?, 'scripted', 'scripted-v1', 'running', ?, 'exact_proxy', ?)
+            VALUES (?, ?, ?, 'scripted', 'scripted-v1', 'running', ?, 'exact_proxy', ?)
             """,
-            (run_id, work_id, agent_id, mode, "0" * 32, now),
+            (run_id, work_id, agent_id, "0" * 32, now),
         )
-    base_sha = await resolve_ref_sha(pathlib.Path(ws.root_path), f"refs/heads/{ws.default_branch}")
-    work_clone = rt.clones_dir / f"{run_id}_work"
-    await clone_standalone(pathlib.Path(ws.root_path), work_clone, commit_sha=base_sha)
     company_clone: pathlib.Path | None = None
-    company_base_sha: str | None = None
-    if ws.slug != "company":
-        company_base_sha = await resolve_ref_sha(
-            pathlib.Path(company_ws.root_path), "refs/heads/main"
+    if ws.kind == "company":
+        work_dir = rt.company_workspace_dir
+    elif ws.kind == "directory":
+        work_dir = pathlib.Path(ws.root_path)
+        company_clone = rt.company_workspace_dir
+    else:
+        work_dir = rt.clones_dir / f"{run_id}_work"
+        await clone_work_repo(
+            pathlib.Path(ws.root_path), work_dir, default_branch=ws.default_branch
         )
-        company_clone = rt.clones_dir / f"{run_id}_company"
-        await clone_standalone(
-            pathlib.Path(company_ws.root_path), company_clone, commit_sha=company_base_sha
-        )
+        company_clone = rt.company_workspace_dir
     w_seq_row = rt.db.fetchone("SELECT latest_update_seq FROM work WHERE work_id = ?", (work_id,))
     obs_seq = int(w_seq_row["latest_update_seq"]) if w_seq_row is not None else 0
     ctx = ActiveRunContext(
@@ -247,160 +237,10 @@ async def bind_running_run_ctx(
         agent_slug=agent_slug,
         workspace_id=ws.workspace_id,
         workspace_slug=ws.slug,
-        mode=mode,
-        base_sha=base_sha,
-        work_clone_dir=work_clone,
+        work_clone_dir=work_dir,
         company_clone_dir=company_clone,
         trace_id="0" * 32,
-        company_base_sha=company_base_sha,
         observed_update_seq=obs_seq,
     )
     rt.mcp_tokens.register(ctx)
     return ctx
-
-
-async def stage_clone_to_bare(
-    rt: CompanyRuntime,
-    *,
-    repo_path: pathlib.Path,
-    clone_dir: pathlib.Path,
-    default_branch: str = "main",
-    message: str = "test commit",
-) -> tuple[pathlib.Path, str, str, tuple[str, ...]]:
-    """Commit dirty edits in `clone_dir`, push to an isolated bare repo, and validate boundaries."""
-    import shutil
-    import tempfile
-
-    from sourdough.platform.git_cli import _run_git_stdout_bytes
-
-    await run_git(("add", "-A"), cwd=clone_dir)
-    _, st_out, _ = await run_git(("status", "--porcelain"), cwd=clone_dir)
-    if st_out.strip():
-        await run_git(
-            (
-                "-c",
-                "user.name=Test Agent",
-                "-c",
-                "user.email=agent@sourdough.local",
-                "commit",
-                "-m",
-                message,
-            ),
-            cwd=clone_dir,
-        )
-    _, head_out, _ = await run_git(("rev-parse", "HEAD"), cwd=clone_dir)
-    new_sha = head_out.strip()
-    pinned_main_sha = await resolve_ref_sha(repo_path, f"refs/heads/{default_branch}")
-    git_dir = await resolve_git_dir(repo_path)
-    rt.staging_dir.mkdir(parents=True, exist_ok=True)
-    stage_bare = pathlib.Path(tempfile.mkdtemp(prefix="sd-test-push-", dir=str(rt.staging_dir)))
-    try:
-        await run_git(("init", "--bare", f"--initial-branch={default_branch}", str(stage_bare)))
-        await run_git(
-            (
-                "--git-dir",
-                str(stage_bare),
-                "fetch",
-                "--no-tags",
-                "--no-write-fetch-head",
-                str(git_dir),
-                f"refs/heads/{default_branch}:refs/heads/{default_branch}",
-            ),
-            safe_dirs=(stage_bare, git_dir),
-        )
-        await run_git(
-            (
-                "--git-dir",
-                str(stage_bare),
-                "update-ref",
-                f"refs/heads/{default_branch}",
-                pinned_main_sha,
-            ),
-            safe_dirs=(stage_bare,),
-        )
-        await run_git(
-            ("push", "--force", str(stage_bare), f"HEAD:refs/heads/{default_branch}"),
-            cwd=clone_dir,
-            safe_dirs=(stage_bare, clone_dir),
-        )
-        _, mb_out, _ = await run_git(
-            ("--git-dir", str(stage_bare), "merge-base", pinned_main_sha, new_sha),
-            safe_dirs=(stage_bare,),
-        )
-        merge_base = mb_out.strip()
-        raw_diff = await _run_git_stdout_bytes(
-            (
-                "--git-dir",
-                str(stage_bare),
-                "diff",
-                "-z",
-                "--raw",
-                "--no-renames",
-                merge_base,
-                new_sha,
-            ),
-            safe_dirs=(stage_bare,),
-        )
-        entries = _parse_raw_z_diff_entries(raw_diff or b"")
-        changed_paths = await validate_pushed_tree_boundaries(
-            stage_bare,
-            excluded_base_sha=pinned_main_sha,
-            new_sha=new_sha,
-            entries=entries,
-            scrubber=rt.scrubber,
-        )
-    except BaseException:
-        shutil.rmtree(stage_bare, ignore_errors=True)
-        raise
-    else:
-        return stage_bare, merge_base, new_sha, changed_paths
-
-
-async def commit_and_submit_clone(
-    rt: CompanyRuntime,
-    *,
-    ctx: ActiveRunContext,
-    workspace_slug: str | None = None,
-    ref_name: str = "refs/heads/main",
-    summary: str = "test commit",
-    action: SubmitAction | None = None,
-) -> dict[str, object]:
-    """Commit local edits in `ctx`'s clone and submit through `submit_git_push`."""
-    import shutil
-
-    from sourdough.company.verification_gate import _assert_workspace_access, submit_git_push
-    from sourdough.company.workspaces import get_workspace_by_id
-
-    target_ws = (
-        get_workspace_by_slug(rt, workspace_slug)
-        if workspace_slug
-        else get_workspace_by_id(rt, ctx.workspace_id)
-    )
-    _assert_workspace_access(ctx, target_ws)
-    clone_dir = (
-        ctx.company_clone_dir
-        if target_ws.slug == "company" and ctx.company_clone_dir is not None
-        else ctx.work_clone_dir
-    )
-    stage_bare, merge_base, new_sha, changed_paths = await stage_clone_to_bare(
-        rt,
-        repo_path=pathlib.Path(target_ws.root_path),
-        clone_dir=clone_dir,
-        default_branch=target_ws.default_branch,
-        message=summary or "test commit",
-    )
-    try:
-        return await submit_git_push(
-            rt,
-            ctx=ctx,
-            workspace_slug=target_ws.slug,
-            stage_bare=stage_bare,
-            base_sha=merge_base,
-            checked_sha=new_sha,
-            changed_paths=changed_paths,
-            ref_name=ref_name,
-            summary=summary,
-            action=action,
-        )
-    finally:
-        shutil.rmtree(stage_bare, ignore_errors=True)

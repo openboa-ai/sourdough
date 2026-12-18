@@ -6,17 +6,146 @@ import contextlib
 import fcntl
 import pathlib
 import sqlite3
+import subprocess
 import threading
 from typing import TYPE_CHECKING, Final
 
 from sourdough.domain.errors import ConflictError, InvariantError
+from sourdough.platform.host_files import write_relpath_nofollow
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
-SCHEMA_VERSION: Final[int] = 1
+SCHEMA_VERSION: Final[int] = 2
 _SCHEMA_PATH: Final[pathlib.Path] = pathlib.Path(__file__).with_name("schema.sql")
 SqlParam = str | int | float | bytes | None
+
+
+def _split_sql_statements(sql: str) -> list[str]:
+    stmts: list[str] = []
+    buf: list[str] = []
+    for line in sql.splitlines(keepends=True):
+        if not buf and (not line.strip() or line.lstrip().startswith("--")):
+            continue
+        buf.append(line)
+        if sqlite3.complete_statement(joined := "".join(buf)):
+            if joined.strip():
+                stmts.append(joined)
+            buf.clear()
+    return [*stmts, "".join(buf)] if buf and "".join(buf).strip() else stmts
+
+
+def _extract_legacy_company_git(company_dir: pathlib.Path) -> None:
+    charter_dir, ws_dir = company_dir / "charter", company_dir / "company"
+    charter_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    if not (legacy_git := company_dir / "company.git").is_dir() or legacy_git.is_symlink():
+        return
+    git_cmd = ["git", "--git-dir", str(legacy_git)]
+    listed = subprocess.run(
+        [*git_cmd, "ls-tree", "-r", "-z", "HEAD"], capture_output=True, check=False, timeout=15
+    )
+    if listed.returncode != 0:
+        return
+    charter_map = {
+        "company.md": "COMPANY.md",
+        "memory/company/founder-decisions.md": "founder-decisions.md",
+        "memory/founder-decisions.md": "founder-decisions.md",
+    }
+    for entry in listed.stdout.split(b"\x00"):
+        if b"\t" not in entry:
+            continue
+        meta, raw_rel = entry.split(b"\t", 1)
+        if (git_mode := meta.split(b" ", 1)[0]) not in {b"100644", b"100755"}:
+            continue
+        rel = raw_rel.decode("utf-8")
+        dst_root, dst_rel = (
+            (charter_dir, m) if (m := charter_map.get(rel.lower())) is not None else (ws_dir, rel)
+        )
+        if (dst_root / dst_rel).exists():
+            continue
+        blob = subprocess.run(
+            [*git_cmd, "cat-file", "blob", f"HEAD:{rel}"],
+            capture_output=True,
+            check=True,
+            timeout=15,
+        )
+        fm = 0o600 if dst_root == charter_dir else (0o755 if git_mode == b"100755" else 0o644)
+        write_relpath_nofollow(dst_root, dst_rel, blob.stdout, mode=fm)
+
+
+def _copy_v1_tables_to_v2(conn: sqlite3.Connection, company_dir: pathlib.Path) -> None:
+    conn.execute(
+        "INSERT INTO workspaces (workspace_id, slug, kind, root_path, default_branch, enabled, "
+        "created_at, updated_at) SELECT workspace_id, slug, "
+        "CASE WHEN kind = 'attached_git' THEN 'git' ELSE kind END, "
+        "CASE WHEN kind = 'company' AND root_path LIKE '%company.git' THEN ? ELSE root_path END, "
+        "default_branch, enabled, created_at, updated_at FROM _v1_workspaces",
+        (str((company_dir / "company").resolve()),),
+    )
+    bw_where = (
+        "WHERE window_kind IN ('company_daily','company_monthly','agent_daily','connector_window')"
+    )
+    where_map = {
+        "proposals": "WHERE action_kind IN ('external_action', 'decision')",
+        "budget_windows": bw_where,
+    }
+    for tbl in ("agents", "work", "runs", "proposals", "budget_windows"):
+        new_cols = [str(r[1]) for r in conn.execute(f"PRAGMA table_info({tbl})").fetchall()]
+        old_cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info(_v1_{tbl})").fetchall()}
+        cols = ", ".join(c for c in new_cols if c in old_cols)
+        conn.execute(
+            f"INSERT INTO {tbl} ({cols}) SELECT {cols} FROM _v1_{tbl} {where_map.get(tbl, '')}"
+        )
+    conn.execute(
+        "UPDATE work SET status = 'cancelled', lease_until = NULL, completed_at = updated_at "
+        "WHERE work_id IN (SELECT work_id FROM _v1_work WHERE mode = 'audit') "
+        "AND status IN ('open', 'queued', 'running', 'waiting', 'blocked')"
+    )
+    conn.execute(
+        "UPDATE work SET status = 'queued', lease_until = NULL WHERE status = 'blocked' "
+        "AND (work_id IN (SELECT work_id FROM _v1_proposals WHERE action_kind = 'gated_changeset' "
+        "AND status = 'pending' AND work_id IS NOT NULL) OR work_id IN (SELECT parent_work_id "
+        "FROM _v1_work WHERE mode = 'audit' AND status IN ('open','queued','running','waiting',"
+        "'blocked') AND parent_work_id IS NOT NULL)) AND work_id NOT IN "
+        "(SELECT work_id FROM proposals WHERE status = 'pending' AND work_id IS NOT NULL)"
+    )
+
+
+def _migrate_v1_to_v2(conn: sqlite3.Connection, company_dir: pathlib.Path, sql: str) -> None:
+    stmts = _split_sql_statements(sql)
+    table_stmts = [s for s in stmts if s.lstrip().upper().startswith("CREATE TABLE")]
+    other_stmts = [s for s in stmts if not s.lstrip().upper().startswith("CREATE TABLE")]
+    rebuild = ("workspaces", "agents", "work", "runs", "proposals", "budget_windows")
+    _extract_legacy_company_git(company_dir)
+    for pragma in ("foreign_keys = OFF", "legacy_alter_table = ON"):
+        conn.execute(f"PRAGMA {pragma}")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            for q in (
+                "DROP TABLE IF EXISTS changesets",
+                "DROP TABLE IF EXISTS findings",
+                *(f"ALTER TABLE {t} RENAME TO _v1_{t}" for t in rebuild),
+                *table_stmts,
+            ):
+                conn.execute(q)
+            _copy_v1_tables_to_v2(conn, company_dir)
+            for q in (
+                *(f"DROP TABLE _v1_{t}" for t in reversed(rebuild)),
+                *other_stmts,
+                f"PRAGMA user_version = {SCHEMA_VERSION}",
+                "COMMIT",
+            ):
+                conn.execute(q)
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    finally:
+        for pragma in ("legacy_alter_table = OFF", "foreign_keys = ON"):
+            conn.execute(f"PRAGMA {pragma}")
+    if fk_errors := conn.execute("PRAGMA foreign_key_check").fetchall():
+        raise InvariantError("migration_fk_violation", f"v1->v2 FK violations: {fk_errors[:5]}")
 
 
 class WriteTransaction:
@@ -122,26 +251,12 @@ class CompanyDatabase:
                 f"Database user_version={version} is newer than supported {SCHEMA_VERSION}.",
             )
         sql = _SCHEMA_PATH.read_text(encoding="utf-8")
-        self._writer.executescript(sql)
-        if version == 0:
-            self._writer.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-        existing_cols = {
-            str(r[1]) for r in self._writer.execute("PRAGMA table_info(work)").fetchall()
-        }
-        for col_name, col_def in (
-            ("capabilities_json", "TEXT"),
-            ("harness_session_id", "TEXT"),
-            ("harness_session_harness", "TEXT"),
-            ("harness_session_agent_id", "TEXT"),
-            (
-                "harness_session_update_seq",
-                "INTEGER NOT NULL DEFAULT 0 CHECK (harness_session_update_seq >= 0)",
-            ),
-            ("sandbox_base_sha", "TEXT"),
-            ("sandbox_company_base_sha", "TEXT"),
-        ):
-            if col_name not in existing_cols:
-                self._writer.execute(f"ALTER TABLE work ADD COLUMN {col_name} {col_def}")
+        if version == 1:
+            _migrate_v1_to_v2(self._writer, self._company_dir, sql)
+        else:
+            self._writer.executescript(sql)
+            if version == 0:
+                self._writer.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         _apply_pragmas(self._writer, read_only=False)
 
     @property

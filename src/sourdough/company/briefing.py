@@ -7,8 +7,6 @@ from dataclasses import asdict
 from sourdough.company.runtime import (
     CompanyRuntime,
     get_company_required,
-    row_to_changeset,
-    row_to_finding,
     row_to_proposal,
     row_to_work,
 )
@@ -36,18 +34,6 @@ def get_briefing(rt: CompanyRuntime) -> dict[str, object]:
         "SELECT * FROM work WHERE status = 'done' ORDER BY completed_at DESC LIMIT 20"
     )
     noop_count_row = rt.db.fetchone("SELECT COUNT(*) AS cnt FROM work WHERE status = 'no_op'")
-    recent_changesets = [
-        asdict(row_to_changeset(dict(r)))
-        for r in rt.db.fetchall(
-            "SELECT * FROM changesets WHERE status = 'merged' ORDER BY updated_at DESC LIMIT 20"
-        )
-    ]
-    open_findings = [
-        asdict(row_to_finding(dict(r)))
-        for r in rt.db.fetchall(
-            "SELECT * FROM findings WHERE status = 'open' ORDER BY created_at DESC LIMIT 30"
-        )
-    ]
 
     daily_row = rt.db.fetchone(
         """
@@ -76,8 +62,6 @@ def get_briefing(rt: CompanyRuntime) -> dict[str, object]:
         "pause_reason": company.pause_reason,
         "presence": presence,
         "pending_proposals": pending_props,
-        "landed_changesets": recent_changesets,
-        "open_findings": open_findings,
         "completed_work": [
             {"work_id": w.work_id, "title": w.title, "completed_at": w.completed_at}
             for w in (row_to_work(dict(r)) for r in recent_done_rows)

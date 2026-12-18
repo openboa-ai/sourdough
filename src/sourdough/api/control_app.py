@@ -37,7 +37,7 @@ from sourdough.company.company import (
 )
 from sourdough.company.triggers import create_trigger, list_triggers, update_trigger
 from sourdough.company.workspaces import (
-    attach_git_workspace,
+    attach_workspace,
     list_workspaces,
     read_workspace_file,
     update_workspace,
@@ -96,9 +96,7 @@ def _register_stream_routes(router: APIRouter, rt: CompanyRuntime) -> None:
 def _register_company_routes(router: APIRouter, rt: CompanyRuntime) -> None:
     @router.post("/company/init", status_code=201)
     async def _init_company(body: InitCompanyRequest) -> object:
-        rec = await init_company(
-            rt, name=body.name, charter_md=body.charter_md, checks_json=body.checks_json
-        )
+        rec = await init_company(rt, name=body.name, charter_md=body.charter_md)
         return to_json_dict(rec)
 
     @router.get("/company")
@@ -125,12 +123,12 @@ def _register_workspace_routes(router: APIRouter, rt: CompanyRuntime) -> None:
 
     @router.post("/workspaces", status_code=201)
     async def _attach_workspace(body: AttachWorkspaceRequest) -> object:
-        rec = await attach_git_workspace(
+        rec = await attach_workspace(
             rt,
             slug=body.slug,
             root_path=body.root_path,
+            kind=body.kind,
             default_branch=body.default_branch,
-            check_policy_json=body.check_policy_json,
         )
         return to_json_dict(rec)
 
@@ -141,7 +139,6 @@ def _register_workspace_routes(router: APIRouter, rt: CompanyRuntime) -> None:
             workspace_id,
             enabled=body.enabled,
             default_branch=body.default_branch,
-            check_policy_json=body.check_policy_json,
         )
         return to_json_dict(rec)
 
@@ -173,7 +170,6 @@ def _register_agent_trigger_routes(router: APIRouter, rt: CompanyRuntime) -> Non
             harness=body.harness,
             model=body.model,
             harness_options=body.harness_options,
-            writable_paths=body.writable_paths,
             allowed_connectors=body.allowed_connectors,
             daily_budget_micros=body.daily_budget_micros,
             max_concurrent_runs=body.max_concurrent_runs,

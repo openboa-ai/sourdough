@@ -1,6 +1,6 @@
 # Deploying a Sourdough Sovereign Node
 
-Every deployment profile—local laptop (`sourdough up`), self-hosted 24/7 VPS/BYOC, and dedicated single-tenant cloud boxes—runs the **exact same `sourdough-server` binary** over per-company embedded SQLite 3.45+ WAL (`state.db`), built-in institutional Git (`company.git/`) plus optional attached `Workspaces`, and AES-256-GCM encrypted `vault.enc` storage.
+Every deployment profile—local laptop (`sourdough up`), self-hosted 24/7 VPS/BYOC, and dedicated single-tenant cloud boxes—runs the **exact same `sourdough-server` binary** over per-company embedded SQLite 3.45+ WAL (`state.db`), physically separated founder `charter/` + agent `company/` workspaces plus optional attached `git`/`directory` `Workspaces`, and AES-256-GCM encrypted `vault.enc` storage.
 
 See [`docs/reference/api-and-cli.md`](../docs/reference/api-and-cli.md#3-deployment-profiles--open-core-boundary) for the authoritative deployment profiles, split Control/Worker listeners, and `ENV=production` sandbox isolation requirements.
 

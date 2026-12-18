@@ -206,8 +206,6 @@ def _route_signal_tx(
         if not _matches_signal_filter(trg.signal_filter_json, payload):
             continue
         tpl = json.loads(trg.work_template_json or "{}")
-        raw_caps = tpl.get("capabilities")
-        tpl_caps = raw_caps if isinstance(raw_caps, dict) else None
         title = str(tpl.get("title") or f"Signal from {connector.slug}: {external_event_id}")
         prio_raw = int(tpl.get("priority", 2))
         prio: WorkPriority = 1 if prio_raw == 1 else (3 if prio_raw == 3 else 2)
@@ -231,7 +229,6 @@ def _route_signal_tx(
             workspace_slug=str(tpl.get("workspace_slug", "company")),
             partition_key=part,
             priority=prio,
-            capabilities=tpl_caps,
             trigger_id=trg.trigger_id,
             actor_type="system",
             actor_id="signal_ingress",

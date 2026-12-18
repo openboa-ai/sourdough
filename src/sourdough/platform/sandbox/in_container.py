@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Final
 
 from sourdough.domain.errors import ForbiddenError, ValidationError
 from sourdough.domain.types import GuestPaths, SandboxCommandResult, SandboxLaunchSpec
+from sourdough.platform.host_files import assert_safe_sandbox_path, assert_worker_dir_writable
 from sourdough.platform.sandbox.env_policy import (
     DIR_NOFOLLOW_FLAGS,
     FILE_NOFOLLOW_FLAGS,
@@ -40,7 +41,7 @@ _SENSITIVE_COMPANY_FILES: Final[tuple[str, ...]] = (
     "host.token",
     "node.lock",
 )
-_SENSITIVE_COMPANY_DIRS: Final[tuple[str, ...]] = ("company.git", "staging", "logs")
+_SENSITIVE_COMPANY_DIRS: Final[tuple[str, ...]] = ("charter", "logs")
 _TRAVERSABLE_COMPANY_DIRS: Final[tuple[str, ...]] = ("clones", "sandboxes", "checks")
 
 
@@ -74,7 +75,7 @@ def _harden_company_dir_for_worker(company_dir: pathlib.Path) -> None:
         for dname in _TRAVERSABLE_COMPANY_DIRS:
             _harden_dir_nofollow(root_fd, dname, mode=0o711, create=True)
         for dname in _SENSITIVE_COMPANY_DIRS:
-            _harden_dir_nofollow(root_fd, dname, mode=0o700, create=(dname == "staging"))
+            _harden_dir_nofollow(root_fd, dname, mode=0o700, create=(dname == "charter"))
         for fname in _SENSITIVE_COMPANY_FILES:
             try:
                 f_fd = os.open(fname, FILE_NOFOLLOW_FLAGS, dir_fd=root_fd)
@@ -202,14 +203,27 @@ class ContainerSandboxProvider:
         """Spawn a parallel-safe unprivileged worker process without global concurrency=1 lock."""
         cmd = clean_argv(spec.command)
         _harden_company_dir_for_worker(self._company_dir)
-        work_resolved = spec.work_dir.resolve()
+        work_resolved = assert_safe_sandbox_path(self._company_dir, spec.work_dir)
+        company_resolved = (
+            assert_safe_sandbox_path(self._company_dir, spec.company_clone_dir)
+            if spec.company_clone_dir is not None
+            else None
+        )
+        safe_ro = tuple(
+            assert_safe_sandbox_path(self._company_dir, p) for p, _ in spec.extra_ro_mounts
+        )
+        safe_rw = tuple(
+            assert_safe_sandbox_path(self._company_dir, p) for p, _ in spec.extra_rw_mounts
+        )
         if os.geteuid() == 0:
-            _harden_clones_run_parent(self._company_dir, work_resolved)
-            prepare_tree_nofollow(
-                work_resolved, uid=self._uid, gid=self._gid, writable=spec.writable
-            )
-            if spec.company_clone_dir is not None:
-                company_resolved = spec.company_clone_dir.resolve()
+            if work_resolved.is_relative_to(self._company_dir):
+                _harden_clones_run_parent(self._company_dir, work_resolved)
+                prepare_tree_nofollow(
+                    work_resolved, uid=self._uid, gid=self._gid, writable=spec.writable
+                )
+            elif spec.writable:
+                assert_worker_dir_writable(work_resolved, uid=self._uid, gid=self._gid)
+            if company_resolved is not None:
                 _harden_clones_run_parent(self._company_dir, company_resolved)
                 prepare_tree_nofollow(
                     company_resolved,
@@ -217,9 +231,8 @@ class ContainerSandboxProvider:
                     gid=self._gid,
                     writable=spec.company_clone_writable,
                 )
-            for mounts, is_rw in ((spec.extra_ro_mounts, False), (spec.extra_rw_mounts, True)):
-                for host_path, _ in mounts:
-                    hp = host_path.resolve()
+            for mounts, is_rw in ((safe_ro, False), (safe_rw, True)):
+                for hp in mounts:
                     if hp.is_dir():
                         _harden_clones_run_parent(self._company_dir, hp)
                         prepare_tree_nofollow(hp, uid=self._uid, gid=self._gid, writable=is_rw)
@@ -261,7 +274,7 @@ class ContainerSandboxProvider:
     ) -> SandboxCommandResult:
         """Execute a bounded check command as the unprivileged worker UID/GID."""
         _harden_company_dir_for_worker(self._company_dir)
-        resolved = work_dir.resolve()
+        resolved = assert_safe_sandbox_path(self._company_dir, work_dir)
         if os.geteuid() == 0:
             prepare_tree_nofollow(resolved, uid=self._uid, gid=self._gid, writable=True)
         run_env = build_clean_host_env(env)

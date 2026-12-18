@@ -11,7 +11,6 @@ import httpx
 from sourdough.domain.policy import normalize_repo_path
 from sourdough.domain.types import CostBasis, TokenUsage, WorkerRunResult
 from sourdough.platform.git_cli import _clean_git_env
-from sourdough.platform.git_http import build_worker_git_env
 from sourdough.platform.harnesses.registry import HarnessInvocation
 
 if TYPE_CHECKING:
@@ -100,7 +99,7 @@ async def _run_mcp_calls(
             )
 
 
-async def _run_scripted_git_push(spec: WorkerRunSpec, cfg: object, log_lines: list[str]) -> None:
+async def _run_scripted_git_commit(spec: WorkerRunSpec, cfg: object, log_lines: list[str]) -> None:
     if not cfg:
         return
     opts = cfg if isinstance(cfg, dict) else {}
@@ -109,18 +108,10 @@ async def _run_scripted_git_push(spec: WorkerRunSpec, cfg: object, log_lines: li
         if opts.get("workspace") == "company" and spec.company_clone_dir is not None
         else spec.work_dir
     )
-    base_env = _clean_git_env(())
-    git_cfg = dict(build_worker_git_env(spec.worker_plane_url, spec.mcp_token))
-    base_cnt = int(base_env.get("GIT_CONFIG_COUNT", "0"))
-    extra_cnt = int(git_cfg.get("GIT_CONFIG_COUNT", "0"))
-    env = {**base_env, "GIT_TERMINAL_PROMPT": "0", "GIT_CONFIG_COUNT": str(base_cnt + extra_cnt)}
-    for idx in range(extra_cnt):
-        env[f"GIT_CONFIG_KEY_{base_cnt + idx}"] = git_cfg[f"GIT_CONFIG_KEY_{idx}"]
-        env[f"GIT_CONFIG_VALUE_{base_cnt + idx}"] = git_cfg[f"GIT_CONFIG_VALUE_{idx}"]
+    env = {**_clean_git_env((target,)), "GIT_TERMINAL_PROMPT": "0"}
     cmds = (
         ("add", "-A"),
         ("commit", "-m", str(opts.get("message", "scripted commit"))),
-        ("push", "origin", f"HEAD:refs/heads/{opts.get('branch', 'main')}"),
     )
     for cmd in cmds:
         proc = await asyncio.create_subprocess_exec(
@@ -141,7 +132,7 @@ async def _run_scripted_git_push(spec: WorkerRunSpec, cfg: object, log_lines: li
 
 
 async def execute_scripted_run(spec: WorkerRunSpec) -> WorkerRunResult:
-    """Execute deterministic scripted steps (`sleep_seconds`, `edits`, `git_push`, `mcp_calls`)."""
+    """Execute scripted steps (`sleep_seconds`, `edits`, `git_commit`, `mcp_calls`)."""
     payload: dict[str, object] = dict(spec.scripted_payload)
     if not payload:
         try:
@@ -159,7 +150,7 @@ async def execute_scripted_run(spec: WorkerRunSpec) -> WorkerRunResult:
         _apply_file_edits(spec.work_dir, payload.get("edits"))
         if spec.company_clone_dir is not None:
             _apply_file_edits(spec.company_clone_dir, payload.get("company_edits"))
-        await _run_scripted_git_push(spec, payload.get("git_push"), log_lines)
+        await _run_scripted_git_commit(spec, payload.get("git_commit"), log_lines)
 
     await _run_mcp_calls(spec, payload.get("mcp_calls"), log_lines)
 

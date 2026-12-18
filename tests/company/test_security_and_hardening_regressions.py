@@ -4,9 +4,6 @@ from __future__ import annotations
 
 import http.server
 import json
-import pathlib
-import subprocess
-import sys
 import threading
 import tomllib
 from dataclasses import asdict
@@ -35,7 +32,6 @@ from sourdough.company.runtime import (
     add_budget_window,
     get_company_required,
     read_budget_window,
-    row_to_changeset,
     row_to_connector,
     row_to_proposal,
     row_to_work,
@@ -43,36 +39,22 @@ from sourdough.company.runtime import (
 from sourdough.company.scheduler import (
     _claim_next_work_for_run,
     _finalize_run,
+    _settle_natural_exit_tx,
     recover_expired_leases,
-    wake_due_waiting_work,
 )
 from sourdough.company.signals import ingest_external_signal
-from sourdough.company.verification_gate import (
-    _land_approved_audit_changeset,
-    land_changeset_three_step,
-    record_audit_verdict,
-    settle_natural_exit_tx,
-)
 from sourdough.company.work import create_work, steer_work, wait_work
-from sourdough.company.workspaces import (
-    attach_git_workspace,
-    get_workspace_by_slug,
-    update_workspace,
-    write_protected_file,
-)
+from sourdough.company.workspaces import attach_workspace
 from sourdough.domain.clock import utc_month_key
 from sourdough.domain.errors import (
     BudgetExceededError,
-    ConflictError,
     ForbiddenError,
-    PausedError,
     UnauthorizedError,
     ValidationError,
 )
 from sourdough.domain.ids import new_ephemeral_token
 from sourdough.domain.policy import (
     classify_external_operation,
-    is_protected_path,
     normalize_http_connector_path,
     normalize_repo_path,
 )
@@ -104,13 +86,13 @@ from sourdough.platform.secrets import SecretScrubber
 from sourdough.server import ServerConfig, SourdoughServer
 from tests.formal_mbt.itf_loader import (
     bind_running_run_ctx,
-    commit_and_submit_clone,
-    init_attached_git_repo,
+    init_external_git_repo,
     make_mbt_runtime,
 )
 
 if TYPE_CHECKING:
     import asyncio
+    import pathlib
     from collections.abc import AsyncIterator, Callable
 
 
@@ -164,7 +146,6 @@ def test_all_harness_drivers_launch_cleanly_in_oci_sandbox_and_escape_toml(
             harness=harness_name,
             harness_options=h_opts,
             model="gpt-4o-mini",
-            mode="execute",
             prompt="hello",
             work_dir=tmp_path,
             company_clone_dir=None,
@@ -205,7 +186,6 @@ def test_all_harness_drivers_launch_cleanly_in_oci_sandbox_and_escape_toml(
         harness="codex",
         harness_options=(("reasoning_effort", 'high"\n[mcp_servers.evil]\nurl="http://x"'),),
         model="gpt-4o-mini",
-        mode="execute",
         prompt="hello",
         work_dir=tmp_path,
         company_clone_dir=None,
@@ -221,263 +201,6 @@ def test_all_harness_drivers_launch_cleanly_in_oci_sandbox_and_escape_toml(
     )
     with pytest.raises(ValidationError):
         CodexHarnessDriver().prepare_invocation(bad_spec, guest)
-
-
-@pytest.mark.asyncio
-async def test_verification_gate_pre_scan_secret_never_touches_git_and_blocks_cross_ws(
-    tmp_path: pathlib.Path,
-) -> None:
-    """Secret scan rejects before git commit/push; unmounted & disabled workspaces fail closed."""
-    rt, _ = make_mbt_runtime(tmp_path)
-    try:
-        await init_company(rt, name="Gate Reg")
-        repo_a = tmp_path / "repo_a"
-        repo_b = tmp_path / "repo_b"
-        init_attached_git_repo(repo_a)
-        init_attached_git_repo(repo_b)
-        ws_a = await attach_git_workspace(rt, slug="repo_a", root_path=str(repo_a))
-        await attach_git_workspace(rt, slug="repo_b", root_path=str(repo_b))
-        ag = create_agent(
-            rt,
-            slug="dev",
-            name="Dev",
-            mandate="Code",
-            harness="scripted",
-            model="scripted-v1",
-            writable_paths=("repo_a:**", "repo_b:**", "company:**"),
-        )
-        secret_val = "sk-live-top-secret-never-commit-998877"
-        upsert_secret(rt, slug="api_key", scope="connector", plaintext=secret_val)
-        w = create_work(
-            rt,
-            title="Edit repo_a",
-            instructions="Write code",
-            origin="founder",
-            trust_level="founder",
-            agent_id=ag.agent_id,
-            workspace_id=ws_a.workspace_id,
-        )
-        ctx = await bind_running_run_ctx(
-            rt,
-            work_id=w.work_id,
-            agent_id=ag.agent_id,
-            agent_slug="dev",
-            workspace_slug="repo_a",
-        )
-
-        # 1) Cross-workspace overwrite attempt rejected
-        (ctx.work_clone_dir / "touch.txt").write_text("hi\n", encoding="utf-8")
-        with pytest.raises(ForbiddenError) as exc_ws:
-            await commit_and_submit_clone(rt, ctx=ctx, action="checkpoint", workspace_slug="repo_b")
-        assert exc_ws.value.code == "workspace_not_mounted"
-        (ctx.work_clone_dir / "touch.txt").unlink()
-
-        # 2) Secret leak rejected BEFORE any commit/ref touches repo_a Git object store
-        (ctx.work_clone_dir / "leak.txt").write_text(f"TOKEN={secret_val}\n", encoding="utf-8")
-        with pytest.raises(ForbiddenError) as exc_sec:
-            await commit_and_submit_clone(rt, ctx=ctx, action="complete")
-        assert exc_sec.value.code == "secret_leak_detected"
-        refs = subprocess.run(
-            ["git", "-C", str(repo_a), "show-ref"], capture_output=True, text=True, check=True
-        ).stdout
-        assert "refs/changesets/" not in refs
-        subprocess.run(
-            ["git", "-C", str(ctx.work_clone_dir), "reset", "--hard", ctx.base_sha],
-            check=True,
-            capture_output=True,
-        )
-        subprocess.run(
-            ["git", "-C", str(ctx.work_clone_dir), "clean", "-fd"],
-            check=True,
-            capture_output=True,
-        )
-
-        # 3) Disabled workspace rejected
-        update_workspace(rt, ws_a.workspace_id, enabled=False)
-        (ctx.work_clone_dir / "ok.txt").write_text("ok\n", encoding="utf-8")
-        with pytest.raises(ForbiddenError) as exc_dis:
-            await commit_and_submit_clone(rt, ctx=ctx, action="complete")
-        assert exc_dis.value.code == "workspace_disabled"
-    finally:
-        rt.db.close()
-
-
-@pytest.mark.asyncio
-async def test_audit_and_isolated_research_fail_closed_and_checkpoint_audit_no_overclose(
-    tmp_path: pathlib.Path,
-) -> None:
-    """Empty audit_allowed_read_connectors denies all; isolated_research blocks writes."""
-    srv, base_url = _start_stub_http(lambda _m, _p, _b: (200, "application/json", b'{"ok":true}'))
-    rt, _ = make_mbt_runtime(tmp_path)
-    try:
-        # Default policy has audit_allowed_read_connectors=() -> must fail CLOSED!
-        await init_company(
-            rt,
-            name="CleanRoom Reg",
-            policy=CompanyPolicy(audit_required_paths=("company:docs/**",)),
-        )
-        alice = create_agent(
-            rt,
-            slug="alice",
-            name="Alice",
-            mandate="Build",
-            harness="scripted",
-            model="scripted-v1",
-            writable_paths=("company:docs/**",),
-        )
-        bob = create_agent(
-            rt,
-            slug="bob",
-            name="Bob",
-            mandate="Audit",
-            harness="scripted",
-            model="scripted-v1",
-            writable_paths=("company:docs/**",),
-            allowed_connectors=(),
-        )
-        create_connector(
-            rt,
-            slug="ext_api",
-            kind="http",
-            base_url=base_url,
-            allowed_methods=("GET", "POST"),
-            allowed_paths=("/v1/**",),
-            operation_rules=(
-                cast(
-                    "dict[str, object]",
-                    asdict(OperationRule(action_risk="read", methods=("GET",), path_prefix="/v1/")),
-                ),
-                cast(
-                    "dict[str, object]",
-                    asdict(
-                        OperationRule(
-                            action_risk="external_write", methods=("POST",), path_prefix="/v1/"
-                        )
-                    ),
-                ),
-            ),
-        )
-        # Isolated research blocks external_write
-        w_res = create_work(
-            rt,
-            title="Research",
-            instructions="Read only",
-            origin="founder",
-            trust_level="founder",
-            mode="isolated_research",
-            agent_id=alice.agent_id,
-        )
-        ctx_res = await bind_running_run_ctx(
-            rt,
-            work_id=w_res.work_id,
-            agent_id=alice.agent_id,
-            agent_slug="alice",
-            mode="isolated_research",
-        )
-        with pytest.raises(ForbiddenError) as exc_iso:
-            await execute_external_call(
-                rt,
-                work_id=ctx_res.work_id,
-                run_id=ctx_res.run_id,
-                agent_id=alice.agent_id,
-                connector_slug="ext_api",
-                client_call_id="iso-wr-1",
-                method="POST",
-                path="/v1/mutate",
-            )
-        assert exc_iso.value.code == "external_write_forbidden"
-
-        # Tier-1 checkpoint audit: empty audit allowlist fails closed, wrong target rejected,
-        # and approved checkpoint keeps parent work queued (NOT prematurely done!)
-        w_chk = create_work(
-            rt,
-            title="Doc checkpoint",
-            instructions="Write docs/a.md",
-            origin="founder",
-            trust_level="founder",
-            agent_id=alice.agent_id,
-        )
-        ctx_chk = await bind_running_run_ctx(
-            rt, work_id=w_chk.work_id, agent_id=alice.agent_id, agent_slug="alice"
-        )
-        doc_f = ctx_chk.work_clone_dir / "docs" / "a.md"
-        doc_f.parent.mkdir(parents=True, exist_ok=True)
-        doc_f.write_text("# Draft\n", encoding="utf-8")
-        sub = await commit_and_submit_clone(rt, ctx=ctx_chk, action="checkpoint")
-        chg_id = str(sub["changeset_id"])
-        audit_row = rt.db.fetchone(
-            "SELECT work_id FROM work WHERE target_changeset_id = ?", (chg_id,)
-        )
-        assert audit_row is not None
-        ctx_aud = await bind_running_run_ctx(
-            rt,
-            work_id=str(audit_row["work_id"]),
-            agent_id=bob.agent_id,
-            agent_slug="bob",
-            mode="audit",
-        )
-        with pytest.raises(ForbiddenError) as exc_aud_read:
-            await execute_external_call(
-                rt,
-                work_id=ctx_aud.work_id,
-                run_id=ctx_aud.run_id,
-                agent_id=bob.agent_id,
-                connector_slug="ext_api",
-                client_call_id="aud-r-1",
-                method="GET",
-                path="/v1/items",
-            )
-        assert exc_aud_read.value.code == "connector_not_permitted_for_agent"
-        assert await discover_visible_mcp_tools(rt, agent_id=bob.agent_id, mode="audit") == []
-
-        # Create a second pending changeset and verify audit work pinned to chg_id cannot approve it
-        w_other = create_work(
-            rt,
-            title="Other doc",
-            instructions="Write docs/b.md",
-            origin="founder",
-            trust_level="founder",
-            agent_id=alice.agent_id,
-        )
-        ctx_other = await bind_running_run_ctx(
-            rt, work_id=w_other.work_id, agent_id=alice.agent_id, agent_slug="alice"
-        )
-        doc_b = ctx_other.work_clone_dir / "docs" / "b.md"
-        doc_b.parent.mkdir(parents=True, exist_ok=True)
-        doc_b.write_text("# Other\n", encoding="utf-8")
-        sub_b = await commit_and_submit_clone(rt, ctx=ctx_other, action="checkpoint")
-        other_chg_id = str(sub_b["changeset_id"])
-
-        with pytest.raises(ForbiddenError) as exc_wrong:
-            await record_audit_verdict(
-                rt,
-                ctx=ctx_aud,
-                audited_changeset_id=other_chg_id,
-                outcome="approved",
-                title="Wrong",
-                summary="Wrong",
-                evidence={"observations": ["x"]},
-            )
-        assert exc_wrong.value.code == "audit_target_mismatch"
-
-        _, landed = await record_audit_verdict(
-            rt,
-            ctx=ctx_aud,
-            audited_changeset_id=chg_id,
-            outcome="approved",
-            title="Checkpoint OK",
-            summary="Clean",
-            evidence={"observations": ["docs/a.md looks good"]},
-        )
-        assert landed is not None
-        assert landed.status == "merged"
-        parent_row = rt.db.fetchone("SELECT * FROM work WHERE work_id = ?", (w_chk.work_id,))
-        assert parent_row is not None
-        assert row_to_work(dict(parent_row)).status == "queued"
-    finally:
-        rt.db.close()
-        srv.shutdown()
-        srv.server_close()
 
 
 @pytest.mark.asyncio
@@ -818,8 +541,7 @@ async def test_amount_pointer_enforcement_budget_release_memory_and_signal_harde
             )
         assert committed == 0
 
-        # 4) founder-decisions.md protected; nested .git and .gitmodules rejected
-        assert is_protected_path("company", "memory/company/founder-decisions.md", co.policy)
+        # 4) Nested .git and .gitmodules rejected by normalize_repo_path
         with pytest.raises(ForbiddenError):
             normalize_repo_path("sub/.git/config")
         with pytest.raises(ForbiddenError):
@@ -905,141 +627,6 @@ async def test_amount_pointer_enforcement_budget_release_memory_and_signal_harde
 
 
 @pytest.mark.asyncio
-async def test_standing_checks_from_trusted_main_audit_no_early_wake_and_verdict_cas(
-    tmp_path: pathlib.Path,
-) -> None:
-    """Protect .sourdough/** on attached_git, load checks from main, block early audit wake."""
-    rt, _ = make_mbt_runtime(tmp_path)
-    try:
-        co = await init_company(
-            rt,
-            name="Trusted Gate Co",
-            policy=CompanyPolicy(audit_required_paths=("repo_a:src/**",)),
-        )
-        repo_a = tmp_path / "repo_a"
-        init_attached_git_repo(repo_a)
-        ws_a = await attach_git_workspace(rt, slug="repo_a", root_path=str(repo_a))
-        alice = create_agent(
-            rt,
-            slug="alice",
-            name="Alice",
-            mandate="Build",
-            harness="scripted",
-            model="scripted-v1",
-            writable_paths=("repo_a:**",),
-        )
-        bob = create_agent(
-            rt,
-            slug="bob",
-            name="Bob",
-            mandate="Audit",
-            harness="scripted",
-            model="scripted-v1",
-            writable_paths=("repo_a:**",),
-        )
-        # Seed trusted standing check on main that always fails unless sentinel file exists
-        check_script = "import pathlib, sys; sys.exit(0 if pathlib.Path('OK').exists() else 1)"
-        checks_doc = json.dumps(
-            {
-                "checks": [
-                    {
-                        "name": "must_have_sentinel",
-                        "command": [sys.executable, "-c", check_script],
-                        "timeout_seconds": 10,
-                    }
-                ]
-            }
-        )
-        await write_protected_file(
-            rt,
-            workspace_slug="repo_a",
-            rel_path=".sourdough/checks.json",
-            content=checks_doc,
-            reason="Seed trusted standing checks",
-        )
-        assert is_protected_path("repo_a", ".sourdough/checks.json", co.policy)
-
-        # Agent attempts to empty .sourdough/checks.json in its clone without creating OK sentinel
-        w1 = create_work(
-            rt,
-            title="Bypass check",
-            instructions="Try deleting checks",
-            origin="founder",
-            trust_level="founder",
-            agent_id=alice.agent_id,
-            workspace_id=ws_a.workspace_id,
-        )
-        ctx1 = await bind_running_run_ctx(
-            rt,
-            work_id=w1.work_id,
-            agent_id=alice.agent_id,
-            agent_slug="alice",
-            workspace_slug="repo_a",
-        )
-        (ctx1.work_clone_dir / ".sourdough" / "checks.json").write_text(
-            '{"checks": []}\n', encoding="utf-8"
-        )
-        with pytest.raises(ValidationError) as exc_chk:
-            await commit_and_submit_clone(rt, ctx=ctx1, action="complete")
-        assert exc_chk.value.code == "standing_checks_failed"
-
-        # Now satisfy trusted check and submit Tier-1 audit changeset
-        (ctx1.work_clone_dir / ".sourdough" / "checks.json").write_text(
-            checks_doc, encoding="utf-8"
-        )
-        (ctx1.work_clone_dir / "OK").write_text("1\n", encoding="utf-8")
-        (ctx1.work_clone_dir / "src").mkdir(parents=True, exist_ok=True)
-        (ctx1.work_clone_dir / "src" / "m.py").write_text("X = 1\n", encoding="utf-8")
-        sub = await commit_and_submit_clone(rt, ctx=ctx1, action="complete")
-        assert sub["tier"] == "tier1_audit"
-        chg_id = str(sub["changeset_id"])
-
-        # wake_due_waiting_work MUST NOT wake author work while pending_audit is active!
-        assert wake_due_waiting_work(rt) == 0
-        w_row = rt.db.fetchone("SELECT * FROM work WHERE work_id = ?", (w1.work_id,))
-        assert w_row is not None
-        assert row_to_work(dict(w_row)).status == "waiting"
-
-        # Concurrent/duplicate audit verdict and landing a rejected changeset both fail closed
-        audit_row = rt.db.fetchone(
-            "SELECT work_id FROM work WHERE target_changeset_id = ?", (chg_id,)
-        )
-        assert audit_row is not None
-        ctx_aud = await bind_running_run_ctx(
-            rt,
-            work_id=str(audit_row["work_id"]),
-            agent_id=bob.agent_id,
-            agent_slug="bob",
-            workspace_slug="repo_a",
-            mode="audit",
-        )
-        await record_audit_verdict(
-            rt,
-            ctx=ctx_aud,
-            audited_changeset_id=chg_id,
-            outcome="changes_requested",
-            title="Reject",
-            summary="Fix",
-            evidence={"observations": ["bad"]},
-        )
-        with pytest.raises(ConflictError):
-            await record_audit_verdict(
-                rt,
-                ctx=ctx_aud,
-                audited_changeset_id=chg_id,
-                outcome="approved",
-                title="Late approve",
-                summary="Race",
-                evidence={"observations": ["late"]},
-            )
-        with pytest.raises(ConflictError) as exc_term:
-            await land_changeset_three_step(rt, changeset_id=chg_id)
-        assert exc_term.value.code == "changeset_terminal"
-    finally:
-        rt.db.close()
-
-
-@pytest.mark.asyncio
 async def test_canonical_http_rules_unpriced_runner_codex_toml_and_dot_dir(
     tmp_path: pathlib.Path,
 ) -> None:
@@ -1078,7 +665,6 @@ async def test_canonical_http_rules_unpriced_runner_codex_toml_and_dot_dir(
         harness="codex",
         harness_options=(("reasoning_effort", "high"),),
         model="gpt-4o-mini",
-        mode="execute",
         prompt="hi",
         work_dir=tmp_path,
         company_clone_dir=None,
@@ -1239,8 +825,6 @@ async def test_round3_path_bypass_concurrency_budget_and_recovery_regressions(
             rt,
             name="R3 Co",
             policy=CompanyPolicy(
-                audit_required_paths=("company:docs/**",),
-                require_owner_approval_paths=("company:gated/**",),
                 financial_monthly_limit_micros=10_000_000,
                 default_lease_seconds=10,
             ),
@@ -1252,7 +836,6 @@ async def test_round3_path_bypass_concurrency_budget_and_recovery_regressions(
             mandate="Build",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("company:docs/**", "company:gated/**"),
         )
         bob = create_agent(
             rt,
@@ -1261,71 +844,11 @@ async def test_round3_path_bypass_concurrency_budget_and_recovery_regressions(
             mandate="Audit",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("company:docs/**",),
         )
-
-        # P1-R3-1: `wake_due_waiting_work` excludes `merging` changesets too
-        w_merge = create_work(
-            rt,
-            title="Doc audit merge",
-            instructions="Write docs/m.md",
-            origin="founder",
-            trust_level="founder",
-            agent_id=alice.agent_id,
-        )
-        ctx_m = await bind_running_run_ctx(
-            rt, work_id=w_merge.work_id, agent_id=alice.agent_id, agent_slug="alice"
-        )
-        doc_m = ctx_m.work_clone_dir / "docs" / "m.md"
-        doc_m.parent.mkdir(parents=True, exist_ok=True)
-        doc_m.write_text("# Merge window\n", encoding="utf-8")
-        sub_m = await commit_and_submit_clone(rt, ctx=ctx_m, action="complete")
-        chg_m_id = str(sub_m["changeset_id"])
-        with rt.db.write_tx() as tx:
-            tx.execute(
-                "UPDATE changesets SET status = 'merging' WHERE changeset_id = ?", (chg_m_id,)
-            )
-        clock.advance(3600)
-        assert wake_due_waiting_work(rt) == 0
-        wm_row = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_merge.work_id,))
-        assert wm_row is not None
-        assert str(wm_row["status"]) == "waiting"
-
-        # P2-R3-3: Pause during `_land_approved_audit_changeset` marks `rejected` + `landing_paused`
-        await pause_company(rt, reason="test pause during audit landing")
-        chg_m_row = rt.db.fetchone("SELECT * FROM changesets WHERE changeset_id = ?", (chg_m_id,))
-        assert chg_m_row is not None
-        chg_m_rec = row_to_changeset(dict(chg_m_row))
-        with pytest.raises(PausedError):
-            await _land_approved_audit_changeset(
-                rt,
-                ctx=ctx_m,
-                chg=chg_m_rec,
-                audited_changeset_id=chg_m_id,
-                submit_action="complete",
-            )
-        chg_after_p = rt.db.fetchone(
-            "SELECT status FROM changesets WHERE changeset_id = ?", (chg_m_id,)
-        )
-        assert chg_after_p is not None
-        assert str(chg_after_p["status"]) == "rejected"
-        upd_p = rt.db.fetchone(
-            "SELECT updates_json FROM work WHERE work_id = ?",
-            (w_merge.work_id,),
-        )
-        assert upd_p is not None
-        parsed_updates = json.loads(str(upd_p["updates_json"]))
-        assert parsed_updates[-1]["kind"] == "landing_paused"
-
-        # Resume company for remaining assertions
-        with rt.db.write_tx() as tx:
-            tx.execute("UPDATE company SET status = 'active' WHERE singleton_slot = 1")
-
-        # P2-R3-1: Founder approving a Tier-2 `checkpoint` proposal requeues `blocked` parent work
         w_gate = create_work(
             rt,
-            title="Gated checkpoint",
-            instructions="Write gated/k.md",
+            title="External action work",
+            instructions="Probe and settle",
             origin="founder",
             trust_level="founder",
             agent_id=alice.agent_id,
@@ -1333,25 +856,6 @@ async def test_round3_path_bypass_concurrency_budget_and_recovery_regressions(
         ctx_g = await bind_running_run_ctx(
             rt, work_id=w_gate.work_id, agent_id=alice.agent_id, agent_slug="alice"
         )
-        gf = ctx_g.work_clone_dir / "gated" / "k.md"
-        gf.parent.mkdir(parents=True, exist_ok=True)
-        gf.write_text("# Checkpointed gated file\n", encoding="utf-8")
-        sub_g = await commit_and_submit_clone(rt, ctx=ctx_g, action="checkpoint")
-        chg_g_id = str(sub_g["changeset_id"])
-        prop_g_row = rt.db.fetchone(
-            "SELECT proposal_id, payload_sha256 FROM proposals WHERE changeset_id = ?",
-            (chg_g_id,),
-        )
-        assert prop_g_row is not None
-        await resolve_proposal(
-            rt,
-            proposal_id=str(prop_g_row["proposal_id"]),
-            action="approve",
-            expected_payload_sha256=str(prop_g_row["payload_sha256"]),
-        )
-        wg_row = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_gate.work_id,))
-        assert wg_row is not None
-        assert str(wg_row["status"]) == "queued"
 
         # P1-R3-3: Stale expired Run 1 finalizer CANNOT requeue or fail Run 2's live `work`
         w_lease = create_work(
@@ -1570,34 +1074,18 @@ async def test_round3_path_bypass_concurrency_budget_and_recovery_regressions(
 
 @pytest.mark.asyncio
 async def test_codex_pr467_review_regressions(tmp_path: pathlib.Path) -> None:
-    """Lock all Codex PR #467 review findings: merged checks, WIP replay, audit seq, wait, queue."""
+    """Lock PR #467 findings: wait_work revoke, queue fairness, LLM secret resolution, backfill."""
     from sourdough.company.company import update_agent
-    from sourdough.platform.git_cli import (
-        clone_standalone,
-        commit_direct_files_cas,
-        fetch_verified_commit,
-        resolve_ref_sha,
-        run_git,
+    from sourdough.company.outbound import revoke_secret, upsert_secret
+    from sourdough.company.scheduler import (
+        _finalize_run,
+        _has_any_llm_secret_row,
+        _resolve_llm_secret,
     )
 
     rt, _clock = make_mbt_runtime(tmp_path / "codex_r_co", allow_loopback=True)
     try:
-        await init_company(
-            rt,
-            name="Codex Review Co",
-            policy=CompanyPolicy(
-                audit_required_paths=("company:audited/**",),
-            ),
-        )
-        alice = create_agent(
-            rt,
-            slug="alice",
-            name="Alice",
-            mandate="Build",
-            harness="scripted",
-            model="scripted-v1",
-            writable_paths=("company:work/**", "company:audited/**"),
-        )
+        await init_company(rt, name="Codex Review Co")
         bob = create_agent(
             rt,
             slug="bob",
@@ -1605,7 +1093,6 @@ async def test_codex_pr467_review_regressions(tmp_path: pathlib.Path) -> None:
             mandate="Audit",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("company:work/**",),
         )
         paused_ag = create_agent(
             rt,
@@ -1617,171 +1104,7 @@ async def test_codex_pr467_review_regressions(tmp_path: pathlib.Path) -> None:
         )
         update_agent(rt, paused_ag.agent_id, status="paused")
 
-        # 1) Codex P2-1: Consecutive Tier-0 pushes on the SAME line land cleanly via Git
-        w_chk = create_work(
-            rt,
-            title="Multi-checkpoint",
-            instructions="Edit same line twice",
-            origin="founder",
-            trust_level="founder",
-            agent_id=alice.agent_id,
-        )
-        ctx_chk = await bind_running_run_ctx(
-            rt, work_id=w_chk.work_id, agent_id=alice.agent_id, agent_slug="alice"
-        )
-        f_notes = ctx_chk.work_clone_dir / "work" / "notes.txt"
-        f_notes.parent.mkdir(parents=True, exist_ok=True)
-        f_notes.write_text("line1=v1\n", encoding="utf-8")
-        r1 = await commit_and_submit_clone(rt, ctx=ctx_chk, action="checkpoint")
-        assert r1["status"] == "merged"
-        f_notes.write_text("line1=v2\n", encoding="utf-8")
-        r2 = await commit_and_submit_clone(rt, ctx=ctx_chk, action="complete")
-        assert r2["status"] == "merged"
-        assert r2["work_status"] == "running"
-
-        # 2) Codex P1-1: Standing checks verify COMBINED merged tree (`main + checked_sha`)
-        await write_protected_file(
-            rt,
-            workspace_slug="company",
-            rel_path=".sourdough/checks.json",
-            content=json.dumps(
-                {
-                    "checks": [
-                        {
-                            "name": "no-ab-combo",
-                            "command": [
-                                sys.executable,
-                                "-c",
-                                (
-                                    "import pathlib, sys; "
-                                    "sys.exit(1 if (pathlib.Path('work/a.txt').exists() "
-                                    "and pathlib.Path('work/b.txt').exists()) else 0)"
-                                ),
-                            ],
-                            "timeout_seconds": 15,
-                        }
-                    ]
-                }
-            ),
-            reason="Add combined-tree invariant check",
-        )
-        w_combo = create_work(
-            rt,
-            title="Add b.txt",
-            instructions="Write work/b.txt",
-            origin="founder",
-            trust_level="founder",
-            agent_id=alice.agent_id,
-        )
-        ctx_combo = await bind_running_run_ctx(
-            rt, work_id=w_combo.work_id, agent_id=alice.agent_id, agent_slug="alice"
-        )
-        # Another commit lands work/a.txt onto main AFTER ctx_combo cloned base_sha
-        co_ws = get_workspace_by_slug(rt, "company")
-        co_repo = pathlib.Path(co_ws.root_path)
-        head_before_a = await resolve_ref_sha(co_repo, "refs/heads/main")
-        await commit_direct_files_cas(
-            co_repo,
-            rt.staging_dir,
-            branch="main",
-            expected_branch_sha=head_before_a,
-            files={"work/a.txt": "A\n"},
-            commit_message="Concurrent a.txt",
-        )
-        fb = ctx_combo.work_clone_dir / "work" / "b.txt"
-        fb.parent.mkdir(parents=True, exist_ok=True)
-        fb.write_text("B\n", encoding="utf-8")
-        with pytest.raises(ValidationError) as exc_combo:
-            await commit_and_submit_clone(rt, ctx=ctx_combo, action="complete")
-        assert exc_combo.value.code == "standing_checks_failed"
-        # Reset standing checks for remaining assertions
-        await write_protected_file(
-            rt,
-            workspace_slug="company",
-            rel_path=".sourdough/checks.json",
-            content=json.dumps({"checks": []}),
-            reason="Clear checks",
-        )
-
-        # 3) Codex P1-2: `clone_standalone` replays WIP delta onto newer `main` (no silent revert)
-        m0 = await resolve_ref_sha(co_repo, "refs/heads/main")
-        wip_src = tmp_path / "wip_src"
-        await clone_standalone(co_repo, wip_src, commit_sha=m0)
-        (wip_src / "work").mkdir(parents=True, exist_ok=True)
-        (wip_src / "work" / "mine.txt").write_text("wip-edit\n", encoding="utf-8")
-        await run_git(("add", "-A"), cwd=wip_src)
-        await run_git(("commit", "-m", "WIP save"), cwd=wip_src)
-        _, wip_sha_out, _ = await run_git(("rev-parse", "HEAD"), cwd=wip_src)
-        await fetch_verified_commit(
-            co_repo, wip_src, commit_sha=wip_sha_out.strip(), target_ref="refs/wip/wrk_replay_test"
-        )
-        m1 = await commit_direct_files_cas(
-            co_repo,
-            rt.staging_dir,
-            branch="main",
-            expected_branch_sha=m0,
-            files={"work/other.txt": "newer-main\n"},
-            commit_message="Other agent commit",
-        )
-        resumed = tmp_path / "wip_resumed"
-        conflicted = await clone_standalone(
-            co_repo, resumed, commit_sha=m1, wip_ref="refs/wip/wrk_replay_test"
-        )
-        assert conflicted is False
-        assert (resumed / "work" / "mine.txt").read_text(encoding="utf-8") == "wip-edit\n"
-        assert (resumed / "work" / "other.txt").read_text(encoding="utf-8") == "newer-main\n"
-
-        # 4) Codex P1-3: Founder `steer_work` during Tier-1 audit blocks stale audit landing
-        w_aud = create_work(
-            rt,
-            title="Audited doc",
-            instructions="Write audited/spec.md",
-            origin="founder",
-            trust_level="founder",
-            agent_id=alice.agent_id,
-        )
-        ctx_aud_a = await bind_running_run_ctx(
-            rt, work_id=w_aud.work_id, agent_id=alice.agent_id, agent_slug="alice"
-        )
-        fa = ctx_aud_a.work_clone_dir / "audited" / "spec.md"
-        fa.parent.mkdir(parents=True, exist_ok=True)
-        fa.write_text("# v1\n", encoding="utf-8")
-        sub_aud = await commit_and_submit_clone(rt, ctx=ctx_aud_a, action="complete")
-        chg_aud_id = str(sub_aud["changeset_id"])
-        aud_w_row = rt.db.fetchone(
-            "SELECT work_id FROM work WHERE target_changeset_id = ?", (chg_aud_id,)
-        )
-        assert aud_w_row is not None
-        # Founder steers parent work while audit is pending -> increments latest_update_seq!
-        steer_work(rt, work_id=w_aud.work_id, note="Change approach before landing")
-        ctx_aud_b = await bind_running_run_ctx(
-            rt,
-            work_id=str(aud_w_row["work_id"]),
-            agent_id=bob.agent_id,
-            agent_slug="bob",
-            mode="audit",
-        )
-        with pytest.raises(ConflictError) as exc_stale:
-            await record_audit_verdict(
-                rt,
-                ctx=ctx_aud_b,
-                audited_changeset_id=chg_aud_id,
-                outcome="approved",
-                title="LGTM",
-                summary="Looks good",
-                evidence={"observations": ["verified"]},
-            )
-        assert exc_stale.value.code == "stale_context"
-        chg_aud_row = rt.db.fetchone(
-            "SELECT status FROM changesets WHERE changeset_id = ?", (chg_aud_id,)
-        )
-        assert chg_aud_row is not None
-        assert str(chg_aud_row["status"]) == "rejected"
-        wa_after = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_aud.work_id,))
-        assert wa_after is not None
-        assert str(wa_after["status"]) != "done"
-
-        # 5) Codex P1-4: `wait_work` settles `runs`, revokes LLM proxy, and allows re-claim
+        # 1) `wait_work` settles `runs`, revokes LLM proxy, and allows re-claim
         w_wait = create_work(
             rt,
             title="Wait work",
@@ -1813,7 +1136,6 @@ async def test_codex_pr467_review_regressions(tmp_path: pathlib.Path) -> None:
         r_wait = rt.db.fetchone("SELECT status FROM runs WHERE run_id = ?", (ctx_wait.run_id,))
         assert r_wait is not None
         assert str(r_wait["status"]) == "completed"
-        # LLM proxy token is revoked in 0ms
         with pytest.raises(UnauthorizedError):
             await rt.llm_proxy.forward(
                 bearer_token="wait-proxy-tok",
@@ -1822,7 +1144,7 @@ async def test_codex_pr467_review_regressions(tmp_path: pathlib.Path) -> None:
                 body_bytes=b'{"model":"gpt-6-luna"}',
             )
 
-        # 6) 210 blocked P1 works on paused agent never starve eligible work on active agent!
+        # 2) 210 blocked P1 works on paused agent never starve eligible work on active agent!
         with rt.db.write_tx() as tx:
             tx.execute("UPDATE work SET status = 'cancelled' WHERE status IN ('queued', 'running')")
         for idx in range(210):
@@ -1848,81 +1170,7 @@ async def test_codex_pr467_review_regressions(tmp_path: pathlib.Path) -> None:
         assert claimed is not None
         assert claimed[0].work_id == w_eligible_p2.work_id
 
-        # 7) Skeptic P1-4 + P1-3: Tier-0 checkpoint 3-way merge sync preserves concurrent edits
-        #    on the same file AND syncs `.gitignore` / `.github/**` without silent revert!
-        from sourdough.platform.git_cli import read_file_at_ref
-
-        ws_repo = rt.company_dir / "company.git"
-        shared_init = "\n".join(f"line {i}" for i in range(1, 21)) + "\n"
-        main_s0 = await resolve_ref_sha(ws_repo, "refs/heads/main")
-        await commit_direct_files_cas(
-            ws_repo,
-            rt.staging_dir,
-            branch="main",
-            expected_branch_sha=main_s0,
-            files={"work/shared.txt": shared_init},
-            commit_message="Seed work/shared.txt",
-        )
-        w_3w = create_work(
-            rt,
-            title="3-way merge checkpoint",
-            instructions="Edit line 20 then checkpoint and complete",
-            origin="founder",
-            trust_level="founder",
-            agent_id=bob.agent_id,
-        )
-        ctx_3w = await bind_running_run_ctx(
-            rt, work_id=w_3w.work_id, agent_id=bob.agent_id, agent_slug="bob"
-        )
-        # Concurrent edit on line 1 + `.gitignore` + `.github/ci.yml` lands while worker is running
-        main_s1 = await resolve_ref_sha(ws_repo, "refs/heads/main")
-        await commit_direct_files_cas(
-            ws_repo,
-            rt.staging_dir,
-            branch="main",
-            expected_branch_sha=main_s1,
-            files={
-                "work/shared.txt": "CONCURRENT LINE 1\n"
-                + "\n".join(f"line {i}" for i in range(2, 21))
-                + "\n",
-                ".gitignore": "*.tmp\n",
-                ".github/ci.yml": "on: push\n",
-            },
-            commit_message="Concurrent line 1 + dotgit metadata",
-        )
-        # Worker edits line 20 of work/shared.txt and pushes Tier-0 commit (3-way merge)
-        worker_shared = "\n".join(f"line {i}" for i in range(1, 20)) + "\nWORKER LINE 20\n"
-        (ctx_3w.work_clone_dir / "work/shared.txt").write_text(worker_shared, encoding="utf-8")
-        res_cp = await commit_and_submit_clone(
-            rt, ctx=ctx_3w, action="checkpoint", summary="Checkpoint line 20"
-        )
-        assert res_cp["status"] == "merged"
-        # Worker then adds final.txt and pushes -> concurrent edits stay intact on main!
-        (ctx_3w.work_clone_dir / "work/final.txt").write_text("done\n", encoding="utf-8")
-        res_fin = await commit_and_submit_clone(
-            rt, ctx=ctx_3w, action="complete", summary="Finish after 3-way checkpoint"
-        )
-        assert res_fin["status"] == "merged"
-        final_shared = await read_file_at_ref(ws_repo, "work/shared.txt", ref="refs/heads/main")
-        assert "CONCURRENT LINE 1" in final_shared
-        assert "WORKER LINE 20" in final_shared
-        assert await read_file_at_ref(ws_repo, ".gitignore", ref="refs/heads/main") == "*.tmp\n"
-        assert (
-            await read_file_at_ref(ws_repo, ".github/ci.yml", ref="refs/heads/main") == "on: push\n"
-        )
-
-        # 8) Skeptic P1-5 & P1-6 & P1-9: `_record_wip_conflict_tx` clears `wip_ref`; early-settled
-        #    `_finalize_run` backfills unpriced tokens + `sandbox_id` & logs `completed` status;
-        #    `_resolve_llm_secret` + `_has_any_llm_secret_row` handle absent/active/revoked rows.
-        from sourdough.company.outbound import revoke_secret, upsert_secret
-        from sourdough.company.scheduler import (
-            _finalize_run,
-            _has_any_llm_secret_row,
-            _record_wip_conflict_tx,
-            _resolve_llm_secret,
-        )
-        from sourdough.domain.types import TokenUsage, WorkerRunResult
-
+        # 3) `_resolve_llm_secret` + `_has_any_llm_secret_row` and early-settled `_finalize_run`
         assert _resolve_llm_secret(rt, "openai") is None
         assert not _has_any_llm_secret_row(rt, "openai")
         sec_oai = upsert_secret(rt, slug="openai", scope="llm_provider", plaintext="sk-test-oai-1")
@@ -1931,14 +1179,6 @@ async def test_codex_pr467_review_regressions(tmp_path: pathlib.Path) -> None:
         revoke_secret(rt, sec_oai.secret_id)
         assert _resolve_llm_secret(rt, "openai") is None
         assert _has_any_llm_secret_row(rt, "openai")
-
-        with rt.db.write_tx() as tx:
-            tx.execute(
-                "UPDATE work SET wip_ref = 'refs/wip/stale' WHERE work_id = ?", (w_wait.work_id,)
-            )
-        cleared_w = _record_wip_conflict_tx(rt, work_id=w_wait.work_id, base_sha=main_s1)
-        assert cleared_w is not None
-        assert cleared_w.wip_ref is None
 
         _finalize_run(
             rt,
@@ -1984,26 +1224,16 @@ async def test_codex_pr467_review_regressions(tmp_path: pathlib.Path) -> None:
 
 @pytest.mark.asyncio
 async def test_codex_pr467_round2_review_regressions(tmp_path: pathlib.Path) -> None:
-    """Lock PR #467 Round-2 findings: cancelled land, company WIP, trigger skip, quota, leases."""
-    from sourdough.company.mcp_tools import _handle_wait_tool
-    from sourdough.company.runtime import ActiveRunContext
+    """Lock PR #467 Round-2 findings: trigger skip, quota retry, ext__* IDs, Stream-Tee proxy."""
     from sourdough.company.triggers import create_trigger, evaluate_due_triggers
-    from sourdough.company.verification_gate import land_changeset_three_step
-    from sourdough.company.work import cancel_work_cascade
-    from sourdough.company.workspaces import attach_git_workspace
     from sourdough.domain.errors import RateLimitError
-    from sourdough.platform.git_cli import clone_standalone, init_bare_company_repo, resolve_ref_sha
 
     rt, clock = make_mbt_runtime(tmp_path / "codex_r2_co", allow_loopback=True)
     srv, base_url = _start_stub_http(
         lambda _m, _p, _b: (500, "application/json", b'{"error":"upstream_down"}')
     )
     try:
-        await init_company(
-            rt,
-            name="Round2 Co",
-            policy=CompanyPolicy(audit_required_paths=("company:audited/**",)),
-        )
+        await init_company(rt, name="Round2 Co")
         alice = create_agent(
             rt,
             slug="alice",
@@ -2011,93 +1241,9 @@ async def test_codex_pr467_round2_review_regressions(tmp_path: pathlib.Path) -> 
             mandate="Build",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("company:**", "app:**"),
         )
-        # 1) Cancelled Work MUST reject landing & remain cancelled
-        w_can = create_work(
-            rt,
-            title="Cancel before land",
-            instructions="Submit audited change then cancel",
-            origin="founder",
-            trust_level="founder",
-            agent_id=alice.agent_id,
-        )
-        ctx_can = await bind_running_run_ctx(
-            rt, work_id=w_can.work_id, agent_id=alice.agent_id, agent_slug="alice"
-        )
-        (ctx_can.work_clone_dir / "audited").mkdir(parents=True, exist_ok=True)
-        (ctx_can.work_clone_dir / "audited/x.txt").write_text("x\n", encoding="utf-8")
-        sub_can = await commit_and_submit_clone(
-            rt, ctx=ctx_can, action="complete", summary="Audited"
-        )
-        chg_can_id = str(sub_can["changeset_id"])
-        await cancel_work_cascade(rt, work_id=w_can.work_id)
-        with pytest.raises(ConflictError) as exc_term:
-            await land_changeset_three_step(rt, changeset_id=chg_can_id, close_work_done=True)
-        assert exc_term.value.code == "work_terminal"
-        chg_row = rt.db.fetchone(
-            "SELECT status FROM changesets WHERE changeset_id = ?", (chg_can_id,)
-        )
-        assert chg_row is not None
-        assert str(chg_row["status"]) == "rejected"
-        w_can_row = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_can.work_id,))
-        assert w_can_row is not None
-        assert str(w_can_row["status"]) == "cancelled"
 
-        # 2) Attached-workspace `_handle_wait_tool` persists BOTH `wip_ref` and `company_wip_ref`
-        app_bare = tmp_path / "app.git"
-        await init_bare_company_repo(app_bare, initial_files={"README.md": "app\n"})
-        await attach_git_workspace(rt, slug="app", root_path=str(app_bare), default_branch="main")
-        w_att = create_work(
-            rt,
-            title="Attached wait WIP",
-            instructions="Edit both clones then wait",
-            origin="founder",
-            trust_level="founder",
-            agent_id=alice.agent_id,
-            workspace_slug="app",
-        )
-        ctx_att = await bind_running_run_ctx(
-            rt,
-            work_id=w_att.work_id,
-            agent_id=alice.agent_id,
-            agent_slug="alice",
-            workspace_slug="app",
-        )
-        co_repo = rt.company_dir / "company.git"
-        co_head = await resolve_ref_sha(co_repo, "refs/heads/main")
-        co_clone = ctx_att.work_clone_dir.parent / "company"
-        await clone_standalone(co_repo, co_clone, commit_sha=co_head)
-        ctx_att_full = ActiveRunContext(
-            token=ctx_att.token,
-            run_id=ctx_att.run_id,
-            work_id=ctx_att.work_id,
-            agent_id=ctx_att.agent_id,
-            agent_slug=ctx_att.agent_slug,
-            workspace_id=ctx_att.workspace_id,
-            workspace_slug=ctx_att.workspace_slug,
-            mode=ctx_att.mode,
-            base_sha=ctx_att.base_sha,
-            work_clone_dir=ctx_att.work_clone_dir,
-            company_clone_dir=co_clone,
-            trace_id=ctx_att.trace_id,
-            company_base_sha=co_head,
-        )
-        rt.mcp_tokens.register(ctx_att_full)
-        (ctx_att.work_clone_dir / "app_wip.txt").write_text("app-wip\n", encoding="utf-8")
-        (co_clone / "memory/agents/alice/wip_note.md").parent.mkdir(parents=True, exist_ok=True)
-        (co_clone / "memory/agents/alice/wip_note.md").write_text("co-wip\n", encoding="utf-8")
-        wait_res = await _handle_wait_tool(
-            rt, ctx_att_full, {"wake_at": "2026-06-15T12:00:00.000000Z"}
-        )
-        assert wait_res["status"] == "waiting"
-        # Persistent work sandboxes keep local edits untouched across $0 hibernate (no WIP mirror)
-        assert (ctx_att.work_clone_dir / "app_wip.txt").read_text(encoding="utf-8") == "app-wip\n"
-        assert (co_clone / "memory/agents/alice/wip_note.md").read_text(
-            encoding="utf-8"
-        ) == "co-wip\n"
-
-        # 3) Duplicate-claim trigger advances `next_fire_at` instead of staying overdue
+        # 1) Duplicate-claim trigger advances `next_fire_at` instead of staying overdue
         trg = create_trigger(
             rt,
             agent_id=alice.agent_id,
@@ -2268,22 +1414,15 @@ async def test_codex_pr467_round2_review_regressions(tmp_path: pathlib.Path) -> 
 
 @pytest.mark.asyncio
 async def test_codex_pr467_round3_review_regressions(tmp_path: pathlib.Path) -> None:
-    """Lock PR #467 Round-3 findings: Tier-2 seq, dep wait, clean WIP clear, MCP, signals, UTC."""
-    from sourdough.company.mcp_tools import _handle_wait_tool
-    from sourdough.company.runtime import ActiveRunContext
+    """Lock PR #467 Round-3 findings: dep wait, MCP pagination, signals, canonical UTC."""
     from sourdough.platform.egress.mcp_client import (
         _filter_and_sanitize_tools,
         _list_all_tools_bounded,
     )
-    from sourdough.platform.git_cli import clone_standalone, init_bare_company_repo, resolve_ref_sha
 
     rt, _ = make_mbt_runtime(tmp_path / "codex_r3_co", allow_loopback=True)
     try:
-        await init_company(
-            rt,
-            name="Round3 Co",
-            policy=CompanyPolicy(require_owner_approval_paths=("company:gated/**",)),
-        )
+        await init_company(rt, name="Round3 Co")
         alice = create_agent(
             rt,
             slug="alice",
@@ -2291,48 +1430,9 @@ async def test_codex_pr467_round3_review_regressions(tmp_path: pathlib.Path) -> 
             mandate="Build",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("company:**", "app:**"),
         )
 
-        # 1) Tier-2 proposal approval forwards `expected_update_seq` and rejects after steering
-        w_t2 = create_work(
-            rt,
-            title="Tier-2 gated",
-            instructions="Edit gated file",
-            origin="founder",
-            trust_level="founder",
-            agent_id=alice.agent_id,
-        )
-        ctx_t2 = await bind_running_run_ctx(
-            rt, work_id=w_t2.work_id, agent_id=alice.agent_id, agent_slug="alice"
-        )
-        (ctx_t2.work_clone_dir / "gated").mkdir(parents=True, exist_ok=True)
-        (ctx_t2.work_clone_dir / "gated/spec.txt").write_text("v1\n", encoding="utf-8")
-        sub_t2 = await commit_and_submit_clone(
-            rt, ctx=ctx_t2, action="complete", summary="Gated v1"
-        )
-        assert sub_t2["status"] == "pending_proposal"
-        prop_row = rt.db.fetchone(
-            "SELECT proposal_id, payload_sha256 FROM proposals WHERE changeset_id = ?",
-            (str(sub_t2["changeset_id"]),),
-        )
-        assert prop_row is not None
-        # Founder steers work while proposal is pending -> latest_update_seq becomes 1
-        steer_work(rt, work_id=w_t2.work_id, note="Change v1 to v2 before landing")
-        resolved_prop = await resolve_proposal(
-            rt,
-            proposal_id=str(prop_row["proposal_id"]),
-            action="approve",
-            expected_payload_sha256=str(prop_row["payload_sha256"]),
-        )
-        assert resolved_prop.fulfillment_status == "failed"
-        chg_t2 = rt.db.fetchone(
-            "SELECT status FROM changesets WHERE changeset_id = ?", (str(sub_t2["changeset_id"]),)
-        )
-        assert chg_t2 is not None
-        assert str(chg_t2["status"]) == "rejected"
-
-        # 2) `wait_work` returns immediately when a waited dependency already failed/cancelled
+        # 1) `wait_work` returns immediately when a waited dependency already failed/cancelled
         w_child_fail = create_work(
             rt,
             title="Failed child",
@@ -2368,67 +1468,7 @@ async def test_codex_pr467_round3_review_regressions(tmp_path: pathlib.Path) -> 
             {"work_id": w_child_fail.work_id, "status": "failed"}
         ]
 
-        # 3) Clean `_handle_wait_tool` explicitly clears prior `wip_ref` and `company_wip_ref`
-        app_bare = tmp_path / "app_r3.git"
-        await init_bare_company_repo(app_bare, initial_files={"README.md": "app\n"})
-        await attach_git_workspace(rt, slug="app", root_path=str(app_bare), default_branch="main")
-        w_wip = create_work(
-            rt,
-            title="Clean wait clears WIP",
-            instructions="Revert edits and wait",
-            origin="founder",
-            trust_level="founder",
-            agent_id=alice.agent_id,
-            workspace_slug="app",
-        )
-        with rt.db.write_tx() as tx:
-            tx.execute(
-                """
-                UPDATE work SET wip_ref = 'refs/wip/old', company_wip_ref = 'refs/wip/old-co'
-                WHERE work_id = ?
-                """,
-                (w_wip.work_id,),
-            )
-        ctx_wip = await bind_running_run_ctx(
-            rt,
-            work_id=w_wip.work_id,
-            agent_id=alice.agent_id,
-            agent_slug="alice",
-            workspace_slug="app",
-        )
-        co_repo = rt.company_dir / "company.git"
-        co_head = await resolve_ref_sha(co_repo, "refs/heads/main")
-        co_clone = ctx_wip.work_clone_dir.parent / "company"
-        await clone_standalone(co_repo, co_clone, commit_sha=co_head)
-        ctx_wip_full = ActiveRunContext(
-            token=ctx_wip.token,
-            run_id=ctx_wip.run_id,
-            work_id=ctx_wip.work_id,
-            agent_id=ctx_wip.agent_id,
-            agent_slug=ctx_wip.agent_slug,
-            workspace_id=ctx_wip.workspace_id,
-            workspace_slug=ctx_wip.workspace_slug,
-            mode=ctx_wip.mode,
-            base_sha=ctx_wip.base_sha,
-            work_clone_dir=ctx_wip.work_clone_dir,
-            company_clone_dir=co_clone,
-            trace_id=ctx_wip.trace_id,
-            company_base_sha=co_head,
-        )
-        rt.mcp_tokens.register(ctx_wip_full)
-        # Neither clone has dirty edits -> both wip_ref and company_wip_ref MUST be cleared!
-        w_res = await _handle_wait_tool(rt, ctx_wip_full, {"wake_at": "2026-06-15T12:00:00+00:00"})
-        assert w_res["status"] == "waiting"
-        wip_row = rt.db.fetchone(
-            "SELECT wip_ref, company_wip_ref, available_at FROM work WHERE work_id = ?",
-            (w_wip.work_id,),
-        )
-        assert wip_row is not None
-        assert wip_row["wip_ref"] is None
-        assert wip_row["company_wip_ref"] is None
-        assert str(wip_row["available_at"]) == "2026-06-15T12:00:00.000000Z"
-
-        # 4) Canonicalize non-canonical ISO-8601 timestamps & preserve signal correlation after wake
+        # 2) Canonicalize non-canonical ISO-8601 timestamps & preserve signal correlation after wake
         conn_sig = create_connector(
             rt, slug="sig_conn", kind="http", base_url="https://hooks.example.com"
         )
@@ -2533,15 +1573,14 @@ async def test_codex_pr467_round3_review_regressions(tmp_path: pathlib.Path) -> 
 
 @pytest.mark.asyncio
 async def test_codex_pr467_round4_review_regressions(tmp_path: pathlib.Path) -> None:
-    """Lock PR #467 Round-4 findings: renames, Idempotency-Key, shared budget, research, etc."""
+    """Lock PR #467 Round-4 findings: Idempotency-Key, shared budget, triggers, decision stop."""
     import time
 
-    from sourdough.company.mcp_tools import _handle_decision_tool, _handle_record_finding
+    from sourdough.company.mcp_tools import _handle_decision_tool
     from sourdough.company.triggers import create_trigger, evaluate_due_triggers
     from sourdough.domain.errors import BudgetExceededError
     from sourdough.platform.egress.llm_proxy import LlmBudgetProxy, RegisteredProxyGrant
     from sourdough.platform.egress.ssrf import SsrfPolicy
-    from sourdough.platform.git_cli import clone_standalone, resolve_ref_sha
 
     rt, clock = make_mbt_runtime(tmp_path / "codex_r4_co", allow_loopback=True)
     seen_idem_headers: list[str | None] = []
@@ -2566,11 +1605,7 @@ async def test_codex_pr467_round4_review_regressions(tmp_path: pathlib.Path) -> 
     idem_port = int(idem_srv.server_address[1])
     threading.Thread(target=idem_srv.serve_forever, daemon=True).start()
     try:
-        await init_company(
-            rt,
-            name="Round4 Co",
-            policy=CompanyPolicy(audit_required_paths=("company:audited/**",)),
-        )
+        await init_company(rt, name="Round4 Co")
         alice = create_agent(
             rt,
             slug="alice",
@@ -2578,7 +1613,6 @@ async def test_codex_pr467_round4_review_regressions(tmp_path: pathlib.Path) -> 
             mandate="Build",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("company:work/**", "company:audited/**"),
         )
         bob = create_agent(
             rt,
@@ -2587,14 +1621,11 @@ async def test_codex_pr467_round4_review_regressions(tmp_path: pathlib.Path) -> 
             mandate="Review",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("company:**",),
         )
-
-        # 1) Renaming non-writable `COMPANY.md` -> `work/copied.md` MUST fail `path_not_writable`
         w_ren = create_work(
             rt,
-            title="Rename bypass attempt",
-            instructions="Rename COMPANY.md",
+            title="HTTP idempotency",
+            instructions="Post order",
             origin="founder",
             trust_level="founder",
             agent_id=alice.agent_id,
@@ -2602,13 +1633,8 @@ async def test_codex_pr467_round4_review_regressions(tmp_path: pathlib.Path) -> 
         ctx_ren = await bind_running_run_ctx(
             rt, work_id=w_ren.work_id, agent_id=alice.agent_id, agent_slug="alice"
         )
-        (ctx_ren.work_clone_dir / "work").mkdir(parents=True, exist_ok=True)
-        (ctx_ren.work_clone_dir / "COMPANY.md").rename(ctx_ren.work_clone_dir / "work/copied.md")
-        with pytest.raises(ForbiddenError) as exc_ren:
-            await commit_and_submit_clone(rt, ctx=ctx_ren, action="complete", summary="Renamed")
-        assert exc_ren.value.code == "path_not_writable"
 
-        # 2) HTTP write transmits server-authoritative `Idempotency-Key` header
+        # 1) HTTP write transmits server-authoritative `Idempotency-Key` header
         create_connector(
             rt,
             slug="idem_http",
@@ -2701,47 +1727,7 @@ async def test_codex_pr467_round4_review_regressions(tmp_path: pathlib.Path) -> 
             llm_srv.shutdown()
             llm_srv.server_close()
 
-        # 4) `isolated_research` settles to `done` and wakes dependent work after recording finding
-        w_res = create_work(
-            rt,
-            title="Research",
-            instructions="Investigate",
-            origin="founder",
-            trust_level="founder",
-            agent_id=bob.agent_id,
-            mode="isolated_research",
-        )
-        w_dep = create_work(
-            rt,
-            title="Depends on research",
-            instructions="Wait for research",
-            origin="founder",
-            trust_level="founder",
-            agent_id=bob.agent_id,
-            depends_on=(w_res.work_id,),
-        )
-        with rt.db.write_tx() as tx:
-            tx.execute("UPDATE work SET status = 'waiting' WHERE work_id = ?", (w_dep.work_id,))
-        ctx_res = await bind_running_run_ctx(
-            rt,
-            work_id=w_res.work_id,
-            agent_id=bob.agent_id,
-            agent_slug="bob",
-            mode="isolated_research",
-        )
-        await _handle_record_finding(
-            rt,
-            ctx_res,
-            {"title": "Found root cause", "summary": "Evidence attached", "evidence": {"x": 1}},
-        )
-        r_res = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_res.work_id,))
-        r_dep = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_dep.work_id,))
-        assert r_res is not None
-        assert str(r_res["status"]) == "done"
-        assert r_dep is not None
-        assert str(r_dep["status"]) == "queued"
-
-        # 5) Invalid trigger `work_template` rejected at creation; failing trigger isolated
+        # 3) Invalid trigger `work_template` rejected at creation; failing trigger isolated
         with pytest.raises(ValidationError) as exc_tpl:
             create_trigger(
                 rt,
@@ -2805,57 +1791,6 @@ async def test_codex_pr467_round4_review_regressions(tmp_path: pathlib.Path) -> 
         assert (ctx_dec.work_clone_dir / "work/wip_dec.txt").read_text(encoding="utf-8") == (
             "saved-before-stop\n"
         )
-
-        # 7) Audit changes_requested restores submitted candidate into author's `wip_ref`
-        w_aud = create_work(
-            rt,
-            title="Audited rework",
-            instructions="Submit then revise",
-            origin="founder",
-            trust_level="founder",
-            agent_id=alice.agent_id,
-        )
-        ctx_a = await bind_running_run_ctx(
-            rt, work_id=w_aud.work_id, agent_id=alice.agent_id, agent_slug="alice"
-        )
-        (ctx_a.work_clone_dir / "audited").mkdir(parents=True, exist_ok=True)
-        (ctx_a.work_clone_dir / "audited/draft.txt").write_text("draft-v1\n", encoding="utf-8")
-        sub_a = await commit_and_submit_clone(rt, ctx=ctx_a, action="complete", summary="Draft v1")
-        chg_a_id = str(sub_a["changeset_id"])
-        aud_w_row = rt.db.fetchone(
-            "SELECT work_id FROM work WHERE mode = 'audit' AND target_changeset_id = ?",
-            (chg_a_id,),
-        )
-        assert aud_w_row is not None
-        ctx_rev = await bind_running_run_ctx(
-            rt,
-            work_id=str(aud_w_row["work_id"]),
-            agent_id=bob.agent_id,
-            agent_slug="bob",
-            mode="audit",
-        )
-        await record_audit_verdict(
-            rt,
-            ctx=ctx_rev,
-            audited_changeset_id=chg_a_id,
-            outcome="changes_requested",
-            title="Fix draft",
-            summary="Needs tweak",
-            evidence={"observations": ["audited/draft.txt:1 needs revision"]},
-        )
-        rework_row = rt.db.fetchone(
-            "SELECT status, wip_ref FROM work WHERE work_id = ?", (w_aud.work_id,)
-        )
-        assert rework_row is not None
-        assert str(rework_row["status"]) == "queued"
-        assert str(rework_row["wip_ref"]) == f"refs/changesets/{chg_a_id}"
-        co_repo = rt.company_dir / "company.git"
-        co_head = await resolve_ref_sha(co_repo, "refs/heads/main")
-        restored = tmp_path / "restored_audit_draft"
-        assert not await clone_standalone(
-            co_repo, restored, commit_sha=co_head, wip_ref=str(rework_row["wip_ref"])
-        )
-        assert (restored / "audited/draft.txt").read_text(encoding="utf-8") == "draft-v1\n"
     finally:
         rt.db.close()
         idem_srv.shutdown()
@@ -2940,7 +1875,6 @@ async def test_acp_pump_drains_stderr_concurrently(
         harness="acp",
         harness_options=(),
         model="acp-v1",
-        mode="execute",
         prompt="hello",
         work_dir=tmp_path,
         company_clone_dir=None,
@@ -2971,14 +1905,11 @@ async def test_acp_pump_drains_stderr_concurrently(
 async def test_issue_468_hardening_regressions(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Lock Issue #468: MCP idempotency, connector validation, seq recheck, retire, steer."""
+    """Lock Issue #468: MCP idempotency, connector validation, natural exit, retire wake."""
     from sourdough.company.company import update_agent
     from sourdough.company.mcp_tools import _handle_ext_tool
     from sourdough.company.outbound import list_connectors
-    from sourdough.company.proposals import resolve_proposal
     from sourdough.company.runtime import row_to_agent
-    from sourdough.company.work import record_finding
-    from sourdough.platform.git_cli import clone_standalone, resolve_ref_sha
 
     rt, _ = make_mbt_runtime(tmp_path / "issue_468_co", allow_loopback=True)
     try:
@@ -2990,7 +1921,6 @@ async def test_issue_468_hardening_regressions(
             mandate="Build",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("company:**",),
             allowed_connectors=("orders_mcp",),
         )
         bob = create_agent(
@@ -3000,7 +1930,6 @@ async def test_issue_468_hardening_regressions(
             mandate="Assist",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("company:work/**",),
         )
 
         # 1) Connector validation rejects malformed nested rules before committing any row
@@ -3081,11 +2010,11 @@ async def test_issue_468_hardening_regressions(
         assert q1["external_action_id"] != q2["external_action_id"]
         assert len(upstream_calls) == 4
 
-        # 3) Zero-diff natural exit settles cleanly to `done` without expected_update_seq ceremony
+        # 3) Natural exit settles cleanly to `done`
         w_zdiff = create_work(
             rt,
             title="Zero-diff natural exit",
-            instructions="Record finding then exit cleanly",
+            instructions="Exit cleanly",
             origin="founder",
             trust_level="founder",
             agent_id=alice.agent_id,
@@ -3093,28 +2022,19 @@ async def test_issue_468_hardening_regressions(
         ctx_zdiff = await bind_running_run_ctx(
             rt, work_id=w_zdiff.work_id, agent_id=alice.agent_id, agent_slug="alice"
         )
-        record_finding(
-            rt,
-            title="Observed",
-            summary="Done",
-            evidence={"observations": ["verified"]},
-            work_id=w_zdiff.work_id,
-            run_id=ctx_zdiff.run_id,
-            agent_id=alice.agent_id,
-        )
         with rt.db.write_tx() as tx:
             w_z_row = tx.fetchone("SELECT * FROM work WHERE work_id = ?", (w_zdiff.work_id,))
             a_z_row = tx.fetchone("SELECT * FROM agents WHERE agent_id = ?", (alice.agent_id,))
             assert w_z_row is not None
             assert a_z_row is not None
-            st_z = settle_natural_exit_tx(
+            st_z = _settle_natural_exit_tx(
                 rt,
                 tx,
                 work=row_to_work(dict(w_z_row)),
                 agent=row_to_agent(dict(a_z_row)),
                 trace_id=ctx_zdiff.trace_id,
-                summary="Done",
                 now=rt.now_iso(),
+                observed_update_seq=ctx_zdiff.observed_update_seq,
             )
         assert st_z == "done"
 
@@ -3145,51 +2065,6 @@ async def test_issue_468_hardening_regressions(
         assert str(r_child["status"]) == "cancelled"
         assert r_parent is not None
         assert str(r_parent["status"]) == "queued"
-
-        # 5) Founder-steered Tier-2 proposal preserves submitted candidate in `wip_ref`
-        w_t2 = create_work(
-            rt,
-            title="Charter tweak",
-            instructions="Propose COMPANY.md update",
-            origin="founder",
-            trust_level="founder",
-            agent_id=alice.agent_id,
-        )
-        ctx_t2 = await bind_running_run_ctx(
-            rt, work_id=w_t2.work_id, agent_id=alice.agent_id, agent_slug="alice"
-        )
-        (ctx_t2.work_clone_dir / "COMPANY.md").write_text(
-            "# Revised Charter v2\n", encoding="utf-8"
-        )
-        sub_t2 = await commit_and_submit_clone(
-            rt, ctx=ctx_t2, action="complete", summary="Update charter"
-        )
-        chg_t2_id = str(sub_t2["changeset_id"])
-        prop_row = rt.db.fetchone(
-            "SELECT proposal_id, payload_sha256 FROM proposals WHERE changeset_id = ?",
-            (chg_t2_id,),
-        )
-        assert prop_row is not None
-        await resolve_proposal(
-            rt,
-            proposal_id=str(prop_row["proposal_id"]),
-            action="steer",
-            expected_payload_sha256=str(prop_row["payload_sha256"]),
-            resolution_note="Keep v2 heading, expand section 2",
-        )
-        steered_row = rt.db.fetchone(
-            "SELECT status, wip_ref FROM work WHERE work_id = ?", (w_t2.work_id,)
-        )
-        assert steered_row is not None
-        assert str(steered_row["status"]) == "queued"
-        assert str(steered_row["wip_ref"]) == f"refs/changesets/{chg_t2_id}"
-        co_repo = rt.company_dir / "company.git"
-        co_head = await resolve_ref_sha(co_repo, "refs/heads/main")
-        restored = tmp_path / "restored_steered_t2"
-        assert not await clone_standalone(
-            co_repo, restored, commit_sha=co_head, wip_ref=str(steered_row["wip_ref"])
-        )
-        assert (restored / "COMPANY.md").read_text(encoding="utf-8") == "# Revised Charter v2\n"
     finally:
         rt.db.close()
 
@@ -3270,7 +2145,6 @@ async def test_issue_468_skeptic_edge_cases(
     from sourdough.company.company import update_agent
     from sourdough.company.mcp_tools import _handle_ext_tool
     from sourdough.company.outbound import update_connector
-    from sourdough.company.proposals import settle_pending_fulfillments
 
     rt, _ = make_mbt_runtime(tmp_path / "issue_468_edge_co", allow_loopback=True)
     try:
@@ -3289,7 +2163,6 @@ async def test_issue_468_skeptic_edge_cases(
             mandate="Build",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("company:**",),
             allowed_connectors=("pay_mcp",),
         )
         bob = create_agent(
@@ -3299,7 +2172,6 @@ async def test_issue_468_skeptic_edge_cases(
             mandate="Subtask",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("company:work/**",),
         )
 
         # 1) Connector validation rejects non-ASCII auth, basic ':', bad URLs, empty HTTP reconcile
@@ -3526,39 +2398,6 @@ async def test_issue_468_skeptic_edge_cases(
         assert json.loads(str(r_aq2["depends_on_json"])) == []
         assert r_prp_unk is not None
         assert str(r_prp_unk["status"]) == "pending"
-
-        # 5) Crash recovery on interrupted approved gated_changeset preserves WIP ref
-        w_rec = create_work(
-            rt,
-            title="Interrupted charter",
-            instructions="Edit COMPANY.md",
-            origin="founder",
-            trust_level="founder",
-            agent_id=alice.agent_id,
-        )
-        ctx_rec = await bind_running_run_ctx(
-            rt, work_id=w_rec.work_id, agent_id=alice.agent_id, agent_slug="alice"
-        )
-        (ctx_rec.work_clone_dir / "COMPANY.md").write_text("# Interrupted v3\n", encoding="utf-8")
-        sub_rec = await commit_and_submit_clone(
-            rt, ctx=ctx_rec, action="complete", summary="Charter v3"
-        )
-        chg_rec_id = str(sub_rec["changeset_id"])
-        with rt.db.write_tx() as tx:
-            tx.execute(
-                """
-                UPDATE proposals SET status = 'approved', fulfillment_status = 'pending'
-                WHERE changeset_id = ?
-                """,
-                (chg_rec_id,),
-            )
-        assert await settle_pending_fulfillments(rt) == 1
-        rec_row = rt.db.fetchone(
-            "SELECT status, wip_ref FROM work WHERE work_id = ?", (w_rec.work_id,)
-        )
-        assert rec_row is not None
-        assert str(rec_row["status"]) == "queued"
-        assert str(rec_row["wip_ref"]) == f"refs/changesets/{chg_rec_id}"
     finally:
         rt.db.close()
 
@@ -3578,7 +2417,6 @@ async def test_issue_470_start_recover_resumes_retired_agent_drain(
             mandate="Build",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("company:**",),
         )
         bob = create_agent(
             rt,
@@ -3587,7 +2425,6 @@ async def test_issue_470_start_recover_resumes_retired_agent_drain(
             mandate="Legacy",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("company:work/**",),
         )
         w_b1 = create_work(
             rt,
@@ -3710,7 +2547,6 @@ async def test_issue_470_start_recover_resumes_retired_agent_drain(
             mandate="Payments",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("company:work/**",),
         )
         conn_u = create_connector(
             rt, slug="unk_probe", kind="http", base_url="https://api.example.com"
@@ -3790,7 +2626,6 @@ async def test_graceful_post_settlement_drain_and_live_mcp_discovery_cache(
             mandate="Build",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("company:work/**",),
         )
         sec = upsert_secret(rt, slug="ext_mcp_sec", scope="connector", plaintext="mcp-sec-v1")
         conn = create_connector(
@@ -3819,41 +2654,34 @@ async def test_graceful_post_settlement_drain_and_live_mcp_discovery_cache(
         mock_disc = AsyncMock(return_value=sample_disc)
         with patch("sourdough.company.outbound.discover_mcp_tools", new=mock_disc):
             # First call populates cache; second call within 60s hits cache
-            t1 = await discover_visible_mcp_tools(rt, agent_id=alice.agent_id, mode="execute")
-            t2 = await discover_visible_mcp_tools(rt, agent_id=alice.agent_id, mode="execute")
+            t1 = await discover_visible_mcp_tools(rt, agent_id=alice.agent_id)
+            t2 = await discover_visible_mcp_tools(rt, agent_id=alice.agent_id)
             assert len(t1) == 2
             assert len(t2) == 2
             assert mock_disc.await_count == 1
 
-            # Audit mode reuses connector cache while strictly filtering write tools!
-            t_aud = await discover_visible_mcp_tools(rt, agent_id=alice.agent_id, mode="audit")
-            assert [t["name"] for t in t_aud] == ["ext__ext_mcp__read_item"]
-            assert mock_disc.await_count == 1
-
             # TTL expiry (61s) refreshes cache
             clock.advance(61)
-            await discover_visible_mcp_tools(rt, agent_id=alice.agent_id, mode="execute")
+            await discover_visible_mcp_tools(rt, agent_id=alice.agent_id)
             assert mock_disc.await_count == 2
 
             # `update_connector` invalidates cache immediately
             update_connector(rt, conn.connector_id, enabled=True)
-            await discover_visible_mcp_tools(rt, agent_id=alice.agent_id, mode="execute")
+            await discover_visible_mcp_tools(rt, agent_id=alice.agent_id)
             assert mock_disc.await_count == 3
 
             # Connector secret rotation invalidates cache immediately
             upsert_secret(rt, slug="ext_mcp_sec", scope="connector", plaintext="mcp-sec-v2")
-            await discover_visible_mcp_tools(rt, agent_id=alice.agent_id, mode="execute")
+            await discover_visible_mcp_tools(rt, agent_id=alice.agent_id)
             assert mock_disc.await_count == 4
 
             # Rug-pull error is never cached and clears stale cache
             mock_disc.side_effect = McpRugPullError("ext_mcp", "a" * 64, "b" * 64)
             clock.advance(61)
-            t_rug = await discover_visible_mcp_tools(rt, agent_id=alice.agent_id, mode="execute")
+            t_rug = await discover_visible_mcp_tools(rt, agent_id=alice.agent_id)
             assert t_rug == []
             mock_disc.side_effect = None
-            t_recover = await discover_visible_mcp_tools(
-                rt, agent_id=alice.agent_id, mode="execute"
-            )
+            t_recover = await discover_visible_mcp_tools(rt, agent_id=alice.agent_id)
             assert len(t_recover) == 2
             assert mock_disc.await_count == 6
 
@@ -3878,9 +2706,7 @@ async def test_graceful_post_settlement_drain_and_live_mcp_discovery_cache(
 
             # Revoked secret blocks cached tools immediately
             revoke_secret(rt, sec.secret_id)
-            assert (
-                await discover_visible_mcp_tools(rt, agent_id=alice.agent_id, mode="execute") == []
-            )
+            assert await discover_visible_mcp_tools(rt, agent_id=alice.agent_id) == []
 
         # 2) Graceful post-settlement drain: 1 closing LLM call allowed, 2nd call rejected,
         #    active run finishes cleanly without kill; stalled run is killed after grace window.
@@ -3951,7 +2777,6 @@ async def test_graceful_post_settlement_drain_and_live_mcp_discovery_cache(
                 harness="scripted",
                 harness_options=(),
                 model="scripted-v1",
-                mode="execute",
                 prompt="clean-drain-test",
                 work_dir=tmp_path,
                 company_clone_dir=None,
@@ -4016,7 +2841,6 @@ async def test_graceful_post_settlement_drain_and_live_mcp_discovery_cache(
                 harness="scripted",
                 harness_options=(),
                 model="scripted-v1",
-                mode="execute",
                 prompt="hang-drain-test",
                 work_dir=tmp_path,
                 company_clone_dir=None,
@@ -4049,10 +2873,10 @@ async def test_graceful_post_settlement_drain_and_live_mcp_discovery_cache(
 
 
 @pytest.mark.asyncio
-async def test_work_scoped_persistent_sandbox_hibernate_resume_destroy_and_rw_audit(
+async def test_work_scoped_persistent_sandbox_hibernate_resume_and_destroy(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Verify execute work hibernates/resumes with delta prompt, destroys on done, and RW audit."""
+    """Verify git work hibernates/resumes with delta prompt, destroys on done, and reaps orphans."""
     from unittest.mock import patch
 
     from sourdough.company.scheduler import _claim_next_work_for_run, execute_claimed_run
@@ -4061,6 +2885,9 @@ async def test_work_scoped_persistent_sandbox_hibernate_resume_destroy_and_rw_au
     rt, _ = make_mbt_runtime(tmp_path / "work_sandbox_co", allow_loopback=True)
     try:
         await init_company(rt, name="Work Sandbox Co")
+        ext_repo = tmp_path / "ext_repo"
+        init_external_git_repo(ext_repo)
+        ws = await attach_workspace(rt, slug="app", kind="git", root_path=str(ext_repo))
         alice = create_agent(
             rt,
             slug="alice",
@@ -4068,16 +2895,6 @@ async def test_work_scoped_persistent_sandbox_hibernate_resume_destroy_and_rw_au
             mandate="Build",
             harness="codex",
             model="gpt-6.2-sol",
-            writable_paths=("company:work/**",),
-        )
-        bob = create_agent(
-            rt,
-            slug="bob",
-            name="Bob",
-            mandate="Review",
-            harness="codex",
-            model="gpt-6.2-sol",
-            writable_paths=(),
         )
         w = create_work(
             rt,
@@ -4086,6 +2903,7 @@ async def test_work_scoped_persistent_sandbox_hibernate_resume_destroy_and_rw_au
             origin="founder",
             trust_level="founder",
             agent_id=alice.agent_id,
+            workspace_id=ws.workspace_id,
         )
 
         observed_specs: list[WorkerRunSpec] = []
@@ -4111,43 +2929,18 @@ async def test_work_scoped_persistent_sandbox_hibernate_resume_destroy_and_rw_au
                     cost_basis="exact_proxy",
                     session_id="thread-abc-001",
                 )
-            if turn == 2:
-                # Turn 2 (resumed): scratch cache & session home survived $0 hibernate!
-                assert (spec.work_dir / "scratch_cache.txt").read_text(encoding="utf-8") == (
-                    "turn-1-state"
-                )
-                assert spec.harness_home_dir is not None
-                assert (spec.harness_home_dir / "thread.jsonl").exists()
-                with rt.db.write_tx() as tx:
-                    tx.execute(
-                        "UPDATE work SET status = 'done', completed_at = ?, updated_at = ? "
-                        "WHERE work_id = ?",
-                        (rt.now_iso(), rt.now_iso(), spec.work_id),
-                    )
-                return WorkerRunResult(
-                    exit_code=0,
-                    usage=TokenUsage(input_tokens=40, output_tokens=10),
-                    cost_micros=20,
-                    cost_basis="exact_proxy",
-                    session_id="thread-abc-001",
-                )
-            # Turn 3 (clean-room audit): fresh ephemeral RW clone isolated from author sandbox!
-            assert spec.mode == "audit"
-            assert spec.writable is True
-            assert spec.persistent_home is False
-            assert spec.resume_session_id is None
-            (spec.work_dir / ".pytest_cache_probe").write_text("ok", encoding="utf-8")
-            with rt.db.write_tx() as tx:
-                tx.execute(
-                    "UPDATE work SET status = 'done', completed_at = ?, updated_at = ? "
-                    "WHERE work_id = ?",
-                    (rt.now_iso(), rt.now_iso(), spec.work_id),
-                )
+            # Turn 2 (resumed): scratch cache & session home survived $0 hibernate!
+            assert (spec.work_dir / "scratch_cache.txt").read_text(encoding="utf-8") == (
+                "turn-1-state"
+            )
+            assert spec.harness_home_dir is not None
+            assert (spec.harness_home_dir / "thread.jsonl").exists()
             return WorkerRunResult(
                 exit_code=0,
-                usage=TokenUsage(input_tokens=20, output_tokens=5),
-                cost_micros=10,
+                usage=TokenUsage(input_tokens=40, output_tokens=10),
+                cost_micros=20,
                 cost_basis="exact_proxy",
+                session_id="thread-abc-001",
             )
 
         with patch.object(rt.worker, "run", side_effect=_fake_worker_run):
@@ -4171,25 +2964,16 @@ async def test_work_scoped_persistent_sandbox_hibernate_resume_destroy_and_rw_au
             assert observed_specs[1].resume_session_id == "thread-abc-001"
             assert "Human answered: use schema B" in observed_specs[1].prompt
             assert "Initial instructions for feature" not in observed_specs[1].prompt
-            # Terminal `done` immediately destroyed the persistent work sandbox!
-            assert not sb_dir.exists()
-
-            # Turn 3: independent `audit` gets a fresh RW clean-room clone destroyed on exit
-            w_aud = create_work(
-                rt,
-                title="Clean-room audit",
-                instructions="Run pytest on changeset",
-                origin="founder",
-                trust_level="founder",
-                agent_id=bob.agent_id,
-                mode="audit",
+            # Natural exit 0 settles `done`: harness-home purged, git repo deliverable retained!
+            assert not (sb_dir / "harness-home").exists()
+            assert (sb_dir / "repo" / "scratch_cache.txt").exists()
+            retained = rt.db.fetchone(
+                "SELECT event_type, detail_json FROM audit_log "
+                "WHERE resource_id = ? AND event_type = 'work.git_artifact_retained'",
+                (w.work_id,),
             )
-            c3 = _claim_next_work_for_run(rt)
-            assert c3 is not None
-            assert c3[0].work_id == w_aud.work_id
-            await execute_claimed_run(rt, work=c3[0], agent=c3[1], run_id=c3[2], trace_id=c3[3])
-            assert not (rt.clones_dir / c3[2]).exists()
-            assert not (rt.sandboxes_dir / w_aud.work_id).exists()
+            assert retained is not None
+            assert str(sb_dir / "repo") in str(retained["detail_json"])
 
         # Cancel cascade and `start_recover` purge persistent sandboxes cleanly
         w_cancel = create_work(
@@ -4199,6 +2983,7 @@ async def test_work_scoped_persistent_sandbox_hibernate_resume_destroy_and_rw_au
             origin="founder",
             trust_level="founder",
             agent_id=alice.agent_id,
+            workspace_id=ws.workspace_id,
         )
         cancel_sb = rt.sandboxes_dir / w_cancel.work_id
         (cancel_sb / "repo").mkdir(parents=True)
@@ -4212,28 +2997,30 @@ async def test_work_scoped_persistent_sandbox_hibernate_resume_destroy_and_rw_au
         assert rec["reaped_sandboxes"] >= 1
         assert not orphan_sb.exists()
         assert not (rt.sandboxes_dir / ".DS_Store").exists()
+        assert (sb_dir / "repo" / "scratch_cache.txt").exists()
     finally:
         rt.db.close()
 
 
 @pytest.mark.asyncio
-async def test_persistent_sandbox_syncs_main_advances_and_self_heals_sessions(
+async def test_persistent_sandbox_session_hygiene_and_active_shield(
     tmp_path: pathlib.Path,
 ) -> None:
-    """PR 2 audit regressions: P0-1 sync/rebase, P1-2 crash scrub, P1-3/P2-3 session hygiene."""
+    """Lock persistent sandbox crash scrub, session hygiene, mandate invalidation, and drain."""
     from unittest.mock import patch
 
     from sourdough.company.company import create_agent, init_company, start_recover, update_agent
     from sourdough.company.runtime import sweep_terminal_sandboxes
     from sourdough.company.scheduler import _claim_next_work_for_run, execute_claimed_run
     from sourdough.company.work import cancel_work_cascade, create_work, steer_work, wait_work
-    from sourdough.company.workspaces import get_workspace_by_slug
     from sourdough.domain.types import TokenUsage, WorkerRunResult
-    from sourdough.platform.git_cli import read_file_at_ref, resolve_ref_sha, run_git
 
     rt, _ = make_mbt_runtime(tmp_path / "sync_co", allow_loopback=True)
     try:
         await init_company(rt, name="SyncCo")
+        ext_repo = tmp_path / "sync_ext_repo"
+        init_external_git_repo(ext_repo)
+        ws = await attach_workspace(rt, slug="app", kind="git", root_path=str(ext_repo))
         alice = create_agent(
             rt,
             slug="alice",
@@ -4241,31 +3028,18 @@ async def test_persistent_sandbox_syncs_main_advances_and_self_heals_sessions(
             mandate="Build v1",
             harness="codex",
             model="gpt-6.2-sol",
-            writable_paths=("company:**",),
         )
-        company_ws = get_workspace_by_slug(rt, "company")
-        repo_path = pathlib.Path(company_ws.root_path)
         w = create_work(
             rt,
             title="Long feature",
-            instructions="Create feature.txt without clobbering concurrent commits",
+            instructions="Create feature.txt",
             origin="founder",
             trust_level="founder",
             agent_id=alice.agent_id,
+            workspace_id=ws.workspace_id,
         )
 
         observed: list[WorkerRunSpec] = []
-
-        async def _commit_concurrent_file(rel: str, content: str) -> str:
-            tmp_clone = tmp_path / f"concurrent_{rel.replace('/', '_')}_{len(observed)}"
-            await run_git(("clone", str(repo_path), str(tmp_clone)))
-            await run_git(("config", "user.name", "Concurrent"), cwd=tmp_clone)
-            await run_git(("config", "user.email", "c@sourdough.local"), cwd=tmp_clone)
-            (tmp_clone / rel).write_text(content, encoding="utf-8")
-            await run_git(("add", rel), cwd=tmp_clone)
-            await run_git(("commit", "-m", f"concurrent {rel}"), cwd=tmp_clone)
-            await run_git(("push", "origin", "main"), cwd=tmp_clone)
-            return await resolve_ref_sha(repo_path, "refs/heads/main")
 
         async def _runner(spec: WorkerRunSpec) -> WorkerRunResult:
             observed.append(spec)
@@ -4299,8 +3073,7 @@ async def test_persistent_sandbox_syncs_main_advances_and_self_heals_sessions(
                     session_id="good-sid-1",
                 )
             if turn == 3:
-                # Turn 3 (after crash scrub): local feature.txt preserved in persistent sandbox,
-                # auth.json scrubbed, origin set to sourdough.local; fail to verify session clear
+                # Turn 3 (after crash scrub): local feature.txt preserved, auth.json scrubbed!
                 assert (spec.work_dir / "feature.txt").read_text(encoding="utf-8") == "v1-local"
                 assert spec.harness_home_dir is not None
                 assert not (spec.harness_home_dir / "auth.json").exists()
@@ -4312,20 +3085,8 @@ async def test_persistent_sandbox_syncs_main_advances_and_self_heals_sessions(
                     session_id="good-sid-1",
                 )
             if turn == 4:
-                # Turn 4 (failed resume cleared session): full prompt delivered, pushes merged-v3,
-                # sandbox stays shielded while active, natural exit 0 settles & destroys sandbox!
+                # Turn 4 (failed resume cleared session): sandbox shielded while active; exit 0 done
                 assert spec.resume_session_id is None
-                (spec.work_dir / "feature.txt").write_text("merged-v3", encoding="utf-8")
-                ctx = rt.mcp_tokens.get_by_run(spec.run_id)
-                assert ctx is not None
-                await commit_and_submit_clone(
-                    rt,
-                    ctx=ctx,
-                    workspace_slug="company",
-                    action="complete",
-                    summary="Land merged-v3 without reverting other.txt",
-                )
-                # P1-A: sandbox stays alive during active run even if sweep runs!
                 assert spec.work_dir.exists()
                 assert await sweep_terminal_sandboxes(rt) == 0
                 assert spec.work_dir.exists()
@@ -4339,7 +3100,6 @@ async def test_persistent_sandbox_syncs_main_advances_and_self_heals_sessions(
             raise AssertionError(f"Unexpected turn {turn}")
 
         with patch.object(rt.worker, "run", side_effect=_runner):
-            # Turn 1: fails -> session_id NOT persisted
             c1 = _claim_next_work_for_run(rt)
             assert c1 is not None
             await execute_claimed_run(rt, work=c1[0], agent=c1[1], run_id=c1[2], trace_id=c1[3])
@@ -4349,18 +3109,14 @@ async def test_persistent_sandbox_syncs_main_advances_and_self_heals_sessions(
             assert w_after_t1 is not None
             assert w_after_t1["harness_session_id"] is None
 
-            # Turn 2: fresh full prompt -> waits & persists good-sid-1
             c2 = _claim_next_work_for_run(rt)
             assert c2 is not None
             await execute_claimed_run(rt, work=c2[0], agent=c2[1], run_id=c2[2], trace_id=c2[3])
             assert observed[1].resume_session_id is None
 
-            # Simulate crash recovery scrubbing lingering auth.json + disjoint main advance!
             await start_recover(rt)
-            await _commit_concurrent_file("other.txt", "concurrent")
             steer_work(rt, work_id=w.work_id, note="Proceed with turn 3")
 
-            # Turn 3: resumes good-sid-1 with synced other.txt, then crashes -> clears session!
             c3 = _claim_next_work_for_run(rt)
             assert c3 is not None
             await execute_claimed_run(rt, work=c3[0], agent=c3[1], run_id=c3[2], trace_id=c3[3])
@@ -4371,19 +3127,16 @@ async def test_persistent_sandbox_syncs_main_advances_and_self_heals_sessions(
             assert w_after_t3 is not None
             assert w_after_t3["harness_session_id"] is None
 
-            # Turn 4: pushes merged-v3 and exits cleanly -> settles done & destroys sandbox!
             c4 = _claim_next_work_for_run(rt)
             assert c4 is not None
             await execute_claimed_run(rt, work=c4[0], agent=c4[1], run_id=c4[2], trace_id=c4[3])
 
-        # Both concurrent other.txt AND merged-v3 feature.txt are intact on main (zero revert!)
-        assert await read_file_at_ref(repo_path, "other.txt", ref="refs/heads/main") == "concurrent"
-        assert (
-            await read_file_at_ref(repo_path, "feature.txt", ref="refs/heads/main") == "merged-v3"
-        )
-        assert not (rt.sandboxes_dir / w.work_id).exists()
+        assert not (rt.sandboxes_dir / w.work_id / "harness-home").exists()
+        assert (rt.sandboxes_dir / w.work_id / "repo" / "feature.txt").read_text(
+            encoding="utf-8"
+        ) == "v1-local"
 
-        # P2-3: updating agent mandate clears harness_session_id on active works
+        # Updating agent mandate clears harness_session_id on active works
         w2 = create_work(
             rt,
             title="Mandate test",
@@ -4391,6 +3144,7 @@ async def test_persistent_sandbox_syncs_main_advances_and_self_heals_sessions(
             origin="founder",
             trust_level="founder",
             agent_id=alice.agent_id,
+            workspace_id=ws.workspace_id,
         )
         with rt.db.write_tx() as tx:
             tx.execute(
@@ -4411,48 +3165,23 @@ async def test_persistent_sandbox_syncs_main_advances_and_self_heals_sessions(
         assert w2_row["harness_session_id"] is None
         assert w2_row["harness_session_agent_id"] is None
 
-        # Codex Review regressions:
-        # 1) Active run blocks redispatch while draining; 2) mid-run mandate change blocks save;
-        # 3) Tier-0 checkpoint overlap refuses base advancement and cleanly re-queues for rebase!
+        # Active run blocks redispatch while draining; mid-run mandate change blocks session save
         async def _review_runner(spec: WorkerRunSpec) -> WorkerRunResult:
-            if spec.work_id == w2.work_id:
-                # 1) While draining after wait_work + steer, _claim_next_work_for_run skips w2!
-                wait_work(
-                    rt,
-                    work_id=spec.work_id,
-                    run_id=spec.run_id,
-                    wake_at="2026-06-15T12:00:00.000000Z",
-                )
-                steer_work(rt, work_id=spec.work_id, note="Early wake during drain")
-                assert _claim_next_work_for_run(rt) is None
-                # 2) Founder updates mandate mid-run -> session_id MUST NOT be saved on finalize!
-                update_agent(rt, alice.agent_id, mandate="Build v3 (mid-run mandate change)")
-                return WorkerRunResult(
-                    exit_code=0,
-                    usage=TokenUsage(input_tokens=10, output_tokens=2),
-                    cost_micros=5,
-                    cost_basis="exact_proxy",
-                    session_id="stale-mandate-sid",
-                )
-            # 3) Tier-0 push lands cleanly alongside concurrent main commit; natural exit 0 finishes
-            (spec.work_dir / "cp.txt").write_text("cp-v1", encoding="utf-8")
-            await _commit_concurrent_file("unrelated_main.txt", "keep-me")
-            ctx = rt.mcp_tokens.get_by_run(spec.run_id)
-            assert ctx is not None
-            res_cp = await commit_and_submit_clone(
+            wait_work(
                 rt,
-                ctx=ctx,
-                workspace_slug="company",
-                action="checkpoint",
-                summary="Checkpoint alongside unrelated main commit",
+                work_id=spec.work_id,
+                run_id=spec.run_id,
+                wake_at="2026-06-15T12:00:00.000000Z",
             )
-            assert res_cp["status"] == "merged"
-            assert res_cp["work_status"] == "running"
+            steer_work(rt, work_id=spec.work_id, note="Early wake during drain")
+            assert _claim_next_work_for_run(rt) is None
+            update_agent(rt, alice.agent_id, mandate="Build v3 (mid-run mandate change)")
             return WorkerRunResult(
                 exit_code=0,
                 usage=TokenUsage(input_tokens=10, output_tokens=2),
                 cost_micros=5,
                 cost_basis="exact_proxy",
+                session_id="stale-mandate-sid",
             )
 
         with patch.object(rt.worker, "run", side_effect=_review_runner):
@@ -4465,153 +3194,22 @@ async def test_persistent_sandbox_syncs_main_advances_and_self_heals_sessions(
             )
             assert w2_post is not None
             assert w2_post["harness_session_id"] is None
-
-            # Now drain w2 by marking it cancelled so w3 can be claimed cleanly
             await cancel_work_cascade(rt, work_id=w2.work_id, reason="done testing")
-            w3 = create_work(
-                rt,
-                title="Checkpoint overlap test",
-                instructions="Checkpoint then continue",
-                origin="founder",
-                trust_level="founder",
-                agent_id=alice.agent_id,
-            )
-            c_cp = _claim_next_work_for_run(rt)
-            assert c_cp is not None
-            assert c_cp[0].work_id == w3.work_id
-            await execute_claimed_run(
-                rt, work=c_cp[0], agent=c_cp[1], run_id=c_cp[2], trace_id=c_cp[3]
-            )
-            assert (
-                await read_file_at_ref(repo_path, "unrelated_main.txt", ref="refs/heads/main")
-                == "keep-me"
-            )
-            assert await read_file_at_ref(repo_path, "cp.txt", ref="refs/heads/main") == "cp-v1"
     finally:
         rt.db.close()
 
 
 @pytest.mark.asyncio
-async def test_worker_git_smart_http_security_edge_cases(tmp_path: pathlib.Path) -> None:
-    """Lock PR 3 Worker Plane Git Smart-HTTP security boundaries against hostile pack inputs."""
-    import base64
-    import gzip
-
-    from sourdough.platform.git_http import (
-        ZERO_SHA,
-        assert_safe_intra_repo_symlink,
-        decompress_git_body,
-        extract_git_auth_token,
-        parse_receive_pack_commands,
-        pkt_line,
-        stage_receive_pack_push,
-        validate_pushed_tree_boundaries,
-    )
-
-    # 1) Auth header parsing: Bearer + Basic accepted; missing/malformed rejected
-    assert extract_git_auth_token("Bearer tok-123") == "tok-123"
-    b64 = base64.b64encode(b"x-token:tok-456").decode("ascii")
-    assert extract_git_auth_token(f"Basic {b64}") == "tok-456"
-    for bad_hdr in (None, "", "Digest abc", "Basic !!!not-b64!!!"):
-        with pytest.raises(UnauthorizedError):
-            extract_git_auth_token(bad_hdr)
-
-    # 2) Gzip bomb decompression strictly bounded by max_bytes
-    bomb = gzip.compress(b"A" * 4096)
-    assert len(decompress_git_body(bomb, "gzip", max_bytes=4096)) == 4096
-    with pytest.raises(ValidationError) as exc_gz:
-        decompress_git_body(bomb, "gzip", max_bytes=1024)
-    assert exc_gz.value.code == "git_payload_too_large"
-    with pytest.raises(ValidationError) as exc_enc:
-        decompress_git_body(b"hi", "br", max_bytes=1024)
-    assert exc_enc.value.code == "unsupported_encoding"
-
-    # 3) Symlink boundary: relative intra-repo OK; non-UTF8, NUL, absolute, escaping, .git rejected
-    assert_safe_intra_repo_symlink("a/b/link.txt", b"../sibling.txt")
-    for rel, tgt in (
-        ("a/link", b"\xff\xfe"),
-        ("a/link", b"ok\x00bad"),
-        ("a/link", b"/etc/passwd"),
-        ("a/link", b"../../outside"),
-        ("a/link", b"../.git/hooks/pre-commit"),
-    ):
-        with pytest.raises(ForbiddenError) as exc_sym:
-            assert_safe_intra_repo_symlink(rel, tgt)
-        assert exc_sym.value.code == "symlink_rejected"
-
-    # 4) Receive-pack command guards: ref delete, non-heads ref, multi-ref, stale base rejected
-    sha_a = "a" * 40
-    sha_b = "b" * 40
-    del_body = pkt_line(f"{sha_a} {ZERO_SHA} refs/heads/main\n".encode()) + b"0000"
-    cmds, _ = parse_receive_pack_commands(del_body)
-    assert cmds == [(sha_a, ZERO_SHA, "refs/heads/main")]
-    with pytest.raises(ForbiddenError) as exc_del:
-        await stage_receive_pack_push(
-            tmp_path, tmp_path / "st", default_branch="main", pinned_main_sha=sha_a, body=del_body
-        )
-    assert exc_del.value.code == "ref_delete_forbidden"
-
-    tag_body = pkt_line(f"{ZERO_SHA} {sha_b} refs/tags/v1\n".encode()) + b"0000"
-    with pytest.raises(ForbiddenError) as exc_tag:
-        await stage_receive_pack_push(
-            tmp_path, tmp_path / "st", default_branch="main", pinned_main_sha=sha_a, body=tag_body
-        )
-    assert exc_tag.value.code == "invalid_push_ref"
-
-    multi_body = (
-        pkt_line(f"{sha_a} {sha_b} refs/heads/main\n".encode())
-        + pkt_line(f"{ZERO_SHA} {sha_b} refs/heads/dev\n".encode())
-        + b"0000"
-    )
-    with pytest.raises(ValidationError) as exc_multi:
-        await stage_receive_pack_push(
-            tmp_path, tmp_path / "st", default_branch="main", pinned_main_sha=sha_a, body=multi_body
-        )
-    assert exc_multi.value.code == "single_ref_push_only"
-
-    stale_body = pkt_line(f"{sha_b} {sha_a} refs/heads/main\n".encode()) + b"0000"
-    with pytest.raises(ConflictError) as exc_stale:
-        await stage_receive_pack_push(
-            tmp_path, tmp_path / "st", default_branch="main", pinned_main_sha=sha_a, body=stale_body
-        )
-    assert exc_stale.value.code == "stale_branch_base"
-
-    # 5) Tree boundary validation rejects submodule (160000) and .gitmodules entries immediately
-    scrubber = SecretScrubber()
-    with pytest.raises(ForbiddenError) as exc_sub:
-        await validate_pushed_tree_boundaries(
-            tmp_path,
-            excluded_base_sha=sha_a,
-            new_sha=sha_b,
-            entries=(("vendor/sub", "160000", sha_b, "A"),),
-            scrubber=scrubber,
-        )
-    assert exc_sub.value.code == "submodule_rejected"
-    with pytest.raises(ForbiddenError) as exc_gm:
-        await validate_pushed_tree_boundaries(
-            tmp_path,
-            excluded_base_sha=sha_a,
-            new_sha=sha_b,
-            entries=((".gitmodules", "100644", sha_b, "A"),),
-            scrubber=scrubber,
-        )
-    assert exc_gm.value.code == "git_metadata_forbidden"
-
-
-@pytest.mark.asyncio
-async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case(
+async def test_mid_run_steer_sync_and_worker_plane_pause_auth(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Lock P0-4, P1-1, P1-2, P1-4, P1-5, P2-5 security fixes in worker_app & verification_gate."""
+    """Lock mid-run founder steer requeue, state refresh sync, and Worker Plane 0ms pause auth."""
     from sourdough.api.worker_app import create_worker_app
-    from sourdough.company.company import pause_company
     from sourdough.company.mcp_tools import handle_mcp_jsonrpc
-    from sourdough.company.verification_gate import settle_natural_exit_tx
-    from sourdough.domain.ids import new_id
 
     rt, _ = make_mbt_runtime(tmp_path)
     try:
-        co = await init_company(rt, name="PR3 Audit Co")
+        await init_company(rt, name="Steer & Pause Co")
         ops = create_agent(
             rt,
             slug="ops",
@@ -4619,20 +3217,7 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
             mandate="Operate",
             harness="scripted",
             model="scripted-v1",
-            writable_paths=("company:**",),
         )
-        create_agent(
-            rt,
-            slug="aud",
-            name="Auditor",
-            mandate="Audit",
-            harness="scripted",
-            model="scripted-v1",
-            allowed_connectors=("ext_crm",),
-        )
-
-        # 1) P1-1: Mid-run founder steer blocks git push until sourdough_company_state refresh,
-        #    and causes natural exit 0 to requeue `queued` (NOT `done`)!
         w_steer = create_work(
             rt,
             title="Steered mid-run",
@@ -4645,13 +3230,8 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
             rt, work_id=w_steer.work_id, agent_id=ops.agent_id, agent_slug="ops"
         )
         steer_work(rt, work_id=w_steer.work_id, note="Change approach now")
-        (ctx_st.work_clone_dir / "docs").mkdir(parents=True, exist_ok=True)
-        (ctx_st.work_clone_dir / "docs" / "plan.md").write_text("v1\n", encoding="utf-8")
-        with pytest.raises(ConflictError) as exc_stale:
-            await commit_and_submit_clone(rt, ctx=ctx_st, action="complete")
-        assert exc_stale.value.code == "stale_context"
 
-        # Calling sourdough_company_state syncs ctx.observed_update_seq -> push now succeeds!
+        # Calling sourdough_company_state syncs ctx.observed_update_seq!
         st_resp = await handle_mcp_jsonrpc(
             rt,
             bearer_token=ctx_st.token,
@@ -4667,310 +3247,774 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
         live_ctx = rt.mcp_tokens.get_by_run(ctx_st.run_id)
         assert live_ctx is not None
         assert live_ctx.observed_update_seq > ctx_st.observed_update_seq
-        sub_after_sync = await commit_and_submit_clone(rt, ctx=live_ctx, action="complete")
-        assert sub_after_sync["status"] == "merged"
 
         # A second steer right before natural exit requeues work instead of closing done!
         steer_work(rt, work_id=w_steer.work_id, note="One more tweak before finishing")
         with rt.db.write_tx() as tx:
             tx.execute("UPDATE runs SET status = 'completed' WHERE run_id = ?", (live_ctx.run_id,))
-            status_requeue = settle_natural_exit_tx(
+            status_requeue = _settle_natural_exit_tx(
                 rt,
                 tx,
                 work=w_steer,
                 agent=ops,
                 trace_id="b" * 32,
-                summary="finished before steer",
                 now=rt.now_iso(),
                 observed_update_seq=live_ctx.observed_update_seq,
             )
         assert status_requeue == "queued"
 
-        # 2) Round-3 P1-1 & P1-2:
-        # - `.sourdough` exact path is protected across all workspaces & `.sourdough` symlink denied
-        from sourdough.platform.git_cli import resolve_ref_sha, run_git
-        from sourdough.platform.git_http import validate_pushed_tree_boundaries
-
-        assert is_protected_path("app", ".sourdough", co.policy) is True
-        assert is_protected_path("company", ".sourdough", co.policy) is True
-        app_repo = tmp_path / "app_sourdough_sym"
-        init_attached_git_repo(app_repo)
-        ws_app = await attach_git_workspace(rt, slug="app", root_path=str(app_repo))
-        ops_app = create_agent(
-            rt,
-            slug="ops_app",
-            name="OpsApp",
-            mandate="Code",
-            harness="scripted",
-            model="scripted-v1",
-            writable_paths=("app:**",),
-        )
-        w_sd = create_work(
-            rt,
-            title="Attempt .sourdough symlink",
-            instructions="Try shadowing .sourdough",
-            origin="founder",
-            trust_level="founder",
-            agent_id=ops_app.agent_id,
-            workspace_id=ws_app.workspace_id,
-        )
-        ctx_sd = await bind_running_run_ctx(
-            rt,
-            work_id=w_sd.work_id,
-            agent_id=ops_app.agent_id,
-            agent_slug="ops_app",
-            workspace_slug="app",
-        )
-        (ctx_sd.work_clone_dir / "src").mkdir(exist_ok=True)
-        (ctx_sd.work_clone_dir / "src" / ".keep").write_text("ok\n", encoding="utf-8")
-        (ctx_sd.work_clone_dir / ".sourdough").symlink_to("src")
-        with pytest.raises(ForbiddenError) as exc_sd_sym:
-            await validate_pushed_tree_boundaries(
-                ctx_sd.work_clone_dir / ".git",
-                excluded_base_sha=ctx_sd.base_sha,
-                new_sha=(
-                    await run_git(("-C", str(ctx_sd.work_clone_dir), "add", "-A"))
-                    and await run_git(
-                        ("-C", str(ctx_sd.work_clone_dir), "commit", "-m", "shadow .sourdough")
-                    )
-                    and (await run_git(("-C", str(ctx_sd.work_clone_dir), "rev-parse", "HEAD")))[
-                        1
-                    ].strip()
-                ),
-                entries=((".sourdough", "120000", ctx_sd.base_sha, "A"),),
-                scrubber=rt.scrubber,
-                forbid_symlink_prefixes=(".sourdough/",),
-            )
-        assert exc_sd_sym.value.code == "symlink_rejected"
-        co_ws = get_workspace_by_slug(rt, "company")
-        co_head = await resolve_ref_sha(pathlib.Path(co_ws.root_path), "refs/heads/main")
-
-        # - Codex PR #478 P1/P2 regressions:
-        #   1) Tier-0 Phase B->C crash recovery converges changeset='merged' WITHOUT closing work!
-        from sourdough.company.verification_gate import converge_merging_changesets
-
-        w_t0c = create_work(
-            rt,
-            title="Tier-0 crash recovery preserves continuation",
-            instructions="Push Tier-0 then simulate Phase B->C crash",
-            origin="founder",
-            trust_level="founder",
-            agent_id=ops.agent_id,
-        )
-        ctx_t0c = await bind_running_run_ctx(
-            rt, work_id=w_t0c.work_id, agent_id=ops.agent_id, agent_slug="ops"
-        )
-        (ctx_t0c.work_clone_dir / "docs").mkdir(exist_ok=True)
-        (ctx_t0c.work_clone_dir / "docs" / "t0_crash.md").write_text("ok\n", encoding="utf-8")
-        sub_t0c = await commit_and_submit_clone(rt, ctx=ctx_t0c, action="complete")
-        assert sub_t0c["status"] == "merged"
-        chg_t0c_id = str(sub_t0c["changeset_id"])
-        msha_t0c = str(sub_t0c["merge_sha"])
-        # Extract Sourdough-Merge-Id trailer from Git and rewind SQLite row to status='merging'
-        _, commit_msg_out, _ = await run_git(
-            ("-C", co_ws.root_path, "show", "-s", "--format=%B", msha_t0c)
-        )
-        mrg_id_line = next(
-            ln for ln in commit_msg_out.splitlines() if ln.startswith("Sourdough-Merge-Id: ")
-        )
-        mrg_id_val = mrg_id_line.split(": ", 1)[1].strip()
-        with rt.db.write_tx() as tx:
-            tx.execute(
-                "UPDATE changesets SET status = 'merging', merge_sha = NULL, "
-                "pending_merge_id = ? WHERE changeset_id = ?",
-                (mrg_id_val, chg_t0c_id),
-            )
-        assert await converge_merging_changesets(rt) == 1
-        chg_t0c_row = rt.db.fetchone(
-            "SELECT status, merge_sha FROM changesets WHERE changeset_id = ?", (chg_t0c_id,)
-        )
-        w_t0c_row = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_t0c.work_id,))
-        assert chg_t0c_row is not None
-        assert str(chg_t0c_row["status"]) == "merged"
-        assert str(chg_t0c_row["merge_sha"]) == msha_t0c
-        assert w_t0c_row is not None
-        assert str(w_t0c_row["status"]) == "running"
-
-        #   2) Pre-upgrade receipt with legacy `expected_update_seq` still rejects stale steer!
-        w_leg = create_work(
-            rt,
-            title="Legacy receipt freshness",
-            instructions="Check expected_update_seq fallback",
-            origin="founder",
-            trust_level="founder",
-            agent_id=ops.agent_id,
-        )
-        ctx_leg = await bind_running_run_ctx(
-            rt, work_id=w_leg.work_id, agent_id=ops.agent_id, agent_slug="ops"
-        )
-        leg_chg_id = new_id("changeset")
-        with rt.db.write_tx() as tx:
-            tx.execute(
-                """
-                INSERT INTO changesets (
-                    changeset_id, work_id, run_id, workspace_id, agent_id, base_sha,
-                    checked_sha, status, check_receipt_json, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_audit', ?, ?, ?)
-                """,
-                (
-                    leg_chg_id,
-                    w_leg.work_id,
-                    ctx_leg.run_id,
-                    co_ws.workspace_id,
-                    ops.agent_id,
-                    co_head,
-                    co_head,
-                    json.dumps({"expected_update_seq": 0, "changed_paths": ["docs/x.md"]}),
-                    rt.now_iso(),
-                    rt.now_iso(),
-                ),
-            )
-        steer_work(rt, work_id=w_leg.work_id, note="Steered after pre-upgrade receipt")
-        with pytest.raises(ConflictError) as exc_leg:
-            await land_changeset_three_step(rt, changeset_id=leg_chg_id)
-        assert exc_leg.value.code == "stale_context"
-
-        #   3) Pre-upgrade persistent sandbox (no `origin`, detached HEAD) migrates via O_NOFOLLOW
-        #      preserving local uncommitted edits so `git push origin main` works cleanly!
-        from sourdough.company.scheduler import _ensure_reused_clone_git_remote
-        from sourdough.platform.git_cli import clone_standalone
-        from sourdough.platform.git_push_guard import run_git_rpc
-
-        pre_clone = tmp_path / "pre_upgrade_clone"
-        await clone_standalone(
-            pathlib.Path(co_ws.root_path),
-            pre_clone,
-            commit_sha=co_head,
-            remote_url=None,
-            checkout_branch=False,
-        )
-        (pre_clone / "local_draft.txt").write_text("keep-me\n", encoding="utf-8")
-        assert _ensure_reused_clone_git_remote(
-            pre_clone,
-            remote_url="http://sourdough.local/git/company.git",
-            default_branch="main",
-            base_sha=co_head,
-        )
-        assert (pre_clone / "local_draft.txt").read_text(encoding="utf-8") == "keep-me\n"
-        _, rem_out, _ = await run_git(("-C", str(pre_clone), "remote", "get-url", "origin"))
-        assert rem_out.strip() == "http://sourdough.local/git/company.git"
-        _, br_out, _ = await run_git(("-C", str(pre_clone), "symbolic-ref", "--short", "HEAD"))
-        assert br_out.strip() == "main"
-
-        #   3b) Hostile FIFO at `.git/config` is rejected immediately without blocking!
-        import os
-
-        fifo_clone = tmp_path / "fifo_clone"
-        (fifo_clone / ".git").mkdir(parents=True)
-        os.mkfifo(fifo_clone / ".git" / "config")
-        assert (
-            _ensure_reused_clone_git_remote(
-                fifo_clone,
-                remote_url="http://sourdough.local/git/company.git",
-                default_branch="main",
-                base_sha=co_head,
-            )
-            is False
-        )
-
-        #   4) Bounded `run_git_rpc` stdout cap drains & kills buffered multi-MiB output cleanly;
-        #      Worker Plane Git read rate & concurrency limits return 429 cleanly!
-        big_file = tmp_path / "big_blob.bin"
-        big_file.write_bytes(b"Z" * (1_500_000))
-        _, big_blob_sha, _ = await run_git(
-            ("-C", str(pre_clone), "hash-object", "-w", str(big_file))
-        )
-        with pytest.raises(ValidationError) as exc_big_out:
-            await run_git_rpc(
-                ("-C", str(pre_clone), "cat-file", "-p", big_blob_sha.strip()),
-                max_stdout_bytes=16,
-            )
-        assert exc_big_out.value.code == "git_response_too_large"
-
-        limited_app = create_worker_app(rt, max_git_reads_per_run=2, max_git_per_run=1)
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=limited_app), base_url="http://127.0.0.1"
-        ) as lim_client:
-            lim_hdr = {"Authorization": f"Bearer {ctx_leg.token}"}
-            for _ in range(2):
-                r_ok = await lim_client.get(
-                    "/git/company.git/info/refs?service=git-upload-pack", headers=lim_hdr
-                )
-                assert r_ok.status_code == 200
-            r_429 = await lim_client.get(
-                "/git/company.git/info/refs?service=git-upload-pack", headers=lim_hdr
-            )
-            assert r_429.status_code == 429
-            assert "git_read_limit_exceeded" in r_429.text
-
-        # 4) P1-2 & P1-4: Auth/pause checked BEFORE body read; write DoS cap enforced pre-body!
-        worker_app = create_worker_app(rt, max_git_writes_per_run=2)
+        # Worker Plane rejects unauthenticated /mcp (401) and 0ms-revokes tokens on pause!
+        worker_app = create_worker_app(rt)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=worker_app), base_url="http://127.0.0.1"
         ) as wclient:
             r_unauth = await wclient.post(
-                "/git/company.git/git-receive-pack",
-                headers={"Content-Length": str(10**12)},
-                content=b"bad",
+                "/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
             )
             assert r_unauth.status_code == 401
 
-            # Burn max_git_writes_per_run=2 with malformed `0004` flood + bad gzip (charged
-            # BEFORE body buffering & decompression so flood payloads cannot bypass write limit!)
-            from sourdough.platform.git_http import parse_receive_pack_commands
-
-            with pytest.raises(ValidationError) as exc_flood:
-                parse_receive_pack_commands(b"0004" * 1000)
-            assert exc_flood.value.code == "invalid_git_command"
-            w_cap = create_work(
-                rt,
-                title="Write DoS cap test",
-                instructions="Spam bad packs",
-                origin="founder",
-                trust_level="founder",
-                agent_id=ops.agent_id,
-            )
-            ctx_cap = await bind_running_run_ctx(
-                rt, work_id=w_cap.work_id, agent_id=ops.agent_id, agent_slug="ops"
-            )
-            hdr = {"Authorization": f"Bearer {ctx_cap.token}"}
-            r_bad1 = await wclient.post(
-                "/git/company.git/git-receive-pack", headers=hdr, content=b"0004" * 100
-            )
-            assert r_bad1.status_code == 200
-            assert "invalid_git_command" in r_bad1.text
-            # Bad gzip body ALSO charges write limit BEFORE decompression!
-            r_bad2 = await wclient.post(
-                "/git/company.git/git-receive-pack",
-                headers={**hdr, "Content-Encoding": "gzip"},
-                content=b"not-valid-gzip",
-            )
-            assert r_bad2.status_code == 422
-            assert "invalid_gzip" in r_bad2.text
-            # 3rd request is rejected 429 BEFORE body buffering or gzip decoding!
-            r_third = await wclient.post(
-                "/git/company.git/git-receive-pack",
-                headers={**hdr, "Content-Encoding": "gzip", "Content-Length": str(10**12)},
-                content=b"0004" * 100,
-            )
-            assert r_third.status_code == 429
-            assert "git_write_limit_exceeded" in r_third.text
-
-            # Pause company revokes all active tokens at 0ms -> 401 BEFORE body read (not 413)!
             await pause_company(rt, reason="Stop now")
             r_paused = await wclient.post(
-                "/git/company.git/git-receive-pack",
-                headers={**hdr, "Content-Length": str(10**12)},
-                content=b"bad",
+                "/mcp",
+                headers={"Authorization": f"Bearer {live_ctx.token}"},
+                json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
             )
             assert r_paused.status_code == 401
-            # Even if a token were present while paused, assert_company_active runs pre-body -> 409!
-            rt.mcp_tokens.register(ctx_cap)
-            r_paused_active_tok = await wclient.post(
-                "/git/company.git/git-receive-pack",
-                headers={**hdr, "Content-Length": str(10**12)},
-                content=b"bad",
+    finally:
+        rt.db.close()
+
+
+@pytest.mark.asyncio
+async def test_charter_containment_nofollow_precheck_and_fulfillment_recovery(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Lock physical charter containment, nofollow prechecks, workspace bounds, and recovery."""
+    import hashlib
+    import stat
+    import sys
+
+    from sourdough.company.proposals import settle_pending_fulfillments
+    from sourdough.company.scheduler import _build_run_prompt, _prepare_work_sandbox
+    from sourdough.company.triggers import create_trigger, evaluate_due_triggers
+    from sourdough.company.workspaces import read_workspace_file, write_protected_file
+    from sourdough.platform.git_cli import clone_work_repo
+    from sourdough.platform.host_files import assert_safe_sandbox_path, copy_tree_nofollow
+
+    rt, clock = make_mbt_runtime(tmp_path / "containment_co")
+    try:
+        await init_company(rt, name="Containment Co", charter_md="# Sovereign Rules\n")
+        alice = create_agent(
+            rt,
+            slug="alice",
+            name="Alice",
+            mandate="Build safely",
+            harness="codex",
+            model="gpt-6-luna",
+        )
+
+        # 1) Fresh state.db has zero deleted legacy columns on work
+        cols = {str(r["name"]) for r in rt.db.fetchall("PRAGMA table_info(work)")}
+        for deleted_col in ("capabilities_json", "sandbox_base_sha", "sandbox_company_base_sha"):
+            assert deleted_col not in cols
+
+        # 2) charter/ uses 0700/0600 permissions, supports canonical `charter/...` paths,
+        #    and appears read-only in non-scripted worker prompts
+        assert stat.S_IMODE(rt.charter_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE((rt.charter_dir / "COMPANY.md").stat().st_mode) == 0o600
+        assert await read_workspace_file(rt, "company", "charter/COMPANY.md") == (
+            "# Sovereign Rules\n"
+        )
+        await write_protected_file(
+            rt,
+            workspace_slug="company",
+            rel_path="charter/COMPANY.md",
+            content="# Sovereign Rules v2\n",
+        )
+        w_prompt = create_work(
+            rt,
+            title="Check charter",
+            instructions="Obey charter",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        prompt_text = _build_run_prompt(work=w_prompt, agent=alice, charter_dir=rt.charter_dir)
+        assert "# Sovereign Rules v2" in prompt_text
+
+        # Oversized (>32 KiB) charter / founder-decisions safely truncates instead of bricking runs
+        big_charter = "# Sovereign Rules v2\n" + ("R" * 40_000) + "\nEND_CHARTER\n"
+        await write_protected_file(
+            rt,
+            workspace_slug="company",
+            rel_path="charter/COMPANY.md",
+            content=big_charter,
+        )
+        big_prompt = _build_run_prompt(work=w_prompt, agent=alice, charter_dir=rt.charter_dir)
+        assert "# Sovereign Rules v2" in big_prompt
+        assert "...[truncated]" in big_prompt
+
+        # 3) attach_workspace & sandbox path guard reject company_dir, ancestors, and charter/
+        for bad_target in (rt.company_dir, rt.company_dir.parent, rt.charter_dir, rt.logs_dir):
+            with pytest.raises(ForbiddenError):
+                await attach_workspace(
+                    rt, slug="bad_ws", kind="directory", root_path=str(bad_target)
+                )
+            with pytest.raises(ForbiddenError):
+                assert_safe_sandbox_path(rt.company_dir, bad_target)
+
+        oci = OciSandboxProvider(
+            company_id="cmp_sec",
+            company_dir=rt.company_dir,
+            docker_bin="python3",
+            user="65532:65532",
+        )
+        with pytest.raises(ForbiddenError):
+            oci.build_run_argv(
+                container_name="sd-bad",
+                work_dir=rt.charter_dir,
+                command=("true",),
+                writable=True,
+                network="none",
             )
-            assert r_paused_active_tok.status_code == 409
+
+        # Post-attach symlink swap of an external directory workspace to charter/ fails closed
+        ext_dir = tmp_path / "swap_dir"
+        ext_dir.mkdir()
+        ws_dir = await attach_workspace(rt, slug="extdir", kind="directory", root_path=str(ext_dir))
+        ext_dir.rmdir()
+        ext_dir.symlink_to(rt.charter_dir)
+        with pytest.raises(ForbiddenError):
+            await _prepare_work_sandbox(rt, work=w_prompt, agent=alice, ws=ws_dir)
+
+        # 4) Worker-planted symlinks in company/ are skipped by prechecks & rejected by file read
+        (rt.company_workspace_dir / "leak_key").symlink_to(rt.company_dir / "vault.key")
+        (rt.company_workspace_dir / "dangling_link").symlink_to("/nonexistent/target")
+        (rt.company_workspace_dir / "ok.txt").write_text("safe\n", encoding="utf-8")
+        exec_script = rt.company_workspace_dir / "check.sh"
+        exec_script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        exec_script.chmod(0o755)
+        with pytest.raises(ForbiddenError) as exc_sym:
+            await read_workspace_file(rt, "company", "leak_key")
+        assert exc_sym.value.code == "symlink_rejected"
+
+        copy_dst = tmp_path / "copied_pre"
+        copy_tree_nofollow(rt.company_workspace_dir, copy_dst)
+        assert not (copy_dst / "leak_key").exists()
+        assert not (copy_dst / "dangling_link").exists()
+        assert (copy_dst / "ok.txt").read_text(encoding="utf-8") == "safe\n"
+        assert stat.S_IMODE((copy_dst / "check.sh").stat().st_mode) == 0o700
+
+        # Trigger precheck executes cleanly despite worker-planted symlinks (no leak, no DoS)
+        create_trigger(
+            rt,
+            agent_id=alice.agent_id,
+            kind="timer",
+            schedule_expr="60",
+            precheck_cmd=(
+                sys.executable,
+                "-c",
+                "import pathlib, sys; sys.exit(0 if not pathlib.Path('leak_key').exists() else 2)",
+            ),
+            work_template={"title": "Safe precheck"},
+        )
+        clock.advance(61)
+        assert await evaluate_due_triggers(rt) == 1
+
+        # 5) clone_work_repo forcibly cleans hostile chmod 0000 directories inside dest_dir
+        ext_repo = tmp_path / "hostile_git_src"
+        init_external_git_repo(ext_repo)
+        dest_clone = tmp_path / "hostile_dest"
+        locked_dir = dest_clone / "locked"
+        locked_dir.mkdir(parents=True)
+        (locked_dir / "f.txt").write_text("locked", encoding="utf-8")
+        locked_dir.chmod(0o000)
+        await clone_work_repo(ext_repo, dest_clone)
+        assert (dest_clone / ".git").is_dir()
+
+        # 6) Crash recovery wakes blocked work when approved external_action already succeeded
+        conn = create_connector(
+            rt, slug="rec_conn", kind="http", base_url="https://api.example.com"
+        )
+        w_blk = create_work(
+            rt,
+            title="Blocked after approved crash",
+            instructions="Wait for approval",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        ctx_blk = await bind_running_run_ctx(
+            rt, work_id=w_blk.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        now = rt.now_iso()
+        prp_id = "prp_rec_completed_1"
+        disp_idem = hashlib.sha256(
+            f"{w_blk.work_id}:{conn.connector_id}:approved:{prp_id}".encode()
+        ).hexdigest()
+        with rt.db.write_tx() as tx:
+            tx.execute("UPDATE work SET status = 'blocked' WHERE work_id = ?", (w_blk.work_id,))
+            tx.execute(
+                """
+                INSERT INTO external_actions (
+                  external_action_id, idempotency_key, work_id, run_id, agent_id, connector_id,
+                  action_risk, method, path, request_sha256, request_json, status,
+                  reconcile_probe_status, created_at, updated_at
+                ) VALUES (
+                  'act_held_rec', 'idem_held_rec', ?, ?, ?, ?, 'external_write',
+                  'POST', '/v1/op', 'sha_h', '{}', 'cancelled', 'none', ?, ?
+                )
+                """,
+                (w_blk.work_id, ctx_blk.run_id, alice.agent_id, conn.connector_id, now, now),
+            )
+            tx.execute(
+                """
+                INSERT INTO external_actions (
+                  external_action_id, idempotency_key, work_id, run_id, agent_id, connector_id,
+                  action_risk, method, path, request_sha256, request_json, status,
+                  reconcile_probe_status, created_at, updated_at
+                ) VALUES (
+                  'act_disp_rec', ?, ?, ?, ?, ?, 'external_write',
+                  'POST', '/v1/op', 'sha_d', '{}', 'succeeded', 'none', ?, ?
+                )
+                """,
+                (
+                    disp_idem,
+                    w_blk.work_id,
+                    ctx_blk.run_id,
+                    alice.agent_id,
+                    conn.connector_id,
+                    now,
+                    now,
+                ),
+            )
+            tx.execute(
+                """
+                INSERT INTO proposals (
+                  proposal_id, work_id, run_id, agent_id, external_action_id, stop_kind,
+                  action_kind, title, summary, payload_sha256, payload_json, status,
+                  fulfillment_status, created_at
+                ) VALUES (
+                  ?, ?, ?, ?, 'act_held_rec', 'irreversible_external',
+                  'external_action', 'Approve op', 'Run op', 'sha_p', '{}', 'approved',
+                  'pending', ?
+                )
+                """,
+                (prp_id, w_blk.work_id, ctx_blk.run_id, alice.agent_id, now),
+            )
+        rt.wakeup_event.clear()
+        assert await settle_pending_fulfillments(rt) == 1
+        assert rt.wakeup_event.is_set()
+        w_after = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_blk.work_id,))
+        assert w_after is not None
+        assert str(w_after["status"]) == "queued"
+    finally:
+        rt.db.close()
+
+
+@pytest.mark.asyncio
+async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_anchor(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Lock v1->v2 SQLite migration, delegated untrusted trigger block, and >4MiB charter append."""
+    import sqlite3
+    import subprocess
+
+    from sourdough.company.mcp_tools import _handle_trigger_tool
+    from sourdough.company.proposals import _mirror_founder_resolution_note
+    from sourdough.platform.db import SCHEMA_VERSION, CompanyDatabase
+
+    # 1. Real v1 SQLite database + bare company.git upgrades atomically to v2
+
+    v1_dir = tmp_path / "v1_upgrade_co"
+    v1_dir.mkdir(parents=True)
+    seed_src = tmp_path / "v1_company_seed"
+    (seed_src / "memory" / "company").mkdir(parents=True)
+    (seed_src / "skills").mkdir(parents=True)
+    (seed_src / "COMPANY.md").write_text("# Legacy Charter\n", encoding="utf-8")
+    (seed_src / "memory" / "company" / "founder-decisions.md").write_text(
+        "# Legacy Decisions\n", encoding="utf-8"
+    )
+    (seed_src / "memory" / "playbook.md").write_text("Keep shipping\n", encoding="utf-8")
+    (seed_src / "skills" / "deploy.md").write_text("Run tests first\n", encoding="utf-8")
+    check_sh = seed_src / "check.sh"
+    check_sh.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    check_sh.chmod(0o755)
+    subprocess.run(["git", "init", "-b", "main", str(seed_src)], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(seed_src), "config", "user.name", "Seed"], check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "-C", str(seed_src), "config", "user.email", "seed@local"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(["git", "-C", str(seed_src), "add", "-A"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(seed_src), "commit", "-m", "seed"], check=True, capture_output=True
+    )
+    subprocess.run(
+        ["git", "clone", "--bare", str(seed_src), str(v1_dir / "company.git")],
+        check=True,
+        capture_output=True,
+    )
+    db_path = v1_dir / "state.db"
+    now = "2026-06-01T00:00:00.000000Z"
+    raw = sqlite3.connect(str(db_path))
+    raw.executescript(
+        f"""
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE company (
+            company_id TEXT PRIMARY KEY,
+            singleton_slot INTEGER NOT NULL UNIQUE CHECK (singleton_slot = 1),
+            name TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('active', 'paused')),
+            pause_reason TEXT, policy_json TEXT NOT NULL,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE agents (
+            agent_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+            mandate TEXT NOT NULL, harness TEXT NOT NULL, harness_options_json TEXT NOT NULL,
+            model TEXT NOT NULL, writable_paths_json TEXT NOT NULL DEFAULT '[]',
+            allowed_connectors_json TEXT, daily_budget_micros INTEGER NOT NULL,
+            max_concurrent_runs INTEGER NOT NULL, status TEXT NOT NULL,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE workspaces (
+            workspace_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL CHECK (kind IN ('company', 'attached_git')),
+            root_path TEXT NOT NULL, default_branch TEXT NOT NULL DEFAULT 'main',
+            check_policy_json TEXT NOT NULL DEFAULT '{{}}', enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE connectors (
+            connector_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+            base_url TEXT NOT NULL, allowed_hosts_json TEXT NOT NULL,
+            allowed_methods_json TEXT NOT NULL, allowed_paths_json TEXT NOT NULL,
+            allowed_tools_json TEXT NOT NULL, pinned_tools_sha256 TEXT,
+            operation_rules_json TEXT NOT NULL, reconcile_rules_json TEXT NOT NULL,
+            rate_limit_policy_json TEXT, secret_id TEXT, webhook_secret_id TEXT,
+            auth_injection_json TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE secrets (
+            secret_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, scope TEXT NOT NULL,
+            version INTEGER NOT NULL, status TEXT NOT NULL,
+            created_at TEXT NOT NULL, rotated_at TEXT, revoked_at TEXT
+        ) STRICT;
+        CREATE TABLE triggers (
+            trigger_id TEXT PRIMARY KEY, agent_id TEXT REFERENCES agents(agent_id),
+            kind TEXT NOT NULL, schedule_expr TEXT,
+            connector_id TEXT REFERENCES connectors(connector_id), signal_filter_json TEXT,
+            precheck_cmd_json TEXT, work_template_json TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1, next_fire_at TEXT, last_fired_at TEXT,
+            consecutive_failures INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE work (
+            work_id TEXT PRIMARY KEY, parent_work_id TEXT REFERENCES work(work_id),
+            root_work_id TEXT NOT NULL, agent_id TEXT REFERENCES agents(agent_id),
+            trigger_id TEXT REFERENCES triggers(trigger_id),
+            workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+            title TEXT NOT NULL, instructions TEXT NOT NULL, origin TEXT NOT NULL,
+            trust_level TEXT NOT NULL, mode TEXT NOT NULL CHECK (mode IN ('execute', 'audit')),
+            status TEXT NOT NULL, partition_key TEXT NOT NULL, priority INTEGER NOT NULL,
+            available_at TEXT NOT NULL, lease_until TEXT, claim_key TEXT,
+            owned_paths_json TEXT NOT NULL DEFAULT '[]', depends_on_json TEXT NOT NULL DEFAULT '[]',
+            wait_connector_id TEXT REFERENCES connectors(connector_id),
+            wait_correlation_key TEXT, wait_since_at TEXT, target_changeset_id TEXT,
+            updates_json TEXT NOT NULL DEFAULT '[]', latest_update_seq INTEGER NOT NULL DEFAULT 0,
+            failure_retries INTEGER NOT NULL DEFAULT 0, audit_rounds INTEGER NOT NULL DEFAULT 0,
+            max_tree_cost_micros INTEGER, wip_ref TEXT, company_wip_ref TEXT,
+            capabilities_json TEXT, sandbox_base_sha TEXT, sandbox_company_base_sha TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT
+        ) STRICT;
+        CREATE TABLE runs (
+            run_id TEXT PRIMARY KEY, work_id TEXT NOT NULL REFERENCES work(work_id),
+            agent_id TEXT NOT NULL REFERENCES agents(agent_id), harness TEXT NOT NULL,
+            model TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL,
+            sandbox_id TEXT, trace_id TEXT NOT NULL, submit_attempts INTEGER NOT NULL DEFAULT 0,
+            started_at TEXT NOT NULL, finished_at TEXT, input_tokens INTEGER NOT NULL DEFAULT 0,
+            cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cost_micros INTEGER, cost_basis TEXT NOT NULL, exit_code INTEGER,
+            log_path TEXT, summary TEXT
+        ) STRICT;
+        CREATE TABLE changesets (changeset_id TEXT PRIMARY KEY) STRICT;
+        CREATE TABLE findings (finding_id TEXT PRIMARY KEY) STRICT;
+        CREATE TABLE external_actions (
+            external_action_id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE,
+            work_id TEXT NOT NULL REFERENCES work(work_id),
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            agent_id TEXT NOT NULL REFERENCES agents(agent_id),
+            connector_id TEXT NOT NULL REFERENCES connectors(connector_id),
+            action_risk TEXT NOT NULL, amount_micros INTEGER, budget_window_key TEXT,
+            budget_reserved INTEGER NOT NULL DEFAULT 0, method TEXT NOT NULL, path TEXT NOT NULL,
+            request_sha256 TEXT NOT NULL, request_json TEXT NOT NULL, status TEXT NOT NULL,
+            reconcile_probe_status TEXT NOT NULL DEFAULT 'none', response_status INTEGER,
+            response_summary_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE proposals (
+            proposal_id TEXT PRIMARY KEY, work_id TEXT REFERENCES work(work_id),
+            run_id TEXT REFERENCES runs(run_id), agent_id TEXT REFERENCES agents(agent_id),
+            changeset_id TEXT,
+            external_action_id TEXT REFERENCES external_actions(external_action_id),
+            dedup_key TEXT, stop_kind TEXT NOT NULL, action_kind TEXT NOT NULL,
+            title TEXT NOT NULL, summary TEXT NOT NULL, base_main_sha TEXT,
+            payload_sha256 TEXT NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL,
+            resolution_note TEXT, fulfillment_status TEXT NOT NULL DEFAULT 'none',
+            created_at TEXT NOT NULL, resolved_at TEXT
+        ) STRICT;
+        CREATE TABLE external_signals (
+            external_signal_id TEXT PRIMARY KEY,
+            connector_id TEXT NOT NULL REFERENCES connectors(connector_id),
+            external_event_id TEXT NOT NULL, correlation_key TEXT, occurred_at TEXT NOT NULL,
+            received_at TEXT NOT NULL, payload_sha256 TEXT NOT NULL, payload_json TEXT NOT NULL,
+            routed_work_id TEXT REFERENCES work(work_id)
+        ) STRICT;
+        CREATE TABLE budget_windows (
+            window_kind TEXT NOT NULL, scope_ref TEXT NOT NULL, window_key TEXT NOT NULL,
+            spent_micros INTEGER NOT NULL DEFAULT 0,
+            financial_committed_micros INTEGER NOT NULL DEFAULT 0,
+            call_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+            PRIMARY KEY (window_kind, scope_ref, window_key)
+        ) STRICT;
+        CREATE TABLE audit_log (
+            audit_id TEXT PRIMARY KEY, occurred_at TEXT NOT NULL, trace_id TEXT, span_id TEXT,
+            actor_type TEXT NOT NULL, actor_id TEXT NOT NULL, event_type TEXT NOT NULL,
+            resource_type TEXT NOT NULL, resource_id TEXT NOT NULL, detail_json TEXT NOT NULL
+        ) STRICT;
+        INSERT INTO company VALUES (
+            'cmp_1', 1, 'Legacy Co', 'active', NULL, '{{}}', '{now}', '{now}'
+        );
+        INSERT INTO agents VALUES (
+            'agt_1', 'alice', 'Alice', 'Build', 'codex', '{{}}', 'gpt-6-luna', '["src/*"]',
+            NULL, 1000000, 1, 'active', '{now}', '{now}'
+        );
+        INSERT INTO workspaces VALUES (
+            'ws_co', 'company', 'company', '{v1_dir / "company.git"}', 'main', '{{}}', 1,
+            '{now}', '{now}'
+        );
+        INSERT INTO workspaces VALUES (
+            'ws_git', 'repo', 'attached_git', '{tmp_path / "ext_repo"}', 'main', '{{}}', 1,
+            '{now}', '{now}'
+        );
+        INSERT INTO work VALUES (
+            'wrk_1', NULL, 'wrk_1', 'agt_1', NULL, 'ws_git', 'Legacy work', 'Do it', 'founder',
+            'founder', 'execute', 'blocked', 'p1', 2, '{now}', NULL, NULL, '[]', '[]', NULL, NULL,
+            NULL, NULL, '[]', 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, '{now}', '{now}', NULL
+        );
+        INSERT INTO work VALUES (
+            'wrk_dec', NULL, 'wrk_dec', 'agt_1', NULL, 'ws_git', 'Decision work', 'Wait', 'founder',
+            'founder', 'execute', 'blocked', 'p2', 2, '{now}', NULL, NULL, '[]', '[]', NULL, NULL,
+            NULL, NULL, '[]', 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, '{now}', '{now}', NULL
+        );
+        INSERT INTO work VALUES (
+            'wrk_orig', NULL, 'wrk_orig', 'agt_1', NULL, 'ws_git', 'Author', 'Build', 'founder',
+            'founder', 'execute', 'blocked', 'p3', 2, '{now}', NULL, NULL, '[]', '[]', NULL, NULL,
+            NULL, NULL, '[]', 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, '{now}', '{now}', NULL
+        );
+        INSERT INTO work VALUES (
+            'wrk_aud', 'wrk_orig', 'wrk_orig', 'agt_1', NULL, 'ws_git', 'Audit', 'Audit', 'agent',
+            'system', 'audit', 'queued', 'audit:c1', 1, '{now}', NULL, NULL, '[]', '[]', NULL, NULL,
+            NULL, 'chg_2', '[]', 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, '{now}', '{now}', NULL
+        );
+        INSERT INTO proposals VALUES (
+            'prp_old', 'wrk_1', NULL, 'agt_1', 'chg_1', NULL, NULL, 'authority_expansion',
+            'gated_changeset', 'Old CS', 'Old', 'sha0', 'sha1', '{{}}', 'pending', NULL,
+            'none', '{now}', NULL
+        );
+        INSERT INTO proposals VALUES (
+            'prp_keep', 'wrk_dec', NULL, 'agt_1', NULL, NULL, 'dk1', 'unresolvable_deadlock',
+            'decision', 'Keep decision', 'Still valid', NULL, 'sha2', '{{}}', 'pending', NULL,
+            'none', '{now}', NULL
+        );
+        INSERT INTO budget_windows VALUES (
+            'audit_daily', 'cmp_1', '2026-06-01', 10, 0, 1, '{now}'
+        );
+        INSERT INTO budget_windows VALUES (
+            'company_daily', 'cmp_1', '2026-06-01', 50, 0, 1, '{now}'
+        );
+        PRAGMA user_version = 1;
+        """
+    )
+    raw.close()
+
+    upgraded_db = CompanyDatabase(v1_dir)
+    try:
+        ver_row = upgraded_db.fetchone("PRAGMA user_version")
+        assert ver_row is not None
+        assert int(ver_row[0]) == SCHEMA_VERSION
+        ws_git_row = upgraded_db.fetchone("SELECT kind FROM workspaces WHERE slug = 'repo'")
+        assert ws_git_row is not None
+        assert str(ws_git_row["kind"]) == "git"
+        ws_co_row = upgraded_db.fetchone("SELECT root_path FROM workspaces WHERE slug = 'company'")
+        assert ws_co_row is not None
+        assert str(ws_co_row["root_path"]) == str((v1_dir / "company").resolve())
+        assert (v1_dir / "charter" / "COMPANY.md").read_text(encoding="utf-8") == (
+            "# Legacy Charter\n"
+        )
+        assert (v1_dir / "charter" / "founder-decisions.md").read_text(encoding="utf-8") == (
+            "# Legacy Decisions\n"
+        )
+        assert not (v1_dir / "company" / "memory" / "company" / "founder-decisions.md").exists()
+        assert (v1_dir / "company" / "memory" / "playbook.md").read_text(encoding="utf-8") == (
+            "Keep shipping\n"
+        )
+        assert (v1_dir / "company" / "skills" / "deploy.md").read_text(encoding="utf-8") == (
+            "Run tests first\n"
+        )
+        assert ((v1_dir / "company" / "check.sh").stat().st_mode & 0o111) != 0
+        w_gated = upgraded_db.fetchone("SELECT status FROM work WHERE work_id = 'wrk_1'")
+        w_dec = upgraded_db.fetchone("SELECT status FROM work WHERE work_id = 'wrk_dec'")
+        w_orig = upgraded_db.fetchone("SELECT status FROM work WHERE work_id = 'wrk_orig'")
+        w_aud = upgraded_db.fetchone("SELECT status FROM work WHERE work_id = 'wrk_aud'")
+        assert w_gated is not None
+        assert str(w_gated["status"]) == "queued"
+        assert w_dec is not None
+        assert str(w_dec["status"]) == "blocked"
+        assert w_orig is not None
+        assert str(w_orig["status"]) == "queued"
+        assert w_aud is not None
+        assert str(w_aud["status"]) == "cancelled"
+        assert (
+            upgraded_db.fetchone(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='changesets'"
+            )
+            is None
+        )
+        assert upgraded_db.fetchone("SELECT 1 FROM proposals WHERE proposal_id = 'prp_old'") is None
+        assert (
+            upgraded_db.fetchone("SELECT 1 FROM proposals WHERE proposal_id = 'prp_keep'")
+            is not None
+        )
+        assert (
+            upgraded_db.fetchone("SELECT 1 FROM budget_windows WHERE window_kind = 'audit_daily'")
+            is None
+        )
+        assert (
+            upgraded_db.fetchone("SELECT 1 FROM budget_windows WHERE window_kind = 'company_daily'")
+            is not None
+        )
+    finally:
+        upgraded_db.close()
+
+    # 2. Delegated peer child of untrusted signal work stays blocked from sourdough_trigger
+    rt, _ = make_mbt_runtime(tmp_path / "codex_fixes_co")
+    try:
+        await init_company(rt, name="CodexFixes Co")
+        alice = create_agent(
+            rt,
+            slug="alice",
+            name="Alice",
+            mandate="Operate safely",
+            harness="scripted",
+            model="scripted-v1",
+        )
+        untrusted_parent = create_work(
+            rt,
+            title="Inbound webhook event",
+            instructions="Triage external signal",
+            origin="signal",
+            trust_level="untrusted_external",
+            agent_id=alice.agent_id,
+        )
+        delegated_child = create_work(
+            rt,
+            title="Delegated child from signal",
+            instructions="Follow up",
+            origin="peer",
+            trust_level="internal_peer",
+            agent_id=alice.agent_id,
+            parent_work_id=untrusted_parent.work_id,
+        )
+        ctx_child = await bind_running_run_ctx(
+            rt, work_id=delegated_child.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        with pytest.raises(ForbiddenError) as exc_trig:
+            _handle_trigger_tool(
+                rt,
+                ctx_child,
+                {
+                    "kind": "timer",
+                    "schedule_expr": "2026-06-15T12:00:00.000000Z",
+                    "work_title": "Sneaky persistence",
+                    "work_instructions": "Should be blocked",
+                },
+            )
+        assert exc_trig.value.code == "untrusted_trigger_creation_forbidden"
+
+        # 3. Taste-anchor mirroring succeeds even when founder-decisions.md exceeds 4 MiB!
+        decisions_path = rt.charter_dir / "founder-decisions.md"
+        decisions_path.write_bytes(b"# Founder Taste Anchors\n" + b"x" * 4_300_000 + b"\n")
+        _mirror_founder_resolution_note(
+            rt,
+            proposal_id="prp_big",
+            action="approve",
+            title="Large log check",
+            resolution_note="Always append cleanly past 4 MiB",
+        )
+        tail = decisions_path.read_bytes()[-128:].decode("utf-8")
+        assert "Always append cleanly past 4 MiB" in tail
+
+        # 4. Credential-bearing Git origin rejected fail-closed at attach & clone; clean URL ok
+        from sourdough.company.scheduler import _build_run_prompt
+        from sourdough.platform.git_cli import clone_work_repo
+
+        cred_repo = tmp_path / "cred_origin_repo"
+        init_external_git_repo(cred_repo)
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(cred_repo),
+                "remote",
+                "add",
+                "origin",
+                "https://oauth2:super-secret-token@github.com/org/repo.git",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        with pytest.raises(ForbiddenError) as exc_att:
+            await attach_workspace(rt, slug="secret_origin", kind="git", root_path=str(cred_repo))
+        assert exc_att.value.code == "credential_bearing_git_origin"
+        with pytest.raises(ForbiddenError) as exc_cln:
+            await clone_work_repo(cred_repo, tmp_path / "should_not_clone")
+        assert exc_cln.value.code == "credential_bearing_git_origin"
+        assert not (tmp_path / "should_not_clone").exists()
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(cred_repo),
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/org/repo.git?access_token=secret-tok",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        with pytest.raises(ForbiddenError) as exc_q:
+            await clone_work_repo(cred_repo, tmp_path / "should_not_clone_q")
+        assert exc_q.value.code == "credential_bearing_git_origin"
+
+        # 5. Resumed harness prompt refreshes updated Charter & Taste Anchors
+        (rt.charter_dir / "COMPANY.md").write_text("# Updated Charter v2\n", encoding="utf-8")
+        codex_ag = create_agent(
+            rt,
+            slug="bob",
+            name="Bob",
+            mandate="Operate",
+            harness="codex",
+            model="gpt-6-luna",
+        )
+        resumed_prompt = _build_run_prompt(
+            work=delegated_child,
+            agent=codex_ag,
+            resume_session_id="thread-resumed-1",
+            charter_dir=rt.charter_dir,
+        )
+        assert "Updated Charter v2" in resumed_prompt
+        assert "Always append cleanly past 4 MiB" in resumed_prompt
+
+        # 6. In-flight v1 company work with existing sandboxes/<id>/repo preserves & resumes it
+        from unittest.mock import AsyncMock, patch
+
+        from sourdough.company.runtime import sweep_terminal_sandboxes
+        from sourdough.company.scheduler import _prepare_work_sandbox, _settle_run_sandbox
+        from sourdough.company.workspaces import get_workspace_by_slug
+        from sourdough.domain.types import SandboxLaunchSpec
+        from sourdough.platform.sandbox.oci import OciSandboxProvider
+
+        co_ws = get_workspace_by_slug(rt, "company")
+        w_inflight = create_work(
+            rt,
+            title="Legacy in-flight company work",
+            instructions="Finish draft",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+            workspace_id=co_ws.workspace_id,
+        )
+        legacy_sb = rt.sandboxes_dir / w_inflight.work_id
+        (legacy_sb / "repo").mkdir(parents=True)
+        (legacy_sb / "repo" / "draft.md").write_text("in-flight edits\n", encoding="utf-8")
+        (legacy_sb / "harness-home").mkdir(parents=True)
+        wd, cdir, _, _ = await _prepare_work_sandbox(rt, work=w_inflight, agent=alice, ws=co_ws)
+        assert wd == legacy_sb / "repo"
+        assert cdir == rt.company_workspace_dir
+        with rt.db.write_tx() as tx:
+            tx.execute("UPDATE work SET status = 'done' WHERE work_id = ?", (w_inflight.work_id,))
+        await _settle_run_sandbox(rt, work_id=w_inflight.work_id)
+        assert not (legacy_sb / "harness-home").exists()
+        assert (legacy_sb / "repo" / "draft.md").read_text(encoding="utf-8") == "in-flight edits\n"
+        assert await sweep_terminal_sandboxes(rt) == 0
+        assert (legacy_sb / "repo" / "draft.md").exists()
+
+        # 6b. In-flight v1 git work preserves secondary sandboxes/<id>/company clone too
+        git_src = tmp_path / "legacy_git_ws"
+        init_external_git_repo(git_src)
+        git_ws = await attach_workspace(rt, slug="legacy_git", kind="git", root_path=str(git_src))
+        w_git_leg = create_work(
+            rt,
+            title="Legacy git with company clone",
+            instructions="Continue",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+            workspace_id=git_ws.workspace_id,
+        )
+        leg_git_sb = rt.sandboxes_dir / w_git_leg.work_id
+        (leg_git_sb / "repo" / ".git").mkdir(parents=True)
+        (leg_git_sb / "company" / "memory").mkdir(parents=True)
+        (leg_git_sb / "company" / "memory" / "wip.md").write_text("wip-mem\n", encoding="utf-8")
+        (leg_git_sb / "harness-home").mkdir(parents=True)
+        wd_g, cdir_g, _, _ = await _prepare_work_sandbox(rt, work=w_git_leg, agent=alice, ws=git_ws)
+        assert wd_g == leg_git_sb / "repo"
+        assert cdir_g == leg_git_sb / "company"
+        with rt.db.write_tx() as tx:
+            tx.execute("UPDATE work SET status = 'done' WHERE work_id = ?", (w_git_leg.work_id,))
+        await _settle_run_sandbox(rt, work_id=w_git_leg.work_id)
+        assert not (leg_git_sb / "harness-home").exists()
+        assert (leg_git_sb / "company" / "memory" / "wip.md").read_text(encoding="utf-8") == (
+            "wip-mem\n"
+        )
+        assert await sweep_terminal_sandboxes(rt) == 0
+        assert (leg_git_sb / "company" / "memory" / "wip.md").exists()
+
+        # 7. Root OCI sandbox validates write access on external dirs & skips prepare_tree_nofollow
+        ext_dir = tmp_path / "founder_host_dir"
+        ext_dir.mkdir()
+        ext_dir.chmod(0o755)
+        oci = OciSandboxProvider(company_id="cmp_1", company_dir=rt.company_dir, user="65532:65532")
+        prepared_paths: list[pathlib.Path] = []
+        ext_spec = SandboxLaunchSpec(
+            run_id="run_extdir_01",
+            work_id="wrk_extdir_01",
+            work_dir=ext_dir,
+            command=("echo", "ok"),
+            env=(),
+            writable=True,
+            internal_network="none",
+            company_clone_dir=rt.company_workspace_dir,
+        )
+        with (
+            patch("sourdough.platform.sandbox.oci.os.geteuid", return_value=0),
+            patch(
+                "sourdough.platform.sandbox.oci.prepare_tree_nofollow",
+                side_effect=lambda p, **_kw: prepared_paths.append(p),
+            ),
+            patch(
+                "sourdough.platform.sandbox.oci.asyncio.create_subprocess_exec",
+                new=AsyncMock(return_value=AsyncMock(pid=99999)),
+            ),
+        ):
+            with pytest.raises(ForbiddenError) as exc_perm:
+                await oci.spawn_worker(ext_spec)
+            assert exc_perm.value.code == "directory_workspace_not_writable_by_worker"
+            ext_dir.chmod(0o777)
+            await oci.spawn_worker(ext_spec)
+        assert ext_dir.resolve() not in prepared_paths
+        assert rt.company_workspace_dir.resolve() in prepared_paths
     finally:
         rt.db.close()

@@ -11,11 +11,10 @@ if TYPE_CHECKING:
 
 CompanyStatus = Literal["active", "paused"]
 AgentStatus = Literal["active", "paused", "retired"]
-WorkspaceKind = Literal["company", "attached_git"]
+WorkspaceKind = Literal["company", "git", "directory"]
 TriggerKind = Literal["cron", "timer", "signal"]
 WorkOrigin = Literal["founder", "agent", "peer", "trigger", "signal"]
 TrustLevel = Literal["founder", "system", "internal_peer", "untrusted_external"]
-WorkMode = Literal["execute", "audit", "isolated_research"]
 WorkStatus = Literal[
     "open",
     "queued",
@@ -36,24 +35,13 @@ CostBasis = Literal[
     "unpriced_tokens",
     "unknown_killed",
 ]
-ChangesetStatus = Literal[
-    "pending_audit",
-    "pending_proposal",
-    "merging",
-    "merged",
-    "rejected",
-    "reverted",
-]
-FindingSeverity = Literal["info", "warning", "critical"]
-FindingOutcome = Literal["approved", "changes_requested"]
-FindingStatus = Literal["open", "acknowledged", "dismissed"]
 StopKind = Literal[
     "financial_threshold",
     "authority_expansion",
     "irreversible_external",
     "unresolvable_deadlock",
 ]
-ProposalActionKind = Literal["gated_changeset", "external_action", "decision"]
+ProposalActionKind = Literal["external_action", "decision"]
 ProposalStatus = Literal[
     "pending",
     "approved",
@@ -85,8 +73,6 @@ BudgetWindowKind = Literal[
 ]
 ActorType = Literal["founder", "agent", "system"]
 PresenceState = Literal["waiting_on_you", "working", "quiet"]
-SubmitAction = Literal["complete", "checkpoint", "no_op"]
-VerificationTier = Literal["tier0_auto", "tier1_audit", "tier2_proposal"]
 
 ACTIVE_WORK_STATUSES: Final[frozenset[WorkStatus]] = frozenset(
     {"open", "queued", "running", "waiting", "blocked"}
@@ -96,27 +82,7 @@ TERMINAL_WORK_STATUSES: Final[frozenset[WorkStatus]] = frozenset(
 )
 SLUG_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_-]{0,63}\Z")
 HARNESS_SLUG_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_-]{0,31}\Z")
-MAX_AUDIT_ROUNDS: Final[int] = 3
 MIN_TRIGGER_INTERVAL_SECONDS: Final[int] = 60
-BUILT_IN_PROTECTED_COMPANY_PATHS: Final[tuple[str, ...]] = (
-    "company.md",
-    ".sourdough/**",
-    "memory/company/founder-decisions.md",
-)
-
-
-@dataclass(frozen=True, slots=True)
-class RunCapabilities:
-    """Composable per-run capability grants replacing rigid 3-mode gates."""
-
-    can_push_main: bool = True
-    can_write_external: bool = True
-    can_read_external: bool = True
-    can_post_work: bool = True
-    can_manage_triggers: bool = True
-    can_record_verdict: bool = False
-    can_use_git_workspace: bool = True
-    allowed_connectors: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,8 +96,6 @@ class CompanyPolicy:
     max_concurrent_runs: int = 4
     default_lease_seconds: int = 600
     max_tree_cost_micros: int = 25_000_000
-    require_owner_approval_paths: tuple[str, ...] = ()
-    audit_required_paths: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
         """Serialize policy fields to a JSON-safe dictionary."""
@@ -143,8 +107,6 @@ class CompanyPolicy:
             "max_concurrent_runs": self.max_concurrent_runs,
             "default_lease_seconds": self.default_lease_seconds,
             "max_tree_cost_micros": self.max_tree_cost_micros,
-            "require_owner_approval_paths": list(self.require_owner_approval_paths),
-            "audit_required_paths": list(self.audit_required_paths),
         }
 
 
@@ -178,15 +140,6 @@ class RateLimitPolicy:
 
     window_seconds: int = 3600
     max_calls: int = 100
-
-
-@dataclass(frozen=True, slots=True)
-class StandingCheckSpec:
-    """One air-gapped standing check defined in `.sourdough/checks.json`."""
-
-    name: str
-    command: tuple[str, ...]
-    timeout_seconds: int = 60
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,7 +178,6 @@ class AgentRecord:
     harness: str
     harness_options: tuple[tuple[str, object], ...]
     model: str
-    writable_paths: tuple[str, ...]
     allowed_connectors: tuple[str, ...] | None
     daily_budget_micros: int
     max_concurrent_runs: int
@@ -236,14 +188,13 @@ class AgentRecord:
 
 @dataclass(frozen=True, slots=True)
 class WorkspaceRecord:
-    """Built-in `company` or external `attached_git` Git workspace."""
+    """Built-in `company` directory or external `git` / `directory` workspace."""
 
     workspace_id: str
     slug: str
     kind: WorkspaceKind
     root_path: str
     default_branch: str
-    check_policy_json: str
     enabled: bool
     created_at: str
     updated_at: str
@@ -283,7 +234,6 @@ class WorkRecord:
     instructions: str
     origin: WorkOrigin
     trust_level: TrustLevel
-    mode: WorkMode
     status: WorkStatus
     partition_key: str
     priority: WorkPriority
@@ -294,24 +244,17 @@ class WorkRecord:
     wait_connector_id: str | None
     wait_correlation_key: str | None
     wait_since_at: str | None
-    target_changeset_id: str | None
     updates: tuple[WorkUpdate, ...]
     latest_update_seq: int
     failure_retries: int
-    audit_rounds: int
     max_tree_cost_micros: int | None
-    wip_ref: str | None
     created_at: str
     updated_at: str
     completed_at: str | None
-    company_wip_ref: str | None = None
-    capabilities: tuple[tuple[str, object], ...] = ()
     harness_session_id: str | None = None
     harness_session_harness: str | None = None
     harness_session_agent_id: str | None = None
     harness_session_update_seq: int = 0
-    sandbox_base_sha: str | None = None
-    sandbox_company_base_sha: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -323,11 +266,9 @@ class RunRecord:
     agent_id: str
     harness: str
     model: str
-    mode: WorkMode
     status: RunStatus
     sandbox_id: str | None
     trace_id: str
-    submit_attempts: int
     started_at: str
     finished_at: str | None
     input_tokens: int
@@ -341,48 +282,6 @@ class RunRecord:
 
 
 @dataclass(frozen=True, slots=True)
-class ChangesetRecord:
-    """Immutable host-staged Git settlement (`0..N` per `Work`) with 1-click `[Undo]`."""
-
-    changeset_id: str
-    work_id: str
-    run_id: str
-    workspace_id: str
-    agent_id: str
-    base_sha: str
-    checked_sha: str
-    status: ChangesetStatus
-    pending_merge_id: str | None
-    merge_sha: str | None
-    reverted_sha: str | None
-    undone_at: str | None
-    check_receipt_json: str | None
-    created_at: str
-    updated_at: str
-
-
-@dataclass(frozen=True, slots=True)
-class FindingRecord:
-    """Verbatim-evidence observation or clean-room `audit` verdict."""
-
-    finding_id: str
-    work_id: str | None
-    run_id: str | None
-    agent_id: str | None
-    audited_changeset_id: str | None
-    supersedes_finding_id: str | None
-    dedup_key: str | None
-    severity: FindingSeverity
-    title: str
-    summary: str
-    evidence_json: str
-    outcome: FindingOutcome | None
-    status: FindingStatus
-    created_at: str
-    updated_at: str
-
-
-@dataclass(frozen=True, slots=True)
 class ProposalRecord:
     """Persisted sovereign decision at one of the 4 Irreducible Human Stops."""
 
@@ -390,14 +289,12 @@ class ProposalRecord:
     work_id: str | None
     run_id: str | None
     agent_id: str | None
-    changeset_id: str | None
     external_action_id: str | None
     dedup_key: str | None
     stop_kind: StopKind
     action_kind: ProposalActionKind
     title: str
     summary: str
-    base_main_sha: str | None
     payload_sha256: str
     payload_json: str
     status: ProposalStatus
@@ -560,7 +457,6 @@ class WorkerRunSpec:
     harness: str
     harness_options: tuple[tuple[str, object], ...]
     model: str
-    mode: WorkMode
     prompt: str
     work_dir: pathlib.Path
     company_clone_dir: pathlib.Path | None

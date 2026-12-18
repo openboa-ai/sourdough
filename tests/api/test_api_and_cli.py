@@ -283,8 +283,6 @@ async def test_worker_plane_mcp_and_llm_proxy_zero_ms_revocation(tmp_path: pathl
                 agent_slug="dev",
                 workspace_id=str(wk["workspace_id"]),
                 workspace_slug="company",
-                mode="execute",
-                base_sha="a" * 40,
                 work_clone_dir=tmp_path,
                 company_clone_dir=None,
                 trace_id="0" * 32,
@@ -342,18 +340,13 @@ async def test_worker_plane_mcp_and_llm_proxy_zero_ms_revocation(tmp_path: pathl
         assert r_mcp.status_code == 200
         names = {t["name"] for t in r_mcp.json()["result"]["tools"]}
         assert "sourdough_submit" not in names
+        assert "sourdough_record_finding" not in names
         assert "sourdough_wait" in names
 
-        # Worker Plane Git Smart-HTTP requires Bearer token and enforces 0ms pause
+        # Worker Plane serves ONLY /mcp and /llm-proxy (no /git endpoints)
         assert (
             await wrk.get("/git/company.git/info/refs?service=git-upload-pack")
-        ).status_code == 401
-        r_git = await wrk.get(
-            "/git/company.git/info/refs?service=git-upload-pack",
-            headers={"Authorization": f"Bearer {mcp_tok}"},
-        )
-        assert r_git.status_code == 200
-        assert b"service=git-upload-pack" in r_git.content
+        ).status_code == 404
 
         # /llm-proxy forwards allowlisted inference path and injects real server secret
         r_ok = await wrk.post(
@@ -577,20 +570,11 @@ async def test_run_prompt_modes_and_pinned_http_timeouts(tmp_path: pathlib.Path)
         wk_rec = row_to_work(dict(wk_row))
 
         exec_prompt = _build_run_prompt(work=wk_rec, agent=ag_rec)
-        assert "# Runtime Environment" in exec_prompt
+        assert "# Mandate (dev)" in exec_prompt
+        assert "Inspect records" in exec_prompt
 
-        audit_prompt = _build_run_prompt(
-            work=dataclasses.replace(wk_rec, mode="audit"), agent=ag_rec
-        )
-        assert "# Clean-Room Audit Mode" in audit_prompt
-        assert "# Runtime Environment" not in audit_prompt
-
-        iso_prompt = _build_run_prompt(
-            work=dataclasses.replace(wk_rec, mode="isolated_research"), agent=ag_rec
-        )
-        assert "# Isolated Research Mode" in iso_prompt
-        assert "sourdough_record_finding" in iso_prompt
-        assert "# Runtime Environment" not in iso_prompt
+        resumed_prompt = _build_run_prompt(work=wk_rec, agent=ag_rec, resume_session_id="ses_1")
+        assert "# Resumed Work" in resumed_prompt
 
         scripted_prompt = _build_run_prompt(
             work=wk_rec, agent=dataclasses.replace(ag_rec, harness="scripted")
@@ -669,8 +653,6 @@ async def test_worker_plane_ext_mcp_unwraps_clean_content_and_propagates_errors(
                 agent_slug="dev",
                 workspace_id=str(wk["workspace_id"]),
                 workspace_slug="company",
-                mode="execute",
-                base_sha="a" * 40,
                 work_clone_dir=tmp_path,
                 company_clone_dir=None,
                 trace_id="0" * 32,
@@ -684,9 +666,9 @@ async def test_worker_plane_ext_mcp_unwraps_clean_content_and_propagates_errors(
             tx.execute(
                 """
                 INSERT INTO runs
-                  (run_id, work_id, agent_id, harness, model, mode, status,
+                  (run_id, work_id, agent_id, harness, model, status,
                    trace_id, started_at, cost_basis)
-                VALUES (?, ?, ?, 'codex', 'gpt-6.2-sol', 'execute', 'running', ?, ?, ?)
+                VALUES (?, ?, ?, 'codex', 'gpt-6.2-sol', 'running', ?, ?, ?)
                 """,
                 (
                     "run_ext_1",

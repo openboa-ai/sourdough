@@ -1,4 +1,4 @@
-"""Unified Work Board, open claiming, findings, and Signal-Before-Wait."""
+"""Unified Work Board, open claiming, dependencies, decisions, and Signal-Before-Wait."""
 
 from __future__ import annotations
 
@@ -10,8 +10,6 @@ from sourdough.company.runtime import (
     destroy_work_sandbox,
     get_company_required,
     row_to_agent,
-    row_to_changeset,
-    row_to_finding,
     row_to_proposal,
     row_to_run,
     row_to_work,
@@ -26,24 +24,16 @@ from sourdough.domain.errors import (
     ValidationError,
 )
 from sourdough.domain.ids import new_id
-from sourdough.domain.policy import (
-    canonical_json_sha256,
-    check_origin_trust_invariant,
-    validate_capability_overrides,
-)
+from sourdough.domain.policy import canonical_json_sha256, check_origin_trust_invariant
 from sourdough.domain.scheduling import has_dependency_cycle
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
 
     from sourdough.domain.types import (
         ActorType,
-        FindingOutcome,
-        FindingRecord,
-        FindingSeverity,
         ProposalRecord,
         TrustLevel,
-        WorkMode,
         WorkOrigin,
         WorkPriority,
         WorkRecord,
@@ -147,7 +137,6 @@ def create_work(
     instructions: str,
     origin: WorkOrigin = "founder",
     trust_level: TrustLevel = "founder",
-    mode: WorkMode = "execute",
     agent_id: str | None = None,
     agent_slug: str | None = None,
     workspace_id: str | None = None,
@@ -156,11 +145,9 @@ def create_work(
     priority: WorkPriority = 2,
     available_at: str | None = None,
     claim_key: str | None = None,
-    capabilities: Mapping[str, object] | None = None,
     depends_on: Sequence[str] = (),
     parent_work_id: str | None = None,
     trigger_id: str | None = None,
-    target_changeset_id: str | None = None,
     max_tree_cost_micros: int | None = None,
     actor_type: ActorType = "founder",
     actor_id: str = "founder",
@@ -170,7 +157,6 @@ def create_work(
     check_origin_trust_invariant(origin, trust_level)
     if not title.strip():
         raise ValidationError("invalid_title", "Work title cannot be blank.")
-    valid_caps = validate_capability_overrides(capabilities)
     scrubbed_title = rt.scrubber.scrub_text(title.strip())
     scrubbed_instr = rt.scrubber.scrub_text(instructions)
     now = rt.now_iso()
@@ -200,12 +186,12 @@ def create_work(
             """
             INSERT INTO work (
               work_id, parent_work_id, root_work_id, agent_id, trigger_id, workspace_id,
-              title, instructions, origin, trust_level, mode, status,
-              partition_key, priority, available_at, claim_key, capabilities_json,
-              depends_on_json, target_changeset_id, updates_json, latest_update_seq,
-              failure_retries, audit_rounds, max_tree_cost_micros, created_at, updated_at
+              title, instructions, origin, trust_level, status,
+              partition_key, priority, available_at, claim_key,
+              depends_on_json, updates_json, latest_update_seq,
+              failure_retries, max_tree_cost_micros, created_at, updated_at
             ) VALUES (
-              ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, 0, 0, ?, ?, ?
+              ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, 0, ?, ?, ?
             )
             """,
             (
@@ -219,15 +205,12 @@ def create_work(
                 scrubbed_instr,
                 origin,
                 trust_level,
-                mode,
                 status,
                 part,
                 int(priority),
                 avail,
                 claim_key,
-                json.dumps(valid_caps, sort_keys=True) if valid_caps else None,
                 json.dumps(list(depends_on)),
-                target_changeset_id,
                 effective_tree_cap,
                 now,
                 now,
@@ -673,10 +656,6 @@ def wait_work(
     correlation_key: str | None = None,
     since_at: str | None = None,
     wait_for_work_ids: Sequence[str] = (),
-    wip_ref: str | None = None,
-    company_wip_ref: str | None = None,
-    clear_wip_ref: bool = False,
-    clear_company_wip_ref: bool = False,
 ) -> tuple[str, dict[str, object]]:
     """Transition `work -> waiting` (`$0` idle), or return immediately on `Signal-Before-Wait`."""
     norm_wake_at = format_utc(parse_utc(wake_at))
@@ -715,10 +694,7 @@ def wait_work(
             UPDATE work
             SET status = 'waiting', available_at = ?, lease_until = NULL,
                 wait_connector_id = ?, wait_correlation_key = ?, wait_since_at = ?,
-                depends_on_json = ?,
-                wip_ref = CASE WHEN ? THEN NULL ELSE COALESCE(?, wip_ref) END,
-                company_wip_ref = CASE WHEN ? THEN NULL ELSE COALESCE(?, company_wip_ref) END,
-                updated_at = ?
+                depends_on_json = ?, updated_at = ?
             WHERE work_id = ?
             """,
             (
@@ -727,10 +703,6 @@ def wait_work(
                 correlation_key,
                 norm_since_at or now,
                 json.dumps(new_deps),
-                1 if clear_wip_ref else 0,
-                wip_ref,
-                1 if clear_company_wip_ref else 0,
-                company_wip_ref,
                 now,
                 work_id,
             ),
@@ -757,127 +729,6 @@ def wait_work(
     return "waiting", {"work_id": work_id, "wake_at": norm_wake_at}
 
 
-def record_finding(
-    rt: CompanyRuntime,
-    *,
-    title: str,
-    summary: str,
-    severity: FindingSeverity = "info",
-    evidence: Mapping[str, object] | None = None,
-    work_id: str | None = None,
-    run_id: str | None = None,
-    agent_id: str | None = None,
-    audited_changeset_id: str | None = None,
-    supersedes_finding_id: str | None = None,
-    dedup_key: str | None = None,
-    outcome: FindingOutcome | None = None,
-    tx: WriteTransaction | None = None,
-) -> FindingRecord:
-    """Persist a verbatim-evidence `Finding` with open-key dedup and optional supersession."""
-    now = rt.now_iso()
-    fid = new_id("finding")
-    clean_title = rt.scrubber.scrub_text(title.strip())
-    clean_summary = rt.scrubber.scrub_text(summary.strip())
-    clean_evidence = rt.scrubber.scrub_text(json.dumps(dict(evidence or {}), sort_keys=True))
-
-    def _run_in_tx(inner_tx: WriteTransaction) -> FindingRecord:
-        if dedup_key is not None:
-            existing = inner_tx.fetchone(
-                "SELECT * FROM findings WHERE dedup_key = ? AND status = 'open'", (dedup_key,)
-            )
-            if existing is not None:
-                return row_to_finding(dict(existing))
-        if supersedes_finding_id is not None:
-            inner_tx.execute(
-                "UPDATE findings SET status = 'dismissed', updated_at = ? WHERE finding_id = ?",
-                (now, supersedes_finding_id),
-            )
-        inner_tx.execute(
-            """
-            INSERT INTO findings (
-              finding_id, work_id, run_id, agent_id, audited_changeset_id,
-              supersedes_finding_id, dedup_key, severity, title, summary,
-              evidence_json, outcome, status, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
-            """,
-            (
-                fid,
-                work_id,
-                run_id,
-                agent_id,
-                audited_changeset_id,
-                supersedes_finding_id,
-                dedup_key,
-                severity,
-                clean_title,
-                clean_summary,
-                clean_evidence,
-                outcome,
-                now,
-                now,
-            ),
-        )
-        row = inner_tx.fetchone("SELECT * FROM findings WHERE finding_id = ?", (fid,))
-        if row is None:
-            raise NotFoundError("finding_not_found", "Inserted finding disappeared.")
-        return row_to_finding(dict(row))
-
-    if tx is not None:
-        rec = _run_in_tx(tx)
-    else:
-        with rt.db.write_tx() as new_tx:
-            rec = _run_in_tx(new_tx)
-    rt.events.publish("finding.recorded", now, {"finding_id": rec.finding_id, "severity": severity})
-    return rec
-
-
-def complete_isolated_research_work(
-    rt: CompanyRuntime,
-    *,
-    work_id: str,
-    run_id: str,
-    agent_id: str,
-    finding_id: str,
-    trace_id: str | None = None,
-) -> None:
-    """Settle an `isolated_research` Work to `done` after recording its evidence-backed Finding."""
-    now = rt.now_iso()
-    with rt.db.write_tx() as tx:
-        cur = tx.execute(
-            """
-            UPDATE work
-            SET status = 'done', lease_until = NULL, wip_ref = NULL, company_wip_ref = NULL,
-                completed_at = ?, updated_at = ?
-            WHERE work_id = ? AND mode = 'isolated_research' AND status = 'running'
-            """,
-            (now, now, work_id),
-        )
-        if cur.rowcount == 0:
-            return
-        tx.execute(
-            """
-            UPDATE runs SET status = 'completed', finished_at = ?
-            WHERE run_id = ? AND status = 'running'
-            """,
-            (now, run_id),
-        )
-        wake_dependent_works_tx(rt, tx, finished_work_ids=(work_id,), terminal_status="done")
-        write_audit(
-            rt,
-            tx,
-            actor_type="agent",
-            actor_id=agent_id,
-            event_type="work.done",
-            resource_type="work",
-            resource_id=work_id,
-            detail={"mode": "isolated_research", "finding_id": finding_id, "run_id": run_id},
-            trace_id=trace_id,
-        )
-    rt.schedule_run_termination(run_id)
-    rt.events.publish("work.done", now, {"work_id": work_id, "finding_id": finding_id})
-    rt.signal_wakeup()
-
-
 def request_decision_proposal(
     rt: CompanyRuntime,
     *,
@@ -888,10 +739,6 @@ def request_decision_proposal(
     summary: str,
     dedup_key: str | None = None,
     options: Sequence[str] = (),
-    wip_ref: str | None = None,
-    company_wip_ref: str | None = None,
-    clear_wip_ref: bool = False,
-    clear_company_wip_ref: bool = False,
 ) -> ProposalRecord:
     """Open a bounded voluntary `unresolvable_deadlock` `Proposal` and block `work`."""
     now = rt.now_iso()
@@ -933,20 +780,10 @@ def request_decision_proposal(
         tx.execute(
             """
             UPDATE work
-            SET status = 'blocked', lease_until = NULL,
-                wip_ref = CASE WHEN ? THEN NULL ELSE COALESCE(?, wip_ref) END,
-                company_wip_ref = CASE WHEN ? THEN NULL ELSE COALESCE(?, company_wip_ref) END,
-                updated_at = ?
+            SET status = 'blocked', lease_until = NULL, updated_at = ?
             WHERE work_id = ?
             """,
-            (
-                1 if clear_wip_ref else 0,
-                wip_ref,
-                1 if clear_company_wip_ref else 0,
-                company_wip_ref,
-                now,
-                work_id,
-            ),
+            (now, work_id),
         )
         tx.execute(
             """
@@ -992,18 +829,12 @@ def list_work(
 
 
 def get_work_detail(rt: CompanyRuntime, work_id: str) -> dict[str, object]:
-    """Fetch `Work`, its `Runs`, `Changesets`, `Findings`, and `Proposals`."""
+    """Fetch `Work`, its `Runs`, and `Proposals`."""
     row = rt.db.fetchone("SELECT * FROM work WHERE work_id = ?", (work_id,))
     if row is None:
         raise NotFoundError("work_not_found", f"Work {work_id!r} not found.")
     runs = rt.db.fetchall(
         "SELECT * FROM runs WHERE work_id = ? ORDER BY started_at ASC LIMIT 100", (work_id,)
-    )
-    changesets = rt.db.fetchall(
-        "SELECT * FROM changesets WHERE work_id = ? ORDER BY created_at ASC LIMIT 100", (work_id,)
-    )
-    findings = rt.db.fetchall(
-        "SELECT * FROM findings WHERE work_id = ? ORDER BY created_at ASC LIMIT 100", (work_id,)
     )
     proposals = rt.db.fetchall(
         "SELECT * FROM proposals WHERE work_id = ? ORDER BY created_at ASC LIMIT 100", (work_id,)
@@ -1011,8 +842,6 @@ def get_work_detail(rt: CompanyRuntime, work_id: str) -> dict[str, object]:
     return {
         "work": row_to_work(dict(row)),
         "runs": tuple(row_to_run(dict(r)) for r in runs),
-        "changesets": tuple(row_to_changeset(dict(c)) for c in changesets),
-        "findings": tuple(row_to_finding(dict(f)) for f in findings),
         "proposals": tuple(row_to_proposal(dict(p)) for p in proposals),
     }
 
@@ -1034,54 +863,6 @@ def list_active_agents_roster(rt: CompanyRuntime) -> tuple[dict[str, object], ..
             }
         )
     return tuple(out)
-
-
-def list_findings(
-    rt: CompanyRuntime, *, status: str | None = None, limit: int = 100
-) -> tuple[FindingRecord, ...]:
-    """List recent findings optionally filtered by status."""
-    bounded = max(1, min(limit, 500))
-    if status is not None:
-        rows = rt.db.fetchall(
-            "SELECT * FROM findings WHERE status = ? ORDER BY created_at DESC LIMIT ?",
-            (status, bounded),
-        )
-    else:
-        rows = rt.db.fetchall("SELECT * FROM findings ORDER BY created_at DESC LIMIT ?", (bounded,))
-    return tuple(row_to_finding(dict(r)) for r in rows)
-
-
-def update_finding_status(
-    rt: CompanyRuntime,
-    finding_id: str,
-    *,
-    status: str,
-) -> FindingRecord:
-    """Update a finding status (`open | acknowledged | dismissed`)."""
-    if status not in {"open", "acknowledged", "dismissed"}:
-        raise ValidationError("invalid_finding_status", f"Unsupported finding status: {status!r}")
-    now = rt.now_iso()
-    with rt.db.write_tx() as tx:
-        cur = tx.execute(
-            "UPDATE findings SET status = ?, updated_at = ? WHERE finding_id = ?",
-            (status, now, finding_id),
-        )
-        if cur.rowcount == 0:
-            raise NotFoundError("finding_not_found", f"Finding {finding_id!r} not found.")
-        write_audit(
-            rt,
-            tx,
-            actor_type="founder",
-            actor_id="founder",
-            event_type="finding.updated",
-            resource_type="finding",
-            resource_id=finding_id,
-            detail={"status": status},
-        )
-        row = tx.fetchone("SELECT * FROM findings WHERE finding_id = ?", (finding_id,))
-    if row is None:
-        raise NotFoundError("finding_not_found", f"Finding {finding_id!r} missing.")
-    return row_to_finding(dict(row))
 
 
 def read_run_logs(rt: CompanyRuntime, run_id: str) -> dict[str, object]:

@@ -1,10 +1,11 @@
-"""Dual-Plane `Workspace` management (`company.git` + `0..N` `attached_git` repositories)."""
+"""Workspace management (`company` directory + external `git` / `directory` surfaces)."""
 
 from __future__ import annotations
 
-import json
+import hashlib
 import pathlib
-from typing import TYPE_CHECKING
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Final, Literal
 
 from sourdough.company.runtime import (
     CompanyRuntime,
@@ -15,15 +16,26 @@ from sourdough.company.runtime import (
 from sourdough.domain.errors import ConflictError, ForbiddenError, NotFoundError, ValidationError
 from sourdough.domain.ids import new_id
 from sourdough.domain.policy import normalize_repo_path, validate_slug
-from sourdough.domain.types import StandingCheckSpec, WorkspaceRecord
-from sourdough.platform.git_cli import (
-    commit_direct_files_cas,
-    read_file_at_ref,
-    resolve_ref_sha,
+from sourdough.platform.git_cli import get_safe_origin_url, read_file_at_ref, resolve_ref_sha
+from sourdough.platform.host_files import (
+    assert_safe_external_workspace_root,
+    read_relpath_nofollow,
+    write_relpath_nofollow,
 )
 
 if TYPE_CHECKING:
+    from sourdough.domain.types import WorkspaceRecord
     from sourdough.platform.db import WriteTransaction
+
+_CHARTER_PATH_MAP: Final[MappingProxyType[str, str]] = MappingProxyType(
+    {
+        "company.md": "COMPANY.md",
+        "charter/company.md": "COMPANY.md",
+        "founder-decisions.md": "founder-decisions.md",
+        "charter/founder-decisions.md": "founder-decisions.md",
+        "memory/company/founder-decisions.md": "founder-decisions.md",
+    }
+)
 
 
 def get_workspace_by_id(
@@ -58,22 +70,24 @@ def list_workspaces(rt: CompanyRuntime) -> tuple[WorkspaceRecord, ...]:
     return tuple(row_to_workspace(dict(r)) for r in rows)
 
 
-async def attach_git_workspace(
+async def attach_workspace(
     rt: CompanyRuntime,
     *,
     slug: str,
     root_path: str,
+    kind: Literal["git", "directory"] = "git",
     default_branch: str = "main",
-    check_policy_json: str = "{}",
 ) -> WorkspaceRecord:
-    """Attach an existing external Git repository as an `attached_git` workspace."""
+    """Attach an external Git repository (`kind='git'`) or directory (`kind='directory'`)."""
     clean_slug = validate_slug(slug, label="workspace_slug")
     if clean_slug == "company":
-        raise ConflictError("reserved_workspace_slug", "'company' is reserved for built-in repo.")
-    repo_path = pathlib.Path(root_path).resolve()
+        raise ConflictError("reserved_workspace_slug", "'company' is reserved for built-in space.")
+    repo_path = assert_safe_external_workspace_root(rt.company_dir, pathlib.Path(root_path))
     if not repo_path.is_dir():
-        raise ValidationError("invalid_workspace_path", f"Repository path not found: {repo_path}")
-    await resolve_ref_sha(repo_path, f"refs/heads/{default_branch}")
+        raise ValidationError("invalid_workspace_path", f"Workspace path not found: {repo_path}")
+    if kind == "git":
+        await resolve_ref_sha(repo_path, f"refs/heads/{default_branch}")
+        await get_safe_origin_url(repo_path)
     wid = new_id("workspace")
     now = rt.now_iso()
     with rt.db.write_tx() as tx:
@@ -81,11 +95,10 @@ async def attach_git_workspace(
         tx.execute(
             """
             INSERT INTO workspaces
-              (workspace_id, slug, kind, root_path, default_branch, check_policy_json,
-               enabled, created_at, updated_at)
-            VALUES (?, ?, 'attached_git', ?, ?, ?, 1, ?, ?)
+              (workspace_id, slug, kind, root_path, default_branch, enabled, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, 1, ?, ?)
             """,
-            (wid, clean_slug, str(repo_path), default_branch, check_policy_json, now, now),
+            (wid, clean_slug, kind, str(repo_path), default_branch, now, now),
         )
         write_audit(
             rt,
@@ -95,7 +108,7 @@ async def attach_git_workspace(
             event_type="workspace.attached",
             resource_type="workspace",
             resource_id=wid,
-            detail={"slug": clean_slug, "default_branch": default_branch},
+            detail={"slug": clean_slug, "kind": kind, "default_branch": default_branch},
         )
         row = tx.fetchone("SELECT * FROM workspaces WHERE workspace_id = ?", (wid,))
     if row is None:
@@ -111,9 +124,8 @@ def update_workspace(
     *,
     enabled: bool | None = None,
     default_branch: str | None = None,
-    check_policy_json: str | None = None,
 ) -> WorkspaceRecord:
-    """Update workspace flags or check policy."""
+    """Update workspace flags or default branch."""
     now = rt.now_iso()
     with rt.db.write_tx() as tx:
         ws = get_workspace_by_id(rt, workspace_id, tx=tx)
@@ -123,14 +135,13 @@ def update_workspace(
             )
         new_enabled = ws.enabled if enabled is None else enabled
         new_branch = ws.default_branch if default_branch is None else default_branch
-        new_policy = ws.check_policy_json if check_policy_json is None else check_policy_json
         tx.execute(
             """
             UPDATE workspaces
-            SET enabled = ?, default_branch = ?, check_policy_json = ?, updated_at = ?
+            SET enabled = ?, default_branch = ?, updated_at = ?
             WHERE workspace_id = ?
             """,
-            (1 if new_enabled else 0, new_branch, new_policy, now, workspace_id),
+            (1 if new_enabled else 0, new_branch, now, workspace_id),
         )
         write_audit(
             rt,
@@ -149,14 +160,16 @@ def update_workspace(
 
 
 async def read_workspace_file(rt: CompanyRuntime, workspace_slug: str, rel_path: str) -> str:
-    """Read UTF-8 content of `rel_path` on the workspace's default branch."""
+    """Read UTF-8 content of `rel_path` in `workspace_slug`."""
     ws = get_workspace_by_slug(rt, workspace_slug)
     norm = normalize_repo_path(rel_path)
-    return await read_file_at_ref(
-        pathlib.Path(ws.root_path),
-        norm,
-        ref=f"refs/heads/{ws.default_branch}",
-    )
+    if ws.kind == "company" and (cname := _CHARTER_PATH_MAP.get(norm.lower())) is not None:
+        return read_relpath_nofollow(rt.charter_dir, cname).decode("utf-8")
+    if ws.kind == "git":
+        return await read_file_at_ref(
+            pathlib.Path(ws.root_path), norm, ref=f"refs/heads/{ws.default_branch}"
+        )
+    return read_relpath_nofollow(pathlib.Path(ws.root_path), norm).decode("utf-8")
 
 
 async def write_protected_file(
@@ -167,22 +180,17 @@ async def write_protected_file(
     content: str,
     reason: str = "Founder protected file update",
 ) -> str:
-    """Founder-only direct CAS commit to `COMPANY.md`, `.sourdough/checks.json`, or meta-skills."""
+    """Founder-only atomic update to `COMPANY.md` or `founder-decisions.md` in `charter/`."""
     ws = get_workspace_by_slug(rt, workspace_slug)
+    if ws.kind != "company":
+        raise ForbiddenError("protected_file_company_only", "Protected files live only in company.")
     norm = normalize_repo_path(rel_path)
-    if norm.lower() == ".sourdough/checks.json":
-        parse_standing_checks_json(content)
-    async with rt.workspace_git_lock:
-        repo_path = pathlib.Path(ws.root_path)
-        head_sha = await resolve_ref_sha(repo_path, f"refs/heads/{ws.default_branch}")
-        new_sha = await commit_direct_files_cas(
-            repo_path,
-            rt.staging_dir,
-            branch=ws.default_branch,
-            expected_branch_sha=head_sha,
-            files={norm: content},
-            commit_message=f"Founder update {norm}: {reason}",
-        )
+    if (charter_name := _CHARTER_PATH_MAP.get(norm.lower())) is None:
+        raise ForbiddenError("unprotected_path", f"Path {norm!r} is not founder-protected.")
+    rt.charter_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    raw_bytes = content.encode("utf-8")
+    write_relpath_nofollow(rt.charter_dir, charter_name, raw_bytes, mode=0o600)
+    digest = hashlib.sha256(raw_bytes).hexdigest()
     with rt.db.write_tx() as tx:
         write_audit(
             rt,
@@ -192,50 +200,6 @@ async def write_protected_file(
             event_type="workspace.protected_file_updated",
             resource_type="workspace",
             resource_id=ws.workspace_id,
-            detail={"path": norm, "commit_sha": new_sha},
+            detail={"path": charter_name, "sha256": digest, "reason": reason},
         )
-    return new_sha
-
-
-def parse_standing_checks_json(raw: str) -> tuple[StandingCheckSpec, ...]:
-    """Validate and parse `.sourdough/checks.json` into immutable `StandingCheckSpec` tuples."""
-    try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ValidationError("invalid_checks_json", f"Invalid JSON in checks.json: {exc}") from exc
-    if not isinstance(parsed, dict):
-        raise ValidationError("invalid_checks_json", "checks.json root must be an object.")
-    raw_checks = parsed.get("checks", [])
-    if not isinstance(raw_checks, list):
-        raise ValidationError("invalid_checks_json", "checks.json 'checks' must be a list.")
-    specs: list[StandingCheckSpec] = []
-    for item in raw_checks:
-        if not isinstance(item, dict):
-            raise ValidationError("invalid_checks_json", "Each check must be an object.")
-        name = str(item.get("name", "")).strip()
-        cmd = item.get("command")
-        timeout = int(item.get("timeout_seconds", 60))
-        if (
-            not name
-            or not isinstance(cmd, list)
-            or not cmd
-            or not all(isinstance(a, str) and a for a in cmd)
-            or timeout <= 0
-        ):
-            raise ValidationError("invalid_checks_json", f"Invalid standing check spec: {item!r}")
-        specs.append(StandingCheckSpec(name=name, command=tuple(cmd), timeout_seconds=timeout))
-    return tuple(specs)
-
-
-async def load_standing_checks(
-    workspace: WorkspaceRecord, *, ref: str | None = None
-) -> tuple[StandingCheckSpec, ...]:
-    """Load `.sourdough/checks.json` from `workspace` at `ref` (returns `()` if absent)."""
-    target_ref = ref or f"refs/heads/{workspace.default_branch}"
-    try:
-        raw = await read_file_at_ref(
-            pathlib.Path(workspace.root_path), ".sourdough/checks.json", ref=target_ref
-        )
-    except NotFoundError:
-        return ()
-    return parse_standing_checks_json(raw)
+    return digest

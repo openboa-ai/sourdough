@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.7
 # Hardened non-root agent compute sandbox image (`--read-only`, `--cap-drop=ALL`, internal net).
-# Includes Python 3.14 (standing checks), Node.js 22 LTS + pinned @openai/codex CLI, git, jq, CA certs.
+# Includes Python 3.14 (trigger prechecks), Node.js 22 LTS + pinned @openai/codex CLI, git, jq, CA certs.
 FROM node:22-bookworm-slim AS node-base
 
 FROM python:3.14-slim-bookworm
