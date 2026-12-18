@@ -3528,10 +3528,10 @@ async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_an
     v1_dir = tmp_path / "v1_upgrade_co"
     v1_dir.mkdir(parents=True)
     seed_src = tmp_path / "v1_company_seed"
-    (seed_src / "memory").mkdir(parents=True)
+    (seed_src / "memory" / "company").mkdir(parents=True)
     (seed_src / "skills").mkdir(parents=True)
     (seed_src / "COMPANY.md").write_text("# Legacy Charter\n", encoding="utf-8")
-    (seed_src / "memory" / "founder-decisions.md").write_text(
+    (seed_src / "memory" / "company" / "founder-decisions.md").write_text(
         "# Legacy Decisions\n", encoding="utf-8"
     )
     (seed_src / "memory" / "playbook.md").write_text("Keep shipping\n", encoding="utf-8")
@@ -3742,6 +3742,7 @@ async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_an
         assert (v1_dir / "charter" / "founder-decisions.md").read_text(encoding="utf-8") == (
             "# Legacy Decisions\n"
         )
+        assert not (v1_dir / "company" / "memory" / "company" / "founder-decisions.md").exists()
         assert (v1_dir / "company" / "memory" / "playbook.md").read_text(encoding="utf-8") == (
             "Keep shipping\n"
         )

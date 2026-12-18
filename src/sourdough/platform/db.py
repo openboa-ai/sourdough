@@ -60,7 +60,8 @@ def _extract_legacy_company_git(company_dir: pathlib.Path) -> None:
     if listed.returncode != 0:
         return
     charter_map = {
-        "COMPANY.md": "COMPANY.md",
+        "company.md": "COMPANY.md",
+        "memory/company/founder-decisions.md": "founder-decisions.md",
         "memory/founder-decisions.md": "founder-decisions.md",
     }
     for entry in listed.stdout.split(b"\x00"):
@@ -70,7 +71,8 @@ def _extract_legacy_company_git(company_dir: pathlib.Path) -> None:
         if meta.split(b" ", 1)[0] not in {b"100644", b"100755"}:
             continue
         rel = raw_rel.decode("utf-8")
-        dst_root, dst_rel = (charter_dir, charter_map[rel]) if rel in charter_map else (ws_dir, rel)
+        mapped = charter_map.get(rel.lower())
+        dst_root, dst_rel = (charter_dir, mapped) if mapped is not None else (ws_dir, rel)
         if (dst_root / dst_rel).exists():
             continue
         blob = subprocess.run(
