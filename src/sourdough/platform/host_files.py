@@ -135,9 +135,7 @@ def _open_subdir_nofollow(
         if exc.errno == errno.ENOTDIR:
             with contextlib.suppress(OSError):
                 if stat.S_ISLNK(os.lstat(part, dir_fd=cur_fd).st_mode):
-                    raise ForbiddenError(
-                        "symlink_rejected", f"Symlink component: {norm_path}"
-                    ) from exc
+                    raise ForbiddenError("symlink_rejected", f"Symlink: {norm_path}") from exc
             if not create:
                 raise NotFoundError("workspace_file_not_found", f"Not found: {norm_path}") from exc
             os.unlink(part, dir_fd=cur_fd)
@@ -165,33 +163,26 @@ def _open_parent_dir_nofollow(
 ) -> tuple[int, int, int]:
     cur_fd = os.open(str(root.resolve()), _DIR_FLAGS)
     try:
-        root_st = os.fstat(cur_fd)
-        uid, gid = root_st.st_uid, root_st.st_gid
+        uid, gid = (st := os.fstat(cur_fd)).st_uid, st.st_gid
         for part in parts[:-1]:
-            next_fd = _open_subdir_nofollow(
+            nxt = _open_subdir_nofollow(
                 cur_fd, part, norm_path=norm, create=create, uid=uid, gid=gid
             )
             os.close(cur_fd)
-            cur_fd = next_fd
+            cur_fd = nxt
     except BaseException:
         os.close(cur_fd)
         raise
     return cur_fd, uid, gid
 
 
-def _prep_rel_parts(rel_path: str) -> tuple[str, tuple[str, ...]] | None:
-    norm = normalize_repo_path(rel_path)
-    parts = pathlib.PurePosixPath(norm).parts
-    return None if (not parts or ".git" in parts) else (norm, parts)
-
-
 def write_relpath_nofollow(
     root: pathlib.Path, rel_path: str, data: bytes, *, mode: int = 0o644
 ) -> None:
     """Atomically write `rel_path` under `root` strictly via `dir_fd` + `O_NOFOLLOW`."""
-    if (prep := _prep_rel_parts(rel_path)) is None:
+    parts = pathlib.PurePosixPath(norm := normalize_repo_path(rel_path)).parts
+    if not parts or ".git" in parts:
         return
-    norm, parts = prep
     cur_fd, uid, gid = _open_parent_dir_nofollow(root, parts, norm=norm, create=True)
     try:
         leaf = parts[-1]
@@ -224,9 +215,9 @@ def append_relpath_nofollow(
     root: pathlib.Path, rel_path: str, data: bytes, *, mode: int = 0o600, init_header: bytes = b""
 ) -> None:
     """Append `data` to regular file `rel_path` under `root` via `dir_fd` + `O_NOFOLLOW`."""
-    if (prep := _prep_rel_parts(rel_path)) is None:
+    parts = pathlib.PurePosixPath(norm := normalize_repo_path(rel_path)).parts
+    if not parts or ".git" in parts:
         return
-    norm, parts = prep
     cur_fd, uid, gid = _open_parent_dir_nofollow(root, parts, norm=norm, create=True)
     a_fd = -1
     try:
@@ -256,9 +247,7 @@ def assert_safe_external_workspace_root(
     """Reject external workspace paths overlapping `<company_dir>`, its ancestors, or subdirs."""
     res, c_res = candidate.resolve(), company_dir.resolve()
     if res == c_res or c_res.is_relative_to(res) or res.is_relative_to(c_res):
-        raise ForbiddenError(
-            "workspace_overlaps_company_dir", f"External workspace overlaps company_dir: {res}"
-        )
+        raise ForbiddenError("workspace_overlaps_company_dir", f"Overlaps company_dir: {res}")
     return res
 
 
@@ -266,11 +255,11 @@ def assert_safe_sandbox_path(company_dir: pathlib.Path, path: pathlib.Path) -> p
     """Permit external paths outside `company_dir` or strictly worker-safe subtrees inside it."""
     res, c_res = path.resolve(), company_dir.resolve()
     if res == c_res or c_res.is_relative_to(res):
-        raise ForbiddenError("unsafe_sandbox_path", f"Path overlaps company_dir root: {res}")
+        raise ForbiddenError("unsafe_sandbox_path", f"Overlaps company_dir root: {res}")
     if not res.is_relative_to(c_res):
         return res
     rel = res.relative_to(c_res).parts
-    if (
+    ok = (
         rel == ("company",)
         or (len(rel) >= 2 and rel[0] in {"clones", "checks"})
         or (
@@ -278,9 +267,10 @@ def assert_safe_sandbox_path(company_dir: pathlib.Path, path: pathlib.Path) -> p
             and rel[0] == "sandboxes"
             and rel[2] in {"repo", "company", "harness-home"}
         )
-    ):
+    )
+    if ok:
         return res
-    raise ForbiddenError("unsafe_sandbox_path", f"Forbidden company_dir sandbox path: {res}")
+    raise ForbiddenError("unsafe_sandbox_path", f"Forbidden sandbox path: {res}")
 
 
 def _open_leaf_reg_nofollow(cur_fd: int, leaf: str, *, norm: str, rel_path: str) -> int:
@@ -307,31 +297,29 @@ def read_relpath_nofollow(
     from_tail: bool = False,
 ) -> bytes:
     """Read regular file `rel_path` under `root` strictly via `dir_fd` + `O_NOFOLLOW`."""
-    norm = normalize_repo_path(rel_path)
-    parts = pathlib.PurePosixPath(norm).parts
+    parts = pathlib.PurePosixPath(norm := normalize_repo_path(rel_path)).parts
     if not parts:
         raise NotFoundError("workspace_file_not_found", f"File {rel_path!r} not found.")
     try:
         cur_fd, _, _ = _open_parent_dir_nofollow(root, parts, norm=norm, create=False)
     except OSError as exc:
         raise NotFoundError("workspace_file_not_found", f"File {rel_path!r} not found.") from exc
+    f_fd = -1
     try:
         f_fd = _open_leaf_reg_nofollow(cur_fd, parts[-1], norm=norm, rel_path=rel_path)
-        try:
-            if truncate and from_tail and (sz := os.fstat(f_fd).st_size) > max_bytes:
-                os.lseek(f_fd, sz - max_bytes, os.SEEK_SET)
-            with os.fdopen(f_fd, "rb") as fh:
-                f_fd = -1
-                data = fh.read(max_bytes + 1)
-        finally:
-            if f_fd >= 0:
-                os.close(f_fd)
+        if truncate and from_tail and (sz := os.fstat(f_fd).st_size) > max_bytes:
+            os.lseek(f_fd, sz - max_bytes, os.SEEK_SET)
+        with os.fdopen(f_fd, "rb") as fh:
+            f_fd = -1
+            data = fh.read(max_bytes + 1)
         if len(data) <= max_bytes:
             return data
         if truncate:
             return data[-max_bytes:] if from_tail else data[:max_bytes]
         raise ValidationError("file_too_large", f"File {norm!r} exceeds maximum readable size.")
     finally:
+        if f_fd >= 0:
+            os.close(f_fd)
         os.close(cur_fd)
 
 
@@ -388,10 +376,11 @@ def copy_tree_nofollow(
 ) -> None:
     """Copy regular files from `src_dir` to `dst_dir` via `O_NOFOLLOW`, skipping symlinks/FIFOs."""
     dst_dir.mkdir(parents=True, exist_ok=True)
-    roots = _open_copy_pair(
-        str(src_dir.resolve()), str(dst_dir.resolve()), s_parent=None, d_parent=None
-    )
-    if roots is None:
+    if (
+        roots := _open_copy_pair(
+            str(src_dir.resolve()), str(dst_dir.resolve()), s_parent=None, d_parent=None
+        )
+    ) is None:
         return
     stack: list[tuple[int, int, list[str], int]] = [(*roots, 0)]
     copied_total = 0

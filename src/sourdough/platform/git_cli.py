@@ -135,9 +135,13 @@ async def get_safe_origin_url(repo_path: pathlib.Path) -> str | None:
             (p := urllib.parse.urlsplit(url)).username is not None
             or p.password is not None
             or "@" in p.netloc
+            or bool(p.query)
+            or bool(p.fragment)
         )
         if "://" in url
         else ("@" in url.split("/", 1)[0] and ":" in url.split("@", 1)[0])
+        or "?" in url
+        or "#" in url
     )
     if has_creds:
         raise ForbiddenError(

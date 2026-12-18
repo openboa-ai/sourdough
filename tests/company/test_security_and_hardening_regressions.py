@@ -3707,6 +3707,16 @@ async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_an
             'founder', 'execute', 'blocked', 'p2', 2, '{now}', NULL, NULL, '[]', '[]', NULL, NULL,
             NULL, NULL, '[]', 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, '{now}', '{now}', NULL
         );
+        INSERT INTO work VALUES (
+            'wrk_orig', NULL, 'wrk_orig', 'agt_1', NULL, 'ws_git', 'Author', 'Build', 'founder',
+            'founder', 'execute', 'blocked', 'p3', 2, '{now}', NULL, NULL, '[]', '[]', NULL, NULL,
+            NULL, NULL, '[]', 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, '{now}', '{now}', NULL
+        );
+        INSERT INTO work VALUES (
+            'wrk_aud', 'wrk_orig', 'wrk_orig', 'agt_1', NULL, 'ws_git', 'Audit', 'Audit', 'agent',
+            'system', 'audit', 'queued', 'audit:c1', 1, '{now}', NULL, NULL, '[]', '[]', NULL, NULL,
+            NULL, 'chg_2', '[]', 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, '{now}', '{now}', NULL
+        );
         INSERT INTO proposals VALUES (
             'prp_old', 'wrk_1', NULL, 'agt_1', 'chg_1', NULL, NULL, 'authority_expansion',
             'gated_changeset', 'Old CS', 'Old', 'sha0', 'sha1', '{{}}', 'pending', NULL,
@@ -3755,10 +3765,16 @@ async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_an
         assert ((v1_dir / "company" / "check.sh").stat().st_mode & 0o111) != 0
         w_gated = upgraded_db.fetchone("SELECT status FROM work WHERE work_id = 'wrk_1'")
         w_dec = upgraded_db.fetchone("SELECT status FROM work WHERE work_id = 'wrk_dec'")
+        w_orig = upgraded_db.fetchone("SELECT status FROM work WHERE work_id = 'wrk_orig'")
+        w_aud = upgraded_db.fetchone("SELECT status FROM work WHERE work_id = 'wrk_aud'")
         assert w_gated is not None
         assert str(w_gated["status"]) == "queued"
         assert w_dec is not None
         assert str(w_dec["status"]) == "blocked"
+        assert w_orig is not None
+        assert str(w_orig["status"]) == "queued"
+        assert w_aud is not None
+        assert str(w_aud["status"]) == "cancelled"
         assert (
             upgraded_db.fetchone(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='changesets'"
@@ -3865,6 +3881,22 @@ async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_an
             await clone_work_repo(cred_repo, tmp_path / "should_not_clone")
         assert exc_cln.value.code == "credential_bearing_git_origin"
         assert not (tmp_path / "should_not_clone").exists()
+        subprocess.run(
+            [
+                "git",
+                "-C",
+                str(cred_repo),
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/org/repo.git?access_token=secret-tok",
+            ],
+            check=True,
+            capture_output=True,
+        )
+        with pytest.raises(ForbiddenError) as exc_q:
+            await clone_work_repo(cred_repo, tmp_path / "should_not_clone_q")
+        assert exc_q.value.code == "credential_bearing_git_origin"
 
         # 5. Resumed harness prompt refreshes updated Charter & Taste Anchors
         (rt.charter_dir / "COMPANY.md").write_text("# Updated Charter v2\n", encoding="utf-8")
