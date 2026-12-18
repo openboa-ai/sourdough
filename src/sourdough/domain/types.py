@@ -392,6 +392,7 @@ class GuestPaths:
     company_dir: str | None = None
     config_dir: str | None = None
     responses_dir: str | None = None
+    agent_home_dir: str | None = None
     tmp_dir: str = "/tmp"
 
 
@@ -431,6 +432,7 @@ class SandboxLaunchSpec:
     company_clone_writable: bool = False
     extra_ro_mounts: tuple[tuple[pathlib.Path, str], ...] = ()
     extra_rw_mounts: tuple[tuple[pathlib.Path, str], ...] = ()
+    agent_home_dir: pathlib.Path | None = None
     work_id: str | None = None
 
 
@@ -480,6 +482,7 @@ class WorkerRunSpec:
     is_production: bool = False
     allow_host_auth: bool = True
     harness_home_dir: pathlib.Path | None = None
+    agent_home_dir: pathlib.Path | None = None
     response_spill_dir: pathlib.Path | None = None
     resume_session_id: str | None = None
     persistent_home: bool = False

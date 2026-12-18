@@ -392,13 +392,15 @@ class SubprocessSandboxProcess:
         await _kill_proc_group(self._proc, self._on_kill_cmd, self._kill_env)
 
     async def cleanup(self) -> None:
-        """Ensure process is reaped and invoke cleanup callback once."""
-        if self._proc.returncode is None:
-            await self.kill()
-        if not self._cleaned:
-            self._cleaned = True
-            if self._on_cleanup is not None:
-                self._on_cleanup()
+        """Ensure process is reaped and invoke cleanup callback once even on cancellation."""
+        try:
+            if self._proc.returncode is None:
+                await self.kill()
+        finally:
+            if not self._cleaned:
+                self._cleaned = True
+                if self._on_cleanup is not None:
+                    self._on_cleanup()
 
 
 DIR_NOFOLLOW_FLAGS: Final[int] = (
