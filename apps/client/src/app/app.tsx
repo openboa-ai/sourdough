@@ -37,6 +37,7 @@ import { AppErrorBoundary } from "../shared/error-boundary";
 const MAX_EVENTS = 30;
 const MAX_SSE_RETRIES = 5;
 const SSE_STABLE_MS = 10_000;
+const RECONCILE_POLL_MS = 15_000;
 
 function isAuthError(error: unknown): boolean {
   return error instanceof ControlPlaneError && (error.status === 401 || error.status === 403);
@@ -46,11 +47,16 @@ function errorMessageOf(error: unknown, fallback: string): string {
   return error instanceof Error && error.message.trim().length > 0 ? error.message : fallback;
 }
 
+function eventDedupKey(ev: ControlPlaneEvent): string {
+  return `${ev.event_id}|${ev.event_type}|${ev.occurred_at}|${ev.summary}`;
+}
+
 function prependEvent(
   prev: readonly ControlPlaneEvent[],
   next: ControlPlaneEvent,
 ): readonly ControlPlaneEvent[] {
-  if (prev.some((item) => item.event_id === next.event_id)) {
+  const key = eventDedupKey(next);
+  if (prev.some((item) => eventDedupKey(item) === key)) {
     return prev;
   }
   return [next, ...prev].slice(0, MAX_EVENTS);
@@ -63,6 +69,7 @@ export function App() {
   const [loading, setLoading] = useState(false);
   const [briefing, setBriefing] = useState<BriefingSnapshot | null>(null);
   const [workItems, setWorkItems] = useState<readonly WorkSummary[]>([]);
+  const [workTruncated, setWorkTruncated] = useState(false);
   const [agents, setAgents] = useState<readonly AgentSummaryItem[]>([]);
   const [events, setEvents] = useState<readonly ControlPlaneEvent[]>([]);
   const [streamState, setStreamState] = useState<"live" | "connecting" | "degraded">("connecting");
@@ -71,6 +78,8 @@ export function App() {
 
   const tokenRef = useRef<string | null>(null);
   const activeControllerRef = useRef<AbortController | null>(null);
+  const syncInFlightRef = useRef(false);
+  const queuedSyncRef = useRef(false);
   const sseControllerRef = useRef<AbortController | null>(null);
   const sseRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sseRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -95,6 +104,8 @@ export function App() {
 
   const abortActiveRead = useCallback((): void => {
     readSeqRef.current += 1;
+    syncInFlightRef.current = false;
+    queuedSyncRef.current = false;
     activeControllerRef.current?.abort();
     activeControllerRef.current = null;
     setLoading(false);
@@ -109,6 +120,7 @@ export function App() {
     setToken(null);
     setBriefing(null);
     setWorkItems([]);
+    setWorkTruncated(false);
     setAgents([]);
     setEvents([]);
     setLastSyncedAt(null);
@@ -128,6 +140,17 @@ export function App() {
   );
 
   const syncAllRef = useRef<(activeToken: string) => Promise<void>>(async () => undefined);
+
+  const requestCoalescedSync = useCallback((activeToken: string): void => {
+    if (tokenRef.current !== activeToken) {
+      return;
+    }
+    if (syncInFlightRef.current) {
+      queuedSyncRef.current = true;
+      return;
+    }
+    void syncAllRef.current(activeToken);
+  }, []);
 
   const startEventStream = useCallback(
     (activeToken: string, attempt = 0): void => {
@@ -154,7 +177,7 @@ export function App() {
         sseRefreshTimerRef.current = setTimeout(() => {
           sseRefreshTimerRef.current = null;
           if (isStreamLive()) {
-            void syncAllRef.current(activeToken);
+            requestCoalescedSync(activeToken);
           }
         }, 250);
       };
@@ -216,7 +239,7 @@ export function App() {
         }
       })();
     },
-    [reportError, stopEventStream],
+    [reportError, requestCoalescedSync, stopEventStream],
   );
 
   const syncAll = useCallback(
@@ -227,6 +250,7 @@ export function App() {
       activeControllerRef.current?.abort();
       const controller = new AbortController();
       activeControllerRef.current = controller;
+      syncInFlightRef.current = true;
       const sessionSeq = sessionSeqRef.current;
       const readSeq = ++readSeqRef.current;
       const isCurrent = (): boolean =>
@@ -234,6 +258,15 @@ export function App() {
         readSeq === readSeqRef.current &&
         sessionSeq === sessionSeqRef.current &&
         tokenRef.current === activeToken;
+
+      const finishRead = (): void => {
+        syncInFlightRef.current = false;
+        setLoading(false);
+        if (queuedSyncRef.current) {
+          queuedSyncRef.current = false;
+          void syncAllRef.current(activeToken);
+        }
+      };
 
       setLoading(true);
       try {
@@ -246,7 +279,8 @@ export function App() {
           return;
         }
         setBriefing(nextBriefing);
-        setWorkItems(nextWork);
+        setWorkItems(nextWork.items);
+        setWorkTruncated(nextWork.truncated);
         setAgents(nextAgents);
         setLastSyncedAt(new Date().toISOString());
         setSyncError(null);
@@ -259,7 +293,7 @@ export function App() {
         }
       } finally {
         if (isCurrent()) {
-          setLoading(false);
+          finishRead();
         }
       }
     },
@@ -267,6 +301,18 @@ export function App() {
   );
 
   syncAllRef.current = syncAll;
+
+  useEffect(() => {
+    if (token === null) {
+      return;
+    }
+    const timer = setInterval(() => {
+      requestCoalescedSync(token);
+    }, RECONCILE_POLL_MS);
+    return () => {
+      clearInterval(timer);
+    };
+  }, [token, requestCoalescedSync]);
 
   useEffect(() => {
     return () => {
@@ -402,6 +448,7 @@ export function App() {
             <BriefingScreen
               briefing={briefing}
               workItems={workItems}
+              workTruncated={workTruncated}
               agents={agents}
               events={events}
               lastSyncedAt={lastSyncedAt}

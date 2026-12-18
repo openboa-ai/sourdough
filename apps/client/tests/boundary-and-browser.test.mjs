@@ -288,7 +288,12 @@ function createControlPlaneStub() {
     if (req.url === "/api/v1/briefing") {
       writeJson(res, 200, buildBriefing());
     } else if (req.url?.startsWith("/api/v1/work")) {
-      writeJson(res, 200, { items: state.workItems });
+      const parsed = new URL(req.url, "http://127.0.0.1");
+      const statusFilter = parsed.searchParams.get("status");
+      const items = statusFilter
+        ? state.workItems.filter((w) => w.status === statusFilter)
+        : state.workItems;
+      writeJson(res, 200, { items });
     } else if (req.url === "/api/v1/agents") {
       writeJson(res, 200, { items: state.agents });
     } else if (req.url === "/api/v1/events") {

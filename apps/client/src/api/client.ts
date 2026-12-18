@@ -133,14 +133,29 @@ function getOpts(token: string | null, signal?: AbortSignal) {
   return signal ? { method: "GET" as const, token, signal } : { method: "GET" as const, token };
 }
 
-/** Fetch recent work items from the Work Board. */
+const ACTIVE_WORK_STATUSES = ["running", "waiting", "queued", "blocked"] as const;
+const WORK_STATUS_LIMIT = 200;
+
+export interface ActiveWorkSnapshot {
+  readonly items: readonly WorkSummary[];
+  readonly truncated: boolean;
+}
+
+/** Fetch active work per status before server limits so history cannot hide active items. */
 export async function fetchWorkList(
   token: string | null,
   signal?: AbortSignal,
-): Promise<readonly WorkSummary[]> {
-  return parseWorkList(
-    await requestControlPlaneJson("/api/v1/work?limit=200", getOpts(token, signal)),
+): Promise<ActiveWorkSnapshot> {
+  const opts = getOpts(token, signal);
+  const buckets = await Promise.all(
+    ACTIVE_WORK_STATUSES.map((s) =>
+      requestControlPlaneJson(`/api/v1/work?status=${s}&limit=${WORK_STATUS_LIMIT}`, opts).then(
+        parseWorkList,
+      ),
+    ),
   );
+  const items = [...new Map(buckets.flat().map((item) => [item.work_id, item])).values()];
+  return { items, truncated: buckets.some((list) => list.length >= WORK_STATUS_LIMIT) };
 }
 
 /** Fetch registered company agents. */

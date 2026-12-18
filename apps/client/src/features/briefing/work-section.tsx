@@ -30,6 +30,7 @@ import { formatShortTimestamp } from "../../shared/money";
 interface WorkSectionProps {
   readonly completedWork: readonly CompletedWorkSummary[];
   readonly workItems: readonly WorkSummary[];
+  readonly workTruncated: boolean;
   readonly agents: readonly AgentSummaryItem[];
   readonly events: readonly ControlPlaneEvent[];
   readonly onCreateWork: (input: CreateWorkInput) => Promise<void>;
@@ -49,29 +50,25 @@ const WORK_STATUS_TONE: Record<WorkStatus, Tone> = {
 
 const ACTIVE_STATUSES = new Set<WorkStatus>(["queued", "running", "waiting", "blocked"]);
 
-function eventStateFromType(
-  eventType: string,
-): "running" | "ready" | "waiting" | "failed" | "done" {
-  if (/failed|blocked/.test(eventType)) {
+function eventStateFromType(t: string): "running" | "ready" | "waiting" | "failed" | "done" {
+  if (/failed|blocked/.test(t)) {
     return "failed";
   }
-  if (/resolved|completed|done|cancelled/.test(eventType)) {
+  if (/resolved|completed|done|cancelled/.test(t)) {
     return "done";
   }
-  if (eventType.includes("resumed")) {
-    return "ready";
-  }
-  return /proposal|waiting|paused/.test(eventType) ? "waiting" : "running";
-}
-
-function agentLabelMap(agents: readonly AgentSummaryItem[]): Map<string, string> {
-  return new Map(agents.map((ag) => [ag.agent_id, `${ag.name} (${ag.slug})`]));
+  return t.includes("resumed")
+    ? "ready"
+    : /proposal|waiting|paused/.test(t)
+      ? "waiting"
+      : "running";
 }
 
 /** Active work queue, recent verified completions, and live attributed Control Plane events. */
 export function WorkSection({
   completedWork,
   workItems,
+  workTruncated,
   agents,
   events,
   onCreateWork,
@@ -91,7 +88,7 @@ export function WorkSection({
   const inFlightRef = useRef(false);
 
   const activeItems = workItems.filter((item) => ACTIVE_STATUSES.has(item.status));
-  const agentNames = agentLabelMap(agents);
+  const agentNames = new Map(agents.map((ag) => [ag.agent_id, `${ag.name} (${ag.slug})`]));
 
   async function runAction(
     fn: () => Promise<void>,
@@ -118,19 +115,18 @@ export function WorkSection({
 
   async function handleCreateSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (title.trim() === "" || instructions.trim() === "") {
+    const cleanTitle = title.trim();
+    const cleanInst = instructions.trim();
+    if (!cleanTitle || !cleanInst) {
       return;
     }
     const slug = agentSlug.trim();
-    const payload: CreateWorkInput = slug
-      ? { title: title.trim(), instructions: instructions.trim(), agent_slug: slug }
-      : { title: title.trim(), instructions: instructions.trim() };
-    const ok = await runAction(
-      () => onCreateWork(payload),
-      setCreateError,
-      "Unable to create work item.",
-    );
-    if (ok) {
+    const payload: CreateWorkInput = {
+      title: cleanTitle,
+      instructions: cleanInst,
+      ...(slug ? { agent_slug: slug } : {}),
+    };
+    if (await runAction(() => onCreateWork(payload), setCreateError, "Unable to create work.")) {
       setTitle("");
       setInstructions("");
       setAgentSlug("");
@@ -140,28 +136,17 @@ export function WorkSection({
 
   async function handleSteerSubmit(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (steerTarget === null || steerNote.trim() === "") {
+    const note = steerNote.trim();
+    if (steerTarget === null || !note) {
       return;
     }
     const targetId = steerTarget.work_id;
-    const note = steerNote.trim();
-    const ok = await runAction(
-      () => onSteerWork(targetId, note),
-      setSteerError,
-      "Unable to steer work item.",
-    );
-    if (ok) {
+    if (
+      await runAction(() => onSteerWork(targetId, note), setSteerError, "Unable to steer work.")
+    ) {
       setSteerNote("");
       setSteerTarget(null);
     }
-  }
-
-  function handleCancelClick(workId: string): void {
-    void runAction(
-      () => onCancelWork(workId, "Cancelled from Founder Briefing"),
-      setBoardError,
-      "Unable to cancel work item.",
-    );
   }
 
   return (
@@ -187,6 +172,11 @@ export function WorkSection({
             {boardError !== null && (
               <Notice title="Work action failed" tone="danger">
                 {boardError}
+              </Notice>
+            )}
+            {workTruncated && (
+              <Notice title="Active list truncated" tone="warning">
+                Showing the first 200 items in at least one active status bucket.
               </Notice>
             )}
             <Heading level={3}>Active ({activeItems.length})</Heading>
@@ -226,9 +216,13 @@ export function WorkSection({
                             tone="danger"
                             size="compact"
                             disabled={busy}
-                            onClick={() => {
-                              handleCancelClick(item.work_id);
-                            }}
+                            onClick={() =>
+                              void runAction(
+                                () => onCancelWork(item.work_id, "Cancelled from Founder Briefing"),
+                                setBoardError,
+                                "Unable to cancel work item.",
+                              )
+                            }
                           >
                             Cancel
                           </Button>
@@ -271,21 +265,24 @@ export function WorkSection({
           />
         ) : (
           <Stack gap={8}>
-            {events.map((ev) => (
-              <WorkEvent
-                key={ev.event_id}
-                variant="log"
-                event={{
-                  id: ev.event_id,
-                  kind: "routine",
-                  title: ev.event_type,
-                  detail: ev.summary,
-                  time: formatShortTimestamp(ev.occurred_at || null),
-                  ...(ev.occurred_at ? { dateTime: ev.occurred_at } : {}),
-                  state: eventStateFromType(ev.event_type),
-                }}
-              />
-            ))}
+            {events.map((ev) => {
+              const uid = `${ev.event_id}|${ev.event_type}|${ev.occurred_at}|${ev.summary}`;
+              return (
+                <WorkEvent
+                  key={uid}
+                  variant="log"
+                  event={{
+                    id: uid,
+                    kind: "routine",
+                    title: ev.event_type,
+                    detail: ev.summary,
+                    time: formatShortTimestamp(ev.occurred_at || null),
+                    ...(ev.occurred_at ? { dateTime: ev.occurred_at } : {}),
+                    state: eventStateFromType(ev.event_type),
+                  }}
+                />
+              );
+            })}
           </Stack>
         )}
       </Card>

@@ -28,6 +28,7 @@ import { WorkSection } from "./work-section";
 interface BriefingScreenProps {
   readonly briefing: BriefingSnapshot;
   readonly workItems: readonly WorkSummary[];
+  readonly workTruncated: boolean;
   readonly agents: readonly AgentSummaryItem[];
   readonly events: readonly ControlPlaneEvent[];
   readonly lastSyncedAt: string | null;
@@ -56,6 +57,7 @@ const PRESENCE_META: Record<PresenceState, { readonly label: string; readonly to
 export function BriefingScreen({
   briefing,
   workItems,
+  workTruncated,
   agents,
   events,
   lastSyncedAt,
@@ -186,7 +188,7 @@ export function BriefingScreen({
           label="Active work"
           value={briefing.counts.running}
           detail={`${briefing.counts.waiting} waiting · ${briefing.counts.open_board} open board`}
-          source={streamState === "live" ? "SSE live" : "Polling snapshot"}
+          source={streamState === "live" ? "SSE + 15s sync" : "15s snapshot"}
         />
       </div>
 
@@ -195,6 +197,7 @@ export function BriefingScreen({
       <WorkSection
         completedWork={briefing.completed_work}
         workItems={workItems}
+        workTruncated={workTruncated}
         agents={agents}
         events={events}
         onCreateWork={onCreateWork}
