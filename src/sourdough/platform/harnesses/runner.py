@@ -111,6 +111,7 @@ class HarnessWorker:
         self._lock = threading.RLock()
         self._active_procs: dict[str, SandboxProcess] = {}
         self._active_tasks: dict[str, asyncio.Task[object]] = {}
+        self._done_events: dict[str, asyncio.Event] = {}
         self._killed_runs: set[str] = set()
 
     @property
@@ -121,6 +122,11 @@ class HarnessWorker:
     def default_provider_for_harness(self, harness: str) -> str | None:
         """Look up default LLM provider directly from the open `HarnessRegistry`."""
         return self._registry.get(harness).default_provider
+
+    def is_run_active(self, run_id: str) -> bool:
+        """Return whether `run_id` is currently executing inside this worker."""
+        with self._lock:
+            return run_id in self._done_events
 
     async def kill_run(self, run_id: str) -> None:
         """Terminate one active run immediately (`0ms`)."""
@@ -133,6 +139,17 @@ class HarnessWorker:
             await proc.kill()
         if task is not None:
             task.cancel()
+
+    async def wait_or_kill_run(self, run_id: str, *, grace_seconds: float = 10.0) -> None:
+        """Wait up to `grace_seconds` for a settled run to flush its closing turn, then kill."""
+        with self._lock:
+            done_evt = self._done_events.get(run_id)
+        if done_evt is None:
+            return
+        try:
+            await asyncio.wait_for(done_evt.wait(), timeout=max(0.0, grace_seconds))
+        except TimeoutError:
+            await self.kill_run(run_id)
 
     async def kill_all(self) -> None:
         """Terminate all active runs immediately (`0ms` Company Pause)."""
@@ -149,9 +166,11 @@ class HarnessWorker:
         """Execute one isolated run with scrubbed JSONL logging and lossless token telemetry."""
         driver = self._registry.get(spec.harness)
         self._scrubber.register_run(spec.run_id)
+        done_evt = asyncio.Event()
         current_task = asyncio.current_task()
-        if current_task is not None:
-            with self._lock:
+        with self._lock:
+            self._done_events[spec.run_id] = done_evt
+            if current_task is not None:
                 self._active_tasks[spec.run_id] = current_task
         try:
             if driver.driver_id == "scripted":
@@ -161,7 +180,9 @@ class HarnessWorker:
             with self._lock:
                 self._active_tasks.pop(spec.run_id, None)
                 self._active_procs.pop(spec.run_id, None)
+                self._done_events.pop(spec.run_id, None)
                 self._killed_runs.discard(spec.run_id)
+            done_evt.set()
             self._scrubber.finish_run(spec.run_id)
 
     async def _run_scripted(self, spec: WorkerRunSpec) -> WorkerRunResult:
@@ -281,6 +302,8 @@ class HarnessWorker:
                 acc=acc,
                 on_log=_append_log,
             )
+            if self._llm_proxy is not None:
+                await self._llm_proxy.flush_run_streams(spec.run_id)
             provider = spec.llm_provider or driver.default_provider
             usage, cost_micros, basis = self._resolve_cost(
                 spec,

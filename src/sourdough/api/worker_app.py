@@ -6,7 +6,7 @@ import json
 from typing import TYPE_CHECKING
 
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from sourdough.api.auth import extract_bearer_token
 from sourdough.company.mcp_tools import handle_mcp_jsonrpc
@@ -54,16 +54,19 @@ def create_worker_app(rt: CompanyRuntime) -> FastAPI:
     async def _llm_proxy_endpoint(provider: str, inference_path: str, request: Request) -> Response:
         token = _extract_proxy_token(request)
         body = await request.body()
-        proxied = await rt.llm_proxy.forward(
+        streamed = await rt.llm_proxy.forward_stream(
             bearer_token=token,
             provider=provider,
             inference_path=inference_path,
             body_bytes=body,
+            extra_headers=dict(request.headers),
+            query_string=request.url.query,
+            raise_on_stream_error=False,
         )
-        return Response(
-            content=proxied.body_bytes,
-            status_code=proxied.status_code,
-            media_type=proxied.content_type,
+        return StreamingResponse(
+            streamed.body_iter,
+            status_code=streamed.status_code,
+            media_type=streamed.content_type,
         )
 
     return app

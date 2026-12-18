@@ -1,8 +1,9 @@
-"""Zero-secret `LlmBudgetProxy` with inference allowlisting, `0ms` revocation, and metering."""
+"""Zero-secret, zero-mutation streaming `LlmBudgetProxy` with SSE Stream-Tee metering."""
 
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import secrets
@@ -26,7 +27,7 @@ from sourdough.platform.egress.pricing import calculate_cost_micros
 from sourdough.platform.egress.ssrf import SsrfPolicy, build_pinned_async_client
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 
     from sourdough.domain.types import CostBasis
     from sourdough.platform.secrets import SecretScrubber
@@ -46,21 +47,28 @@ PROVIDER_ALLOWED_HOSTS: Final[MappingProxyType[str, tuple[str, ...]]] = MappingP
     }
 )
 _GOOGLE_PATH_RE: Final[re.Pattern[str]] = re.compile(
-    r"^v1beta/models/([A-Za-z0-9._-]+):(?:generateContent|streamGenerateContent)\Z"
+    r"^v1beta/models/([A-Za-z0-9._-]+):(?:generateContent|streamGenerateContent|countTokens)\Z"
 )
 _ALLOWED_INFERENCE_PATHS: Final[MappingProxyType[str, frozenset[str]]] = MappingProxyType(
     {
         "openai": frozenset({"v1/responses", "v1/chat/completions"}),
-        "anthropic": frozenset({"v1/messages"}),
+        "anthropic": frozenset({"v1/messages", "v1/messages/count_tokens"}),
     }
 )
-_DEFAULT_MAX_OUTPUT_TOKENS: Final[int] = 4096
-_ONE_MILLION: Final[int] = 1_000_000
+_MAX_TAP_JSON_BYTES: Final[int] = 16 * 1024 * 1024
+_MAX_SSE_LINE_BYTES: Final[int] = 1024 * 1024
+_PROVIDER_PASSTHROUGH_HEADERS: Final[MappingProxyType[str, frozenset[str]]] = MappingProxyType(
+    {
+        "openai": frozenset({"accept", "openai-beta"}),
+        "anthropic": frozenset({"accept", "anthropic-beta", "anthropic-version"}),
+        "google": frozenset({"accept"}),
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
 class RegisteredProxyGrant:
-    """Ephemeral per-`Run` LLM proxy token bound to exact provider, model, and budget ceiling."""
+    """Ephemeral per-`Run` LLM proxy token bound to provider, ceiling, and optional models."""
 
     token: str
     run_id: str
@@ -71,11 +79,12 @@ class RegisteredProxyGrant:
     secret_plaintext: str
     budget_remaining_micros: int
     shared_scopes: tuple[tuple[str, int, int], ...] = ()  # (scope_key, cap_micros, db_settled)
+    allowed_models: tuple[str, ...] = ()  # Empty = any valid model on grant.provider
 
 
 @dataclass(frozen=True, slots=True)
 class ProxyResponse:
-    """Metered upstream inference response returned over the Worker Plane listener."""
+    """Collected metered upstream inference response (convenience wrapper over streaming)."""
 
     status_code: int
     content_type: str
@@ -83,6 +92,16 @@ class ProxyResponse:
     usage: TokenUsage
     cost_micros: int | None
     cost_basis: CostBasis
+
+
+@dataclass(slots=True)
+class StreamedProxyResponse:
+    """Live passthrough streaming response with passive Stream-Tee usage settlement."""
+
+    status_code: int
+    content_type: str
+    body_iter: AsyncIterator[bytes]
+    aclose: Callable[[], Awaitable[None]]
 
 
 def _is_inference_path_allowed(provider: str, path: str) -> bool:
@@ -93,11 +112,20 @@ def _is_inference_path_allowed(provider: str, path: str) -> bool:
     return allowed is not None and clean in allowed
 
 
+def _is_token_count_path(provider: str, path: str) -> bool:
+    clean = path.lstrip("/")
+    if provider == "anthropic":
+        return clean == "v1/messages/count_tokens"
+    if provider == "google":
+        return clean.endswith(":countTokens")
+    return False
+
+
 def _inject_provider_auth(provider: str, secret: str) -> dict[str, str]:
     if provider == "openai":
         return {"Authorization": f"Bearer {secret}"}
     if provider == "anthropic":
-        return {"x-api-key": secret, "anthropic-version": "2023-06-01"}
+        return {"x-api-key": secret}
     if provider == "google":
         return {"x-goog-api-key": secret}
     raise ForbiddenError("unsupported_llm_provider", f"Unsupported LLM provider: {provider!r}")
@@ -115,86 +143,28 @@ def _parse_json_request(body_bytes: bytes) -> dict[str, object]:
     return parsed
 
 
-def _assert_pinned_model(
+def _resolve_requested_model(
     *,
     provider: str,
     inference_path: str,
     payload: dict[str, object],
-    pinned_model: str,
-) -> None:
+    grant: RegisteredProxyGrant,
+) -> str:
     clean = inference_path.lstrip("/")
     if provider == "google":
         match = _GOOGLE_PATH_RE.fullmatch(clean)
         req_model = match.group(1) if match else ""
-        if req_model != pinned_model:
-            raise ForbiddenError(
-                "proxy_model_mismatch",
-                f"Proxy pinned to model {pinned_model!r}, got {req_model!r}.",
-            )
-        return
-    req_model = payload.get("model")
-    if not isinstance(req_model, str) or req_model != pinned_model:
+    else:
+        raw = payload.get("model")
+        req_model = raw.strip() if isinstance(raw, str) else ""
+    if not req_model:
+        raise ValidationError("missing_model", "LLM request must specify a non-empty model.")
+    if grant.allowed_models and req_model not in grant.allowed_models:
         raise ForbiddenError(
             "proxy_model_mismatch",
-            f"Proxy pinned to model {pinned_model!r}, got {req_model!r}.",
+            f"Model {req_model!r} is not in allowed models {grant.allowed_models!r}.",
         )
-
-
-def _extract_requested_output_tokens(
-    provider: str, inference_path: str, payload: dict[str, object]
-) -> tuple[str, int, int]:
-    """Return `(limit_field, requested_output_tokens, choice_multiplier)` for provider request."""
-    clean = inference_path.lstrip("/")
-    if provider == "google":
-        gen_cfg = payload.get("generationConfig")
-        raw_cap = gen_cfg.get("maxOutputTokens") if isinstance(gen_cfg, dict) else None
-        raw_n = gen_cfg.get("candidateCount") if isinstance(gen_cfg, dict) else 1
-        limit_field = "generationConfig.maxOutputTokens"
-    elif provider == "anthropic":
-        raw_cap = payload.get("max_tokens")
-        raw_n = 1
-        limit_field = "max_tokens"
-    elif clean == "v1/responses":
-        raw_cap = payload.get("max_output_tokens")
-        raw_n = 1
-        limit_field = "max_output_tokens"
-    else:
-        limit_field = (
-            "max_completion_tokens" if "max_completion_tokens" in payload else "max_tokens"
-        )
-        raw_cap = payload.get(limit_field)
-        raw_n = payload.get("n", 1)
-
-    if raw_cap is None:
-        req_out = _DEFAULT_MAX_OUTPUT_TOKENS
-    elif isinstance(raw_cap, int) and not isinstance(raw_cap, bool) and raw_cap > 0:
-        req_out = raw_cap
-    else:
-        raise ValidationError(
-            "invalid_max_tokens",
-            f"Output token limit {limit_field!r} must be a positive integer.",
-        )
-    if isinstance(raw_n, int) and not isinstance(raw_n, bool) and raw_n >= 1:
-        mult = raw_n
-    else:
-        raise ValidationError("invalid_choice_count", "Choice multiplier must be a positive int.")
-    return limit_field, req_out, mult
-
-
-def _apply_output_cap(
-    payload: dict[str, object], *, provider: str, limit_field: str, max_out: int
-) -> bytes:
-    clamped = dict(payload)
-    if provider == "google":
-        gen_cfg = clamped.get("generationConfig")
-        updated_cfg = dict(gen_cfg) if isinstance(gen_cfg, dict) else {}
-        updated_cfg["maxOutputTokens"] = max_out
-        clamped["generationConfig"] = updated_cfg
-    else:
-        clamped[limit_field] = max_out
-        if limit_field == "max_completion_tokens":
-            clamped.pop("max_tokens", None)
-    return json.dumps(clamped, separators=(",", ":")).encode("utf-8")
+    return req_model
 
 
 def _merge_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage:
@@ -205,22 +175,31 @@ def _merge_usage(a: TokenUsage, b: TokenUsage) -> TokenUsage:
     )
 
 
-def _extract_usage_from_json(payload: object) -> TokenUsage:
+def _extract_usage_and_model(payload: object) -> tuple[TokenUsage, str | None]:
     if isinstance(payload, list):
         merged = TokenUsage()
+        found_model: str | None = None
         for item in payload:
-            merged = _merge_usage(merged, _extract_usage_from_json(item))
-        return merged
+            u, m = _extract_usage_and_model(item)
+            merged = _merge_usage(merged, u)
+            if m:
+                found_model = m
+        return merged, found_model
     if not isinstance(payload, dict):
-        return TokenUsage()
+        return TokenUsage(), None
     merged = TokenUsage()
+    raw_model = payload.get("model")
+    found_model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
     for nested_key in ("response", "message"):
         nested = payload.get(nested_key)
         if isinstance(nested, dict):
-            merged = _merge_usage(merged, _extract_usage_from_json(nested))
+            u, m = _extract_usage_and_model(nested)
+            merged = _merge_usage(merged, u)
+            if m and not found_model:
+                found_model = m
     usage = payload.get("usage") or payload.get("usageMetadata")
     if not isinstance(usage, dict):
-        return merged
+        return merged, found_model
     inp = int(
         usage.get("input_tokens")
         or usage.get("prompt_tokens")
@@ -242,42 +221,168 @@ def _extract_usage_from_json(payload: object) -> TokenUsage:
         cached_input_tokens=max(0, cached),
         output_tokens=max(0, out),
     )
-    return _merge_usage(merged, direct)
+    return _merge_usage(merged, direct), found_model
 
 
-def _extract_usage_from_response(body_bytes: bytes) -> tuple[TokenUsage, bool]:
-    text = body_bytes.decode("utf-8", errors="replace")
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        pass
-    else:
-        usage = _extract_usage_from_json(parsed)
-        has_usage = (
-            usage.input_tokens > 0 or usage.output_tokens > 0 or usage.cached_input_tokens > 0
-        )
-        return usage, has_usage
-    merged = TokenUsage()
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
+_TERMINAL_SSE_TYPES: Final[frozenset[str]] = frozenset(
+    {"message_stop", "response.completed", "response.incomplete"}
+)
+
+
+class _StreamUsageTap:
+    """Passive zero-buffering Stream-Tee extracting authoritative usage & model in flight."""
+
+    def __init__(self, *, is_sse: bool) -> None:
+        self._is_sse = is_sse
+        self._sse_buf = bytearray()
+        self._json_buf = bytearray()
+        self._json_overflow = False
+        self.usage = TokenUsage()
+        self.model: str | None = None
+        self.saw_terminal_event = False
+
+    def feed(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        if self._is_sse:
+            self._feed_sse(chunk)
+            return
+        if not self._json_overflow:
+            if len(self._json_buf) + len(chunk) <= _MAX_TAP_JSON_BYTES:
+                self._json_buf.extend(chunk)
+            else:
+                self._json_overflow = True
+                self._json_buf.clear()
+
+    def _feed_sse(self, chunk: bytes) -> None:
+        self._sse_buf.extend(chunk)
+        while True:
+            nl = self._sse_buf.find(b"\n")
+            if nl == -1:
+                if len(self._sse_buf) > _MAX_SSE_LINE_BYTES:
+                    self._sse_buf.clear()
+                return
+            raw_line = bytes(self._sse_buf[:nl])
+            del self._sse_buf[: nl + 1]
+            self._parse_sse_line(raw_line)
+
+    def _parse_sse_line(self, raw_line: bytes) -> None:
+        line = raw_line.decode("utf-8", errors="replace").strip()
         if not line.startswith("data:"):
-            continue
+            return
         data_str = line[5:].strip()
-        if not data_str or data_str == "[DONE]":
-            continue
+        if not data_str:
+            return
+        if data_str == "[DONE]":
+            self.saw_terminal_event = True
+            return
         try:
             frame = json.loads(data_str)
         except json.JSONDecodeError:
-            continue
-        merged = _merge_usage(merged, _extract_usage_from_json(frame))
-    has_usage = (
-        merged.input_tokens > 0 or merged.output_tokens > 0 or merged.cached_input_tokens > 0
+            return
+        if isinstance(frame, dict) and frame.get("type") in _TERMINAL_SSE_TYPES:
+            self.saw_terminal_event = True
+        u, m = _extract_usage_and_model(frame)
+        self.usage = _merge_usage(self.usage, u)
+        if m:
+            self.model = m
+
+    def finalize(self) -> tuple[TokenUsage, str | None, bool]:
+        if self._is_sse:
+            if self._sse_buf:
+                self._parse_sse_line(bytes(self._sse_buf))
+                self._sse_buf.clear()
+        elif not self._json_overflow and self._json_buf:
+            try:
+                parsed = json.loads(self._json_buf.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                pass
+            else:
+                u, m = _extract_usage_and_model(parsed)
+                self.usage = _merge_usage(self.usage, u)
+                if m:
+                    self.model = m
+            self._json_buf.clear()
+        has_usage = (
+            self.usage.input_tokens > 0
+            or self.usage.output_tokens > 0
+            or self.usage.cached_input_tokens > 0
+        )
+        return self.usage, self.model, has_usage
+
+
+def _sanitize_query_string(query_string: str) -> str:
+    if not query_string:
+        return ""
+    pairs = urllib.parse.parse_qsl(query_string, keep_blank_values=False)
+    safe_pairs: list[tuple[str, str]] = []
+    for k, v in pairs:
+        if k.lower() in {"key", "api_key", "apikey", "access_token"}:
+            raise ForbiddenError("forbidden_query_param", f"Query parameter {k!r} is forbidden.")
+        safe_pairs.append((k, v))
+    return urllib.parse.urlencode(safe_pairs)
+
+
+def _filter_passthrough_headers(
+    provider: str, extra_headers: Mapping[str, str] | None
+) -> dict[str, str]:
+    allowed = _PROVIDER_PASSTHROUGH_HEADERS.get(provider, frozenset())
+    if not extra_headers or not allowed:
+        return {}
+    out: dict[str, str] = {}
+    for k, v in extra_headers.items():
+        low = k.lower().strip()
+        if low in allowed and v and all(32 <= ord(c) < 127 for c in v):
+            out[low] = v
+    return out
+
+
+def _build_upstream_headers(
+    provider: str, secret: str, extra_headers: Mapping[str, str] | None
+) -> dict[str, str]:
+    defaults: dict[str, str] = (
+        {"anthropic-version": "2023-06-01"} if provider == "anthropic" else {}
     )
-    return merged, has_usage
+    return {
+        **defaults,
+        **_filter_passthrough_headers(provider, extra_headers),
+        "Content-Type": "application/json",
+        **_inject_provider_auth(provider, secret),
+    }
+
+
+def _schedule_close_callbacks(
+    callbacks: tuple[Callable[[], Awaitable[None]], ...],
+    bg_tasks: set[asyncio.Task[object]],
+) -> None:
+    if not callbacks:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+
+    async def _run_close(fn: Callable[[], Awaitable[None]]) -> None:
+        await fn()
+
+    for cb in callbacks:
+        task: asyncio.Task[object] = loop.create_task(_run_close(cb))
+        bg_tasks.add(task)
+        task.add_done_callback(bg_tasks.discard)
+
+
+async def _close_stream_quietly(
+    stream_cm: contextlib.AbstractAsyncContextManager[httpx.Response],
+    client: httpx.AsyncClient,
+) -> None:
+    with contextlib.suppress(httpx.HTTPError, OSError, RuntimeError, asyncio.CancelledError):
+        await stream_cm.__aexit__(None, None, None)
+    with contextlib.suppress(httpx.HTTPError, OSError, RuntimeError, asyncio.CancelledError):
+        await client.aclose()
 
 
 class LlmBudgetProxy:
-    """In-process LLM proxy enforcing zero-secret workers, `0ms` revocation, and budget caps."""
+    """Thin zero-secret streaming LLM proxy with `0ms` kill switch and Stream-Tee metering."""
 
     def __init__(
         self,
@@ -296,16 +401,16 @@ class LlmBudgetProxy:
         self._grants_by_token: dict[str, RegisteredProxyGrant] = {}
         self._token_by_run: dict[str, str] = {}
         self._spent_by_run: dict[str, int] = {}
-        self._reserved_by_run: dict[str, int] = {}
         self._unpriced_by_run: dict[str, bool] = {}
         self._usage_by_run: dict[str, TokenUsage] = {}
+        self._drain_remaining_by_run: dict[str, int] = {}
         self._inflight_tasks: dict[str, set[asyncio.Task[object]]] = {}
-        # Shared live budget scopes across concurrently executing unsettled runs:
+        self._unstarted_closes: dict[str, set[Callable[[], Awaitable[None]]]] = {}
+        self._bg_close_tasks: set[asyncio.Task[object]] = set()
         self._run_scopes: dict[str, tuple[str, ...]] = {}
         self._scope_cap: dict[str, int] = {}
         self._scope_db_settled: dict[str, int] = {}
         self._scope_live_spent: dict[str, int] = {}
-        self._scope_live_reserved: dict[str, int] = {}
 
     def register_run(self, grant: RegisteredProxyGrant) -> None:
         """Register an active ephemeral LLM proxy grant for one `Run`."""
@@ -313,9 +418,9 @@ class LlmBudgetProxy:
             self._grants_by_token[grant.token] = grant
             self._token_by_run[grant.run_id] = grant.token
             self._spent_by_run[grant.run_id] = 0
-            self._reserved_by_run[grant.run_id] = 0
             self._unpriced_by_run[grant.run_id] = False
             self._usage_by_run[grant.run_id] = TokenUsage()
+            self._drain_remaining_by_run.pop(grant.run_id, None)
             scope_keys: list[str] = []
             for scope_key, cap_micros, db_settled in grant.shared_scopes:
                 scope_keys.append(scope_key)
@@ -325,12 +430,16 @@ class LlmBudgetProxy:
                 )
             self._run_scopes[grant.run_id] = tuple(scope_keys)
 
-    def unsettled_scope_committed(self, scope_key: str) -> int:
-        """Return live unsettled spent + reserved micros across active runs on `scope_key`."""
+    def set_drain_limit(self, run_id: str, *, remaining_calls: int = 1) -> None:
+        """Cap remaining proxied LLM calls during graceful post-settlement drain."""
         with self._lock:
-            return self._scope_live_spent.get(scope_key, 0) + self._scope_live_reserved.get(
-                scope_key, 0
-            )
+            if run_id in self._token_by_run:
+                self._drain_remaining_by_run[run_id] = max(0, remaining_calls)
+
+    def unsettled_scope_committed(self, scope_key: str) -> int:
+        """Return live unsettled actual spend micros across active runs on `scope_key`."""
+        with self._lock:
+            return self._scope_live_spent.get(scope_key, 0)
 
     def mark_run_settled(self, run_id: str) -> None:
         """Move `run_id`'s live spend from unsettled counters into settled baseline after DB tx."""
@@ -344,24 +453,46 @@ class LlmBudgetProxy:
                 self._scope_db_settled[scope_key] = self._scope_db_settled.get(scope_key, 0) + spent
 
     def revoke_run(self, run_id: str) -> None:
-        """Revoke one run's token and cancel any in-flight upstream requests in `0ms`."""
+        """Revoke one run's token and cancel any in-flight upstream streams in `0ms`."""
         with self._lock:
             token = self._token_by_run.pop(run_id, None)
             if token is not None:
                 self._grants_by_token.pop(token, None)
-            tasks = tuple(self._inflight_tasks.pop(run_id, ()))
+            self._drain_remaining_by_run.pop(run_id, None)
+            tasks = tuple(self._inflight_tasks.get(run_id, ()))
+            unstarted = tuple(self._unstarted_closes.pop(run_id, ()))
         for task in tasks:
             task.cancel()
+        _schedule_close_callbacks(unstarted, self._bg_close_tasks)
 
     def revoke_all(self) -> None:
         """Revoke every active LLM proxy token and sever all streams in `0ms` (`Company Pause`)."""
         with self._lock:
             self._grants_by_token.clear()
             self._token_by_run.clear()
+            self._drain_remaining_by_run.clear()
             tasks = [t for group in self._inflight_tasks.values() for t in group]
-            self._inflight_tasks.clear()
+            unstarted = tuple(cb for group in self._unstarted_closes.values() for cb in group)
+            self._unstarted_closes.clear()
         for task in tasks:
             task.cancel()
+        _schedule_close_callbacks(unstarted, self._bg_close_tasks)
+
+    async def flush_run_streams(self, run_id: str, *, timeout_seconds: float = 1.0) -> None:
+        """Await/cancel lingering proxy streams for an exited run so tapped usage settles."""
+        current = asyncio.current_task()
+        with self._lock:
+            tasks = tuple(t for t in self._inflight_tasks.get(run_id, ()) if t is not current)
+            unstarted = tuple(self._unstarted_closes.pop(run_id, ()))
+        if unstarted:
+            await asyncio.gather(*(cb() for cb in unstarted), return_exceptions=True)
+        if not tasks:
+            return
+        _, pending = await asyncio.wait(tasks, timeout=min(0.05, max(0.0, timeout_seconds)))
+        if pending:
+            for task in pending:
+                task.cancel()
+            await asyncio.wait(pending, timeout=max(0.0, timeout_seconds))
 
     def get_run_telemetry(self, run_id: str) -> tuple[TokenUsage, int | None, bool]:
         """Return `(TokenUsage, spent_micros_or_none, has_unpriced)` observed by the proxy."""
@@ -386,123 +517,52 @@ class LlmBudgetProxy:
                     return grant
         raise UnauthorizedError("invalid_llm_proxy_token", "Invalid or revoked LLM proxy token.")
 
-    def _reserve_budget_and_clamp_body(
-        self,
-        grant: RegisteredProxyGrant,
-        *,
-        provider: str,
-        inference_path: str,
-        payload: dict[str, object],
-        raw_body: bytes,
-    ) -> tuple[int, bytes]:
-        limit_field, req_out, mult = _extract_requested_output_tokens(
-            provider, inference_path, payload
-        )
-        est_in = max(1, (len(raw_body) + 1) // 2)
-        in_cost, _ = calculate_cost_micros(
-            model=grant.model,
-            provider=provider,
-            usage=TokenUsage(input_tokens=est_in),
-            exact_source=True,
-        )
-        out_1m_cost, _ = calculate_cost_micros(
-            model=grant.model,
-            provider=provider,
-            usage=TokenUsage(output_tokens=_ONE_MILLION),
-            exact_source=True,
-        )
+    def _admit_request(self, grant: RegisteredProxyGrant, *, is_token_count: bool) -> None:
         with self._lock:
+            if grant.run_id in self._drain_remaining_by_run:
+                rem_calls = self._drain_remaining_by_run[grant.run_id]
+                if rem_calls <= 0:
+                    raise UnauthorizedError(
+                        "run_draining", "Run is draining after settlement; no further LLM calls."
+                    )
+                if not is_token_count:
+                    self._drain_remaining_by_run[grant.run_id] = rem_calls - 1
+            if is_token_count:
+                return
             spent = self._spent_by_run.get(grant.run_id, 0)
-            reserved = self._reserved_by_run.get(grant.run_id, 0)
-            available = grant.budget_remaining_micros - spent - reserved
-            active_scopes = self._run_scopes.get(grant.run_id, ())
-            for scope_key in active_scopes:
+            available = grant.budget_remaining_micros - spent
+            for scope_key in self._run_scopes.get(grant.run_id, ()):
                 s_cap = self._scope_cap.get(scope_key, 0)
-                s_used = (
-                    self._scope_db_settled.get(scope_key, 0)
-                    + self._scope_live_spent.get(scope_key, 0)
-                    + self._scope_live_reserved.get(scope_key, 0)
+                s_used = self._scope_db_settled.get(scope_key, 0) + self._scope_live_spent.get(
+                    scope_key, 0
                 )
                 available = min(available, s_cap - s_used)
             if grant.budget_remaining_micros <= 0 or available <= 0:
                 raise BudgetExceededError("run_budget_exhausted", "Run LLM budget ceiling reached.")
-            if in_cost is None or out_1m_cost is None:
-                # Unknown pricing: serialize by reserving full remaining budget until settled.
-                self._reserved_by_run[grant.run_id] = reserved + available
-                for scope_key in active_scopes:
-                    self._scope_live_reserved[scope_key] = (
-                        self._scope_live_reserved.get(scope_key, 0) + available
-                    )
-                return available, raw_body
-            input_floor = max(1, in_cost)
-            if input_floor > available:
-                raise BudgetExceededError(
-                    "run_budget_exhausted",
-                    "Estimated request input cost exceeds remaining run LLM budget.",
-                )
-            rem_for_out = available - input_floor
-            if out_1m_cost > 0:
-                max_affordable_total_out = (rem_for_out * _ONE_MILLION) // out_1m_cost
-                max_affordable_per_choice = max_affordable_total_out // mult
-                if max_affordable_per_choice < 1:
-                    raise BudgetExceededError(
-                        "run_budget_exhausted",
-                        "Remaining run LLM budget cannot cover minimum response output.",
-                    )
-                effective_out = min(req_out, max_affordable_per_choice)
-                out_worst = (
-                    effective_out * mult * out_1m_cost + (_ONE_MILLION - 1)
-                ) // _ONE_MILLION
-                reserve_micros = min(available, input_floor + out_worst)
-            else:
-                effective_out = req_out
-                reserve_micros = min(available, input_floor)
-            self._reserved_by_run[grant.run_id] = reserved + reserve_micros
-            for scope_key in active_scopes:
-                self._scope_live_reserved[scope_key] = (
-                    self._scope_live_reserved.get(scope_key, 0) + reserve_micros
-                )
-        forwarded = _apply_output_cap(
-            payload, provider=provider, limit_field=limit_field, max_out=effective_out
-        )
-        return reserve_micros, forwarded
 
-    def _release_reserved(self, run_id: str, reserve_micros: int) -> None:
-        if reserve_micros <= 0:
-            return
-        with self._lock:
-            cur = self._reserved_by_run.get(run_id, 0)
-            self._reserved_by_run[run_id] = max(0, cur - reserve_micros)
-            for scope_key in self._run_scopes.get(run_id, ()):
-                self._scope_live_reserved[scope_key] = max(
-                    0, self._scope_live_reserved.get(scope_key, 0) - reserve_micros
-                )
-
-    def _record_usage(
+    def _settle_stream_usage(
         self,
         grant: RegisteredProxyGrant,
-        body_bytes: bytes,
         *,
+        usage: TokenUsage,
+        has_usage: bool,
+        model_for_pricing: str,
         status_code: int,
-        release_reserved_micros: int = 0,
+        is_token_count: bool,
+        incomplete_stream: bool = False,
     ) -> tuple[TokenUsage, int | None, CostBasis]:
-        usage, has_usage = _extract_usage_from_response(body_bytes)
-        if not has_usage and 200 <= status_code < 300:
+        if is_token_count:
+            return TokenUsage(), 0, "exact_proxy"
+        if (incomplete_stream or not has_usage) and 200 <= status_code < 300:
             cost_micros: int | None = None
             basis: CostBasis = "unpriced_tokens"
+        elif not has_usage:
+            cost_micros, basis = 0, "exact_proxy"
         else:
             cost_micros, basis = calculate_cost_micros(
-                model=grant.model, provider=grant.provider, usage=usage, exact_source=True
+                model=model_for_pricing, provider=grant.provider, usage=usage, exact_source=True
             )
         with self._lock:
-            active_scopes = self._run_scopes.get(grant.run_id, ())
-            if release_reserved_micros > 0:
-                cur_res = self._reserved_by_run.get(grant.run_id, 0)
-                self._reserved_by_run[grant.run_id] = max(0, cur_res - release_reserved_micros)
-                for scope_key in active_scopes:
-                    self._scope_live_reserved[scope_key] = max(
-                        0, self._scope_live_reserved.get(scope_key, 0) - release_reserved_micros
-                    )
             prev = self._usage_by_run.get(grant.run_id, TokenUsage())
             self._usage_by_run[grant.run_id] = TokenUsage(
                 input_tokens=prev.input_tokens + usage.input_tokens,
@@ -513,15 +573,239 @@ class LlmBudgetProxy:
                 self._spent_by_run[grant.run_id] = (
                     self._spent_by_run.get(grant.run_id, 0) + cost_micros
                 )
-                for scope_key in active_scopes:
+                for scope_key in self._run_scopes.get(grant.run_id, ()):
                     self._scope_live_spent[scope_key] = (
                         self._scope_live_spent.get(scope_key, 0) + cost_micros
                     )
             else:
                 self._unpriced_by_run[grant.run_id] = True
-        if self._on_usage is not None:
+        if self._on_usage is not None and (has_usage or cost_micros is None):
             self._on_usage(grant.run_id, usage, cost_micros, basis)
         return usage, cost_micros, basis
+
+    def _resolve_target(self, provider: str, inference_path: str) -> tuple[str, tuple[str, ...]]:
+        base = self._overrides.get(provider) or PROVIDER_BASE_URLS.get(provider)
+        if not base:
+            raise ForbiddenError("unsupported_llm_provider", f"Unknown provider: {provider!r}")
+        url = f"{base.rstrip('/')}/{inference_path.lstrip('/')}"
+        if provider in self._overrides:
+            override_host = (urllib.parse.urlsplit(base).hostname or "").strip().lower()
+            return url, ((override_host,) if override_host else ())
+        return url, PROVIDER_ALLOWED_HOSTS[provider]
+
+    def _track_inflight_if_active(
+        self,
+        run_id: str,
+        token: str,
+        task: asyncio.Task[object] | None,
+        *,
+        drop_unstarted: Callable[[], Awaitable[None]] | None = None,
+    ) -> bool:
+        with self._lock:
+            if drop_unstarted is not None:
+                unstarted = self._unstarted_closes.get(run_id)
+                if unstarted is not None:
+                    unstarted.discard(drop_unstarted)
+            if self._token_by_run.get(run_id) != token:
+                return False
+            if task is not None:
+                self._inflight_tasks.setdefault(run_id, set()).add(task)
+            return True
+
+    def _untrack_inflight(self, run_id: str, task: asyncio.Task[object] | None) -> None:
+        if task is None:
+            return
+        with self._lock:
+            group = self._inflight_tasks.get(run_id)
+            if group is not None:
+                group.discard(task)
+                if not group:
+                    self._inflight_tasks.pop(run_id, None)
+
+    async def _open_upstream_stream(
+        self,
+        *,
+        run_id: str,
+        token: str,
+        url: str,
+        allowed_hosts: tuple[str, ...],
+        body_bytes: bytes,
+        headers: dict[str, str],
+        timeout_seconds: float,
+    ) -> tuple[
+        httpx.AsyncClient,
+        contextlib.AbstractAsyncContextManager[httpx.Response],
+        httpx.Response,
+    ]:
+        client = build_pinned_async_client(
+            allowed_hosts=allowed_hosts,
+            policy=self._ssrf_policy,
+            timeout_seconds=timeout_seconds,
+        )
+        stream_cm = client.stream("POST", url, content=body_bytes, headers=headers)
+        connect_task = asyncio.current_task()
+        if not self._track_inflight_if_active(run_id, token, connect_task):
+            await client.aclose()
+            raise UnauthorizedError(
+                "invalid_llm_proxy_token", "Invalid or revoked LLM proxy token."
+            )
+        try:
+            resp = await stream_cm.__aenter__()
+        except httpx.HTTPError as exc:
+            await client.aclose()
+            raise ExternalGatewayError(
+                "llm_upstream_error", self._scrubber.scrub_text(f"LLM upstream failure: {exc}")
+            ) from exc
+        except BaseException:
+            await _close_stream_quietly(stream_cm, client)
+            raise
+        finally:
+            self._untrack_inflight(run_id, connect_task)
+
+        with self._lock:
+            still_active = self._token_by_run.get(run_id) == token
+        if not still_active:
+            await _close_stream_quietly(stream_cm, client)
+            raise UnauthorizedError(
+                "invalid_llm_proxy_token", "LLM proxy token was revoked while connecting."
+            )
+        return client, stream_cm, resp
+
+    def _make_stream_iterator(
+        self,
+        *,
+        grant: RegisteredProxyGrant,
+        resp: httpx.Response,
+        close_once: Callable[[], Awaitable[None]],
+        req_model: str,
+        is_token_count: bool,
+        raise_on_stream_error: bool,
+        on_settled: Callable[[TokenUsage, int | None, CostBasis], None] | None,
+    ) -> AsyncIterator[bytes]:
+        status_code = resp.status_code
+        content_type = resp.headers.get("content-type", "application/json")
+        tap = _StreamUsageTap(is_sse=("text/event-stream" in content_type.lower()))
+
+        async def _iter_chunks() -> AsyncIterator[bytes]:
+            task = asyncio.current_task()
+            active = self._track_inflight_if_active(
+                grant.run_id, grant.token, task, drop_unstarted=close_once
+            )
+            if not active:
+                await close_once()
+                return
+            settled_done = False
+            stream_completed = False
+            try:
+                async for chunk in resp.aiter_bytes():
+                    tap.feed(chunk)
+                    yield chunk
+                stream_completed = True
+            except httpx.HTTPError as exc:
+                msg = self._scrubber.scrub_text(f"LLM stream failure: {exc}")
+                if raise_on_stream_error:
+                    raise ExternalGatewayError("llm_upstream_error", msg) from exc
+                raise ConnectionResetError(msg) from exc
+            finally:
+                if not settled_done:
+                    settled_done = True
+                    usage, resp_model, has_usage = tap.finalize()
+                    settled = self._settle_stream_usage(
+                        grant,
+                        usage=usage,
+                        has_usage=has_usage,
+                        model_for_pricing=resp_model or req_model or grant.model,
+                        status_code=status_code,
+                        is_token_count=is_token_count,
+                        incomplete_stream=not (stream_completed or tap.saw_terminal_event),
+                    )
+                    if on_settled is not None:
+                        on_settled(*settled)
+                await close_once()
+                self._untrack_inflight(grant.run_id, task)
+
+        return _iter_chunks()
+
+    async def forward_stream(
+        self,
+        *,
+        bearer_token: str,
+        provider: str,
+        inference_path: str,
+        body_bytes: bytes,
+        extra_headers: Mapping[str, str] | None = None,
+        query_string: str = "",
+        timeout_seconds: float = 300.0,
+        raise_on_stream_error: bool = True,
+        on_settled: Callable[[TokenUsage, int | None, CostBasis], None] | None = None,
+    ) -> StreamedProxyResponse:
+        """Stream unmodified inference request upstream and settle actual usage via Stream-Tee."""
+        grant = self._authenticate(bearer_token, provider)
+        if not _is_inference_path_allowed(provider, inference_path):
+            raise ForbiddenError(
+                "inference_path_forbidden",
+                f"Path {inference_path!r} is not an allowlisted inference endpoint.",
+            )
+        is_token_count = _is_token_count_path(provider, inference_path)
+        payload = _parse_json_request(body_bytes)
+        req_model = _resolve_requested_model(
+            provider=provider, inference_path=inference_path, payload=payload, grant=grant
+        )
+        safe_query = _sanitize_query_string(query_string)
+        self._admit_request(grant, is_token_count=is_token_count)
+        url, allowed_hosts = self._resolve_target(provider, inference_path)
+        if safe_query:
+            url = f"{url}?{safe_query}"
+        headers = _build_upstream_headers(provider, grant.secret_plaintext, extra_headers)
+        client, stream_cm, resp = await self._open_upstream_stream(
+            run_id=grant.run_id,
+            token=grant.token,
+            url=url,
+            allowed_hosts=allowed_hosts,
+            body_bytes=body_bytes,
+            headers=headers,
+            timeout_seconds=timeout_seconds,
+        )
+        closed = False
+
+        async def _close_once() -> None:
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            with self._lock:
+                unstarted = self._unstarted_closes.get(grant.run_id)
+                if unstarted is not None:
+                    unstarted.discard(_close_once)
+            await _close_stream_quietly(stream_cm, client)
+
+        with self._lock:
+            if self._token_by_run.get(grant.run_id) != grant.token:
+                active_now = False
+            else:
+                active_now = True
+                self._unstarted_closes.setdefault(grant.run_id, set()).add(_close_once)
+        if not active_now:
+            await _close_once()
+            raise UnauthorizedError(
+                "invalid_llm_proxy_token", "LLM proxy token was revoked before streaming."
+            )
+
+        body_iter = self._make_stream_iterator(
+            grant=grant,
+            resp=resp,
+            close_once=_close_once,
+            req_model=req_model,
+            is_token_count=is_token_count,
+            raise_on_stream_error=raise_on_stream_error,
+            on_settled=on_settled,
+        )
+        return StreamedProxyResponse(
+            status_code=resp.status_code,
+            content_type=resp.headers.get("content-type", "application/json"),
+            body_iter=body_iter,
+            aclose=_close_once,
+        )
 
     async def forward(
         self,
@@ -530,80 +814,30 @@ class LlmBudgetProxy:
         provider: str,
         inference_path: str,
         body_bytes: bytes,
-        timeout_seconds: float = 120.0,
+        extra_headers: Mapping[str, str] | None = None,
+        query_string: str = "",
+        timeout_seconds: float = 300.0,
     ) -> ProxyResponse:
-        """Validate grant, pin endpoint & model, reserve worst-case budget, and meter exact cost."""
-        grant = self._authenticate(bearer_token, provider)
-        if not _is_inference_path_allowed(provider, inference_path):
-            raise ForbiddenError(
-                "inference_path_forbidden",
-                f"Path {inference_path!r} is not an allowlisted inference endpoint.",
-            )
-        payload = _parse_json_request(body_bytes)
-        _assert_pinned_model(
+        """Collect `forward_stream` into a buffered `ProxyResponse` for non-streaming callers."""
+        settled_ref: list[tuple[TokenUsage, int | None, CostBasis]] = []
+        streamed = await self.forward_stream(
+            bearer_token=bearer_token,
             provider=provider,
             inference_path=inference_path,
-            payload=payload,
-            pinned_model=grant.model,
+            body_bytes=body_bytes,
+            extra_headers=extra_headers,
+            query_string=query_string,
+            timeout_seconds=timeout_seconds,
+            on_settled=lambda u, c, b: settled_ref.append((u, c, b)),
         )
-        base = self._overrides.get(provider) or PROVIDER_BASE_URLS.get(provider)
-        if not base:
-            raise ForbiddenError("unsupported_llm_provider", f"Unknown provider: {provider!r}")
-        url = f"{base.rstrip('/')}/{inference_path.lstrip('/')}"
-        if provider in self._overrides:
-            override_host = (urllib.parse.urlsplit(base).hostname or "").strip().lower()
-            allowed_hosts: tuple[str, ...] = (override_host,) if override_host else ()
-        else:
-            allowed_hosts = PROVIDER_ALLOWED_HOSTS[provider]
-        headers = {
-            "Content-Type": "application/json",
-            **_inject_provider_auth(provider, grant.secret_plaintext),
-        }
-
-        reserve_micros, clamped_body = self._reserve_budget_and_clamp_body(
-            grant,
-            provider=provider,
-            inference_path=inference_path,
-            payload=payload,
-            raw_body=body_bytes,
+        chunks = [chunk async for chunk in streamed.body_iter]
+        usage, cost_micros, basis = (
+            settled_ref[0] if settled_ref else (TokenUsage(), 0, "exact_proxy")
         )
-        reservation_released = False
-        current_task = asyncio.current_task()
-        if current_task is not None:
-            with self._lock:
-                self._inflight_tasks.setdefault(grant.run_id, set()).add(current_task)
-        try:
-            async with build_pinned_async_client(
-                allowed_hosts=allowed_hosts,
-                policy=self._ssrf_policy,
-                timeout_seconds=timeout_seconds,
-            ) as client:
-                resp = await client.post(url, content=clamped_body, headers=headers)
-            usage, cost_micros, basis = self._record_usage(
-                grant,
-                resp.content,
-                status_code=resp.status_code,
-                release_reserved_micros=reserve_micros,
-            )
-            reservation_released = True
-        except httpx.HTTPError as exc:
-            raise ExternalGatewayError(
-                "llm_upstream_error",
-                self._scrubber.scrub_text(f"LLM upstream failure: {exc}"),
-            ) from exc
-        finally:
-            if not reservation_released:
-                self._release_reserved(grant.run_id, reserve_micros)
-            if current_task is not None:
-                with self._lock:
-                    group = self._inflight_tasks.get(grant.run_id)
-                    if group is not None:
-                        group.discard(current_task)
-
         return ProxyResponse(
-            status_code=resp.status_code,
-            content_type=resp.headers.get("content-type", "application/json"),
-            body_bytes=resp.content,
+            status_code=streamed.status_code,
+            content_type=streamed.content_type,
+            body_bytes=b"".join(chunks),
             usage=usage,
             cost_micros=cost_micros,
             cost_basis=basis,

@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     from sourdough.domain.ports import SandboxProvider, SecretStore, WorkerPort
     from sourdough.platform.db import CompanyDatabase, WriteTransaction
     from sourdough.platform.egress.llm_proxy import LlmBudgetProxy
+    from sourdough.platform.egress.mcp_client import DiscoveredMcpTool
     from sourdough.platform.egress.ssrf import SsrfPolicy
     from sourdough.platform.secrets import SecretScrubber
 
@@ -208,6 +209,7 @@ class CompanyRuntime:
         worker_plane_url: str = "http://127.0.0.1:4311",
         internal_network: str = "none",
         is_production: bool = False,
+        settlement_grace_seconds: float = 10.0,
     ) -> None:
         """Bind all injected ports, locks, wakeup signal, and ephemeral token registry."""
         self.company_dir = company_dir.resolve()
@@ -223,29 +225,82 @@ class CompanyRuntime:
         self.worker_plane_url = worker_plane_url
         self.internal_network = internal_network
         self.is_production = is_production
+        self.settlement_grace_seconds = max(0.0, settlement_grace_seconds)
         self.workspace_git_lock = asyncio.Lock()
         self.wakeup_event = asyncio.Event()
         self.mcp_tokens = McpTokenRegistry()
-        self._mcp_tool_cache: dict[str, tuple[float, list[dict[str, object]]]] = {}
+        self._mcp_cache_lock = threading.RLock()
+        self._mcp_cache_gen = 0
+        self._mcp_tool_cache: dict[str, tuple[float, str, tuple[DiscoveredMcpTool, ...]]] = {}
         self._bg_kill_tasks: set[asyncio.Task[object]] = set()
 
+    def mcp_tool_cache_generation(self) -> int:
+        """Return current monotonic invalidation generation for the MCP discovery cache."""
+        with self._mcp_cache_lock:
+            return self._mcp_cache_gen
+
+    def get_cached_mcp_tools(
+        self, connector_id: str, *, fingerprint: str, now_ts: float, ttl_seconds: float = 60.0
+    ) -> tuple[DiscoveredMcpTool, ...] | None:
+        """Return cached MCP tools for `connector_id` if fingerprint matches within TTL."""
+        with self._mcp_cache_lock:
+            cached = self._mcp_tool_cache.get(connector_id)
+        if (
+            cached is not None
+            and cached[1] == fingerprint
+            and 0.0 <= (now_ts - cached[0]) < ttl_seconds
+        ):
+            return cached[2]
+        return None
+
+    def set_cached_mcp_tools(
+        self,
+        connector_id: str,
+        *,
+        fingerprint: str,
+        now_ts: float,
+        tools: tuple[DiscoveredMcpTool, ...],
+        expected_gen: int | None = None,
+    ) -> None:
+        """Cache sanitized MCP tool descriptors unless invalidated concurrently."""
+        with self._mcp_cache_lock:
+            if expected_gen is not None and expected_gen != self._mcp_cache_gen:
+                return
+            self._mcp_tool_cache[connector_id] = (now_ts, fingerprint, tools)
+
+    def invalidate_mcp_tool_cache(self, connector_id: str | None = None) -> None:
+        """Invalidate one connector's cached MCP tools (or all connectors if `None`)."""
+        with self._mcp_cache_lock:
+            self._mcp_cache_gen += 1
+            if connector_id is None:
+                self._mcp_tool_cache.clear()
+            else:
+                self._mcp_tool_cache.pop(connector_id, None)
+
     def schedule_run_termination(self, run_id: str) -> None:
-        """Stop inference and terminate the sandbox for a run leaving active execution."""
+        """Revoke MCP at `0ms` and allow a bounded single-turn drain before force-kill."""
         self.mcp_tokens.revoke_run(run_id)
-        self.llm_proxy.revoke_run(run_id)
+        if not self.worker.is_run_active(run_id):
+            self.llm_proxy.revoke_run(run_id)
+            return
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
+            self.llm_proxy.revoke_run(run_id)
             return
+        self.llm_proxy.set_drain_limit(run_id, remaining_calls=1)
 
-        async def _kill_soon() -> None:
-            await asyncio.sleep(0.02)
+        async def _drain_then_kill() -> None:
             try:
-                await self.worker.kill_run(run_id)
+                await self.worker.wait_or_kill_run(
+                    run_id, grace_seconds=self.settlement_grace_seconds
+                )
             except Exception:
-                logging.getLogger(__name__).exception("Failed to terminate settled run %s", run_id)
+                logging.getLogger(__name__).exception("Failed to drain/terminate run %s", run_id)
+            finally:
+                self.llm_proxy.revoke_run(run_id)
 
-        task: asyncio.Task[object] = loop.create_task(_kill_soon())
+        task: asyncio.Task[object] = loop.create_task(_drain_then_kill())
         self._bg_kill_tasks.add(task)
         task.add_done_callback(self._bg_kill_tasks.discard)
 

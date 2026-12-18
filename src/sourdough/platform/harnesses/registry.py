@@ -2,11 +2,94 @@
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, Final, Protocol
 
-from sourdough.domain.errors import NotFoundError
+from sourdough.domain.errors import ForbiddenError, NotFoundError, ValidationError
 from sourdough.domain.policy import validate_harness_slug
+
+_CLI_OPTION_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
+BASE_FORBIDDEN_OPTION_TOKENS: Final[frozenset[str]] = frozenset(
+    {
+        "mcp",
+        "sandbox",
+        "approval",
+        "approvals",
+        "permission",
+        "permissions",
+        "hook",
+        "hooks",
+        "shell",
+        "plugin",
+        "plugins",
+        "settings",
+        "setting",
+        "proxy",
+        "auth",
+        "policy",
+        "dangerously",
+    }
+)
+
+
+def _format_cli_flag_args(raw_key: str, flag: str, val: object) -> tuple[str, ...]:
+    if isinstance(val, bool):
+        return (flag,) if val else ()
+    if isinstance(val, (int, float)):
+        if isinstance(val, float) and not math.isfinite(val):
+            raise ValidationError("invalid_harness_option", f"Option {raw_key!r} must be finite.")
+        return (f"{flag}={val}",)
+    if isinstance(val, str):
+        if not val or val.startswith("-") or any(ord(ch) < 32 for ch in val):
+            raise ValidationError(
+                "invalid_harness_option",
+                f"Option {raw_key!r} must be a non-empty string without leading '-' or control "
+                "chars.",
+            )
+        return (f"{flag}={val}",)
+    raise ValidationError(
+        "invalid_harness_option", f"Option {raw_key!r} must be str, bool, int, or float."
+    )
+
+
+def build_cli_option_flags(
+    options: tuple[tuple[str, object], ...],
+    *,
+    driver_label: str,
+    forbidden_prefixes: tuple[str, ...],
+    forbidden_keys: frozenset[str],
+    forbidden_tokens: frozenset[str] = frozenset(),
+) -> tuple[str, ...]:
+    """Validate declarative CLI `harness_options` against security denylist and render `--flags`."""
+    flags: list[str] = []
+    seen: set[str] = set()
+    for raw_key, val in options:
+        norm = raw_key.strip().lower().replace("-", "_")
+        if not _CLI_OPTION_KEY_RE.fullmatch(norm):
+            raise ValidationError(
+                "invalid_harness_option", f"Invalid {driver_label} option key {raw_key!r}."
+            )
+        tokens = set(norm.split("_"))
+        if (
+            norm in forbidden_keys
+            or norm.startswith(forbidden_prefixes)
+            or norm.endswith("base_url")
+            or bool(tokens & forbidden_tokens)
+        ):
+            raise ForbiddenError(
+                "forbidden_harness_option",
+                f"{driver_label} option {raw_key!r} overrides a protected security boundary.",
+            )
+        if norm in seen:
+            raise ValidationError(
+                "invalid_harness_option", f"Duplicate {driver_label} option {raw_key!r}."
+            )
+        seen.add(norm)
+        flags.extend(_format_cli_flag_args(raw_key, f"--{norm.replace('_', '-')}", val))
+    return tuple(flags)
+
 
 if TYPE_CHECKING:
     from collections.abc import Mapping

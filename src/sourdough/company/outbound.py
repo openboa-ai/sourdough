@@ -70,6 +70,7 @@ if TYPE_CHECKING:
         WorkRecord,
     )
     from sourdough.platform.db import WriteTransaction
+    from sourdough.platform.egress.mcp_client import DiscoveredMcpTool
 
 
 def upsert_secret(
@@ -131,6 +132,8 @@ def upsert_secret(
         )
         row = tx.fetchone("SELECT * FROM secrets WHERE secret_id = ?", (sid,))
     rt.scrubber.register_secret(sid, plaintext)
+    if scope == "connector":
+        rt.invalidate_mcp_tool_cache()
     if row is None:
         raise NotFoundError("secret_not_found", "Upserted secret missing.")
     return row_to_secret(dict(row))
@@ -159,6 +162,7 @@ def revoke_secret(rt: CompanyRuntime, secret_id: str) -> SecretRecord:
         updated = tx.fetchone("SELECT * FROM secrets WHERE secret_id = ?", (secret_id,))
     rt.secret_store.delete(secret_id)
     rt.scrubber.revoke_secret(secret_id)
+    rt.invalidate_mcp_tool_cache()
     if updated is None:
         raise NotFoundError("secret_not_found", f"Secret {secret_id!r} missing.")
     return row_to_secret(dict(updated))
@@ -560,6 +564,7 @@ def update_connector(
             detail={"enabled": new_en, "pinned_tools_sha256": new_pin},
         )
         updated = tx.fetchone("SELECT * FROM connectors WHERE connector_id = ?", (connector_id,))
+    rt.invalidate_mcp_tool_cache(connector_id)
     if updated is None:
         raise NotFoundError("connector_not_found", f"Connector {connector_id!r} missing.")
     return row_to_connector(dict(updated))
@@ -589,15 +594,89 @@ def list_external_actions(
 
 
 def _load_connector_secret(rt: CompanyRuntime, connector: ConnectorRecord) -> str | None:
+    return _load_connector_secret_with_version(rt, connector)[0]
+
+
+_MCP_DISCOVERY_CACHE_TTL_SECONDS: Final[float] = 60.0
+
+
+def _connector_discovery_fingerprint(conn: ConnectorRecord, secret_ver: int) -> str:
+    return json.dumps(
+        {
+            "updated_at": conn.updated_at,
+            "base_url": conn.base_url,
+            "allowed_tools": conn.allowed_tools,
+            "pinned_tools_sha256": conn.pinned_tools_sha256,
+            "secret_id": conn.secret_id,
+            "secret_ver": secret_ver,
+        },
+        sort_keys=True,
+    )
+
+
+def _load_connector_secret_with_version(
+    rt: CompanyRuntime, connector: ConnectorRecord
+) -> tuple[str | None, int]:
     if connector.secret_id is None:
-        return None
+        return None, 0
     row = rt.db.fetchone("SELECT * FROM secrets WHERE secret_id = ?", (connector.secret_id,))
     if row is None:
         raise ForbiddenError("connector_secret_missing", "Connector secret record missing.")
     sec = row_to_secret(dict(row))
     if sec.scope != "connector" or sec.status != "active":
         raise ForbiddenError("connector_secret_invalid", "Connector secret revoked or wrong scope.")
-    return rt.secret_store.get(sec.secret_id, version=sec.version)
+    return rt.secret_store.get(sec.secret_id, version=sec.version), sec.version
+
+
+async def _discover_connector_tools_cached(
+    rt: CompanyRuntime,
+    *,
+    conn: ConnectorRecord,
+    now_ts: float,
+) -> tuple[DiscoveredMcpTool, ...] | None:
+    try:
+        secret, secret_ver = _load_connector_secret_with_version(rt, conn)
+    except ForbiddenError:
+        rt.invalidate_mcp_tool_cache(conn.connector_id)
+        return None
+    cache_fp = _connector_discovery_fingerprint(conn, secret_ver)
+    cached = rt.get_cached_mcp_tools(
+        conn.connector_id,
+        fingerprint=cache_fp,
+        now_ts=now_ts,
+        ttl_seconds=_MCP_DISCOVERY_CACHE_TTL_SECONDS,
+    )
+    if cached is not None:
+        return cached
+    cache_gen = rt.mcp_tool_cache_generation()
+    try:
+        disc = await discover_mcp_tools(
+            conn,
+            secret_plaintext=secret,
+            ssrf_policy=rt.ssrf_policy,
+            scrubber=rt.scrubber,
+        )
+    except McpRugPullError as exc:
+        rt.invalidate_mcp_tool_cache(conn.connector_id)
+        record_finding(
+            rt,
+            severity="critical",
+            title=f"MCP tool definition drift blocked: {conn.slug}",
+            summary=exc.message,
+            evidence=dict(exc.detail),
+            dedup_key=f"mcp_rug_pull:{conn.connector_id}",
+        )
+        return None
+    except ExternalGatewayError, ForbiddenError, ValidationError:
+        return None
+    rt.set_cached_mcp_tools(
+        conn.connector_id,
+        fingerprint=cache_fp,
+        now_ts=now_ts,
+        tools=disc.tools,
+        expected_gen=cache_gen,
+    )
+    return disc.tools
 
 
 async def discover_visible_mcp_tools(
@@ -606,13 +685,14 @@ async def discover_visible_mcp_tools(
     agent_id: str,
     mode: WorkMode = "execute",
 ) -> list[dict[str, object]]:
-    """Discover allowlisted `ext__<connector>__<tool>` descriptors respecting mode containment."""
+    """Discover allowlisted `ext__<connector>__<tool>` descriptors with 60s per-connector cache."""
     ag_row = rt.db.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
     if ag_row is None:
         return []
     agent = row_to_agent(dict(ag_row))
     company = get_company_required(rt)
     rows = rt.db.fetchall("SELECT * FROM connectors WHERE kind = 'mcp' AND enabled = 1")
+    now_ts = rt.clock.now().timestamp()
     tools_out: list[dict[str, object]] = []
     for row in rows:
         conn = row_to_connector(dict(row))
@@ -620,27 +700,10 @@ async def discover_visible_mcp_tools(
             continue
         if mode == "audit" and conn.slug not in company.policy.audit_allowed_read_connectors:
             continue
-        try:
-            secret = _load_connector_secret(rt, conn)
-            disc = await discover_mcp_tools(
-                conn,
-                secret_plaintext=secret,
-                ssrf_policy=rt.ssrf_policy,
-                scrubber=rt.scrubber,
-            )
-        except McpRugPullError as exc:
-            record_finding(
-                rt,
-                severity="critical",
-                title=f"MCP tool definition drift blocked: {conn.slug}",
-                summary=exc.message,
-                evidence=dict(exc.detail),
-                dedup_key=f"mcp_rug_pull:{conn.connector_id}",
-            )
+        discovered_tools = await _discover_connector_tools_cached(rt, conn=conn, now_ts=now_ts)
+        if discovered_tools is None:
             continue
-        except ExternalGatewayError, ForbiddenError, ValidationError:
-            continue
-        for t in disc.tools:
+        for t in discovered_tools:
             if mode in {"audit", "isolated_research"}:
                 risk, _ = classify_external_operation(
                     "MCP", t.name, conn.operation_rules, is_mcp=True

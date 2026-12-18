@@ -743,3 +743,448 @@ def test_rmtree_nofollow_force_cleans_chmod_0000_0500_without_following_symlinks
     sym_stage.chmod(0o500)
     rmtree_nofollow_force(sym_parent / "stage_via_sym")
     assert not sym_stage.exists()
+
+
+@pytest.mark.asyncio
+async def test_streaming_llm_proxy_zero_mutation_sse_count_tokens_and_0ms_cancel() -> None:
+    """Verify live SSE chunk streaming, query/header rules, count_tokens, and 0ms kill."""
+    import asyncio
+    import contextlib
+    import http.server
+    import threading
+    import time
+
+    from sourdough.domain.errors import ForbiddenError, UnauthorizedError
+    from sourdough.platform.egress.llm_proxy import LlmBudgetProxy, RegisteredProxyGrant
+    from sourdough.platform.egress.ssrf import SsrfPolicy
+    from sourdough.platform.secrets import SecretScrubber
+
+    chunk2_gate = threading.Event()
+    seen_requests: list[tuple[str, dict[str, str], bytes]] = []
+
+    class _StreamHandler(http.server.BaseHTTPRequestHandler):
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length else b""
+            hdrs = {k.lower(): v for k, v in self.headers.items()}
+            seen_requests.append((self.path, hdrs, raw))
+            if self.path.startswith("/v1/messages/count_tokens"):
+                body = b'{"input_tokens": 1234}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(
+                b'data: {"type":"message_start","message":{"model":"claude-3-5-haiku-latest",'
+                b'"usage":{"input_tokens":400,"cache_read_input_tokens":50}}}\n\n'
+            )
+            self.wfile.flush()
+            chunk2_gate.wait(timeout=3.0)
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError, OSError):
+                self.wfile.write(
+                    b'data: {"type":"message_delta","usage":{"output_tokens":120}}\n\n'
+                    b"data: [DONE]\n\n"
+                )
+                self.wfile.flush()
+
+        def log_message(self, format: str, *args: object) -> None:
+            del format, args
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StreamHandler)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        proxy = LlmBudgetProxy(
+            ssrf_policy=SsrfPolicy(is_production=False, allow_dev_loopback=True),
+            scrubber=SecretScrubber(),
+            base_url_overrides={"anthropic": base_url, "google": base_url},
+        )
+        proxy.register_run(
+            RegisteredProxyGrant(
+                token="stream-tok",
+                run_id="run_stream_1",
+                work_id="wrk_1",
+                agent_id="agt_1",
+                provider="anthropic",
+                model="claude-3-5-haiku-latest",
+                secret_plaintext="sk-ant-real-secret",
+                budget_remaining_micros=10_000_000,
+            )
+        )
+        # 1) `/v1/messages/count_tokens` works at $0 and NEVER marks `unpriced_tokens`
+        cnt = await proxy.forward(
+            bearer_token="stream-tok",
+            provider="anthropic",
+            inference_path="v1/messages/count_tokens",
+            body_bytes=b'{"model":"claude-3-5-haiku-latest","messages":[]}',
+        )
+        assert cnt.status_code == 200
+        assert cnt.cost_micros == 0
+        assert cnt.cost_basis == "exact_proxy"
+        _, spent_after_cnt, unpriced_after_cnt = proxy.get_run_telemetry("run_stream_1")
+        assert spent_after_cnt == 0
+        assert unpriced_after_cnt is False
+
+        # 2) True SSE chunk streaming delivers chunk 1 BEFORE upstream sends chunk 2,
+        #    preserves request body byte-for-byte, and forwards allowlisted beta headers only
+        req_payload = b'{"model":"claude-3-5-haiku-latest","stream":true,"messages":[]}'
+        streamed = await proxy.forward_stream(
+            bearer_token="stream-tok",
+            provider="anthropic",
+            inference_path="v1/messages",
+            body_bytes=req_payload,
+            extra_headers={
+                "anthropic-beta": "prompt-caching-2024-07-31",
+                "anthropic-version": "2025-01-01",
+                "authorization": "Bearer spoofed-client-auth",
+                "x-evil-header": "drop-me",
+                "accept": "text/event-stream\xe9",
+            },
+        )
+        chunks: list[bytes] = []
+        aiter = streamed.body_iter.__aiter__()
+        first_chunk = await asyncio.wait_for(aiter.__anext__(), timeout=2.0)
+        assert b"message_start" in first_chunk
+        chunks.append(first_chunk)
+        # Chunk 1 arrived BEFORE chunk2_gate was released -> true streaming!
+        chunk2_gate.set()
+        chunks.extend([rest async for rest in aiter])
+        assert b"message_delta" in b"".join(chunks)
+        usage, spent, unpriced = proxy.get_run_telemetry("run_stream_1")
+        assert (usage.input_tokens, usage.cached_input_tokens, usage.output_tokens) == (
+            400,
+            50,
+            120,
+        )
+        assert spent is not None
+        assert spent > 0
+        assert unpriced is False
+        _, last_hdrs, last_body = seen_requests[-1]
+        assert last_body == req_payload
+        assert last_hdrs.get("anthropic-beta") == "prompt-caching-2024-07-31"
+        assert last_hdrs.get("anthropic-version") == "2025-01-01"
+        assert last_hdrs.get("x-api-key") == "sk-ant-real-secret"
+        assert "authorization" not in last_hdrs
+        assert "x-evil-header" not in last_hdrs
+
+        # 2b) Token-count during single-turn drain does NOT consume the closing inference slot
+        proxy.set_drain_limit("run_stream_1", remaining_calls=1)
+        cnt_drain = await proxy.forward(
+            bearer_token="stream-tok",
+            provider="anthropic",
+            inference_path="v1/messages/count_tokens",
+            body_bytes=b'{"model":"claude-3-5-haiku-latest","messages":[]}',
+        )
+        assert cnt_drain.status_code == 200
+        closing = await proxy.forward(
+            bearer_token="stream-tok",
+            provider="anthropic",
+            inference_path="v1/messages",
+            body_bytes=req_payload,
+        )
+        assert closing.status_code == 200
+        with pytest.raises(UnauthorizedError) as exc_dr:
+            await proxy.forward(
+                bearer_token="stream-tok",
+                provider="anthropic",
+                inference_path="v1/messages",
+                body_bytes=req_payload,
+            )
+        assert exc_dr.value.code == "run_draining"
+
+        # 2c) Revocation between `forward_stream()` return and first chunk yields 0 bytes
+        proxy.register_run(
+            RegisteredProxyGrant(
+                token="race-tok",
+                run_id="run_race_1",
+                work_id="wrk_race",
+                agent_id="agt_1",
+                provider="anthropic",
+                model="claude-3-5-haiku-latest",
+                secret_plaintext="sk-ant-real-secret",
+                budget_remaining_micros=10_000_000,
+            )
+        )
+        raced = await proxy.forward_stream(
+            bearer_token="race-tok",
+            provider="anthropic",
+            inference_path="v1/messages",
+            body_bytes=req_payload,
+        )
+        proxy.revoke_run("run_race_1")
+        leaked = [c async for c in raced.body_iter]
+        assert leaked == []
+
+        # 2d) Interrupted stream before terminal usage preserves raw tokens as uncertain
+        #     (never exact_proxy), while `[DONE]` flushed before TCP EOF settles cleanly.
+        proxy.register_run(
+            RegisteredProxyGrant(
+                token="flush-tok",
+                run_id="run_flush_1",
+                work_id="wrk_flush",
+                agent_id="agt_1",
+                provider="anthropic",
+                model="claude-3-5-haiku-latest",
+                secret_plaintext="sk-ant-real-secret",
+                budget_remaining_micros=10_000_000,
+            )
+        )
+        chunk2_gate.clear()
+        flush_stream = await proxy.forward_stream(
+            bearer_token="flush-tok",
+            provider="anthropic",
+            inference_path="v1/messages",
+            body_bytes=req_payload,
+        )
+        got_first = asyncio.Event()
+
+        async def _read_until_block() -> None:
+            async for chunk in flush_stream.body_iter:
+                if b"message_start" in chunk:
+                    got_first.set()
+
+        reader_task = asyncio.create_task(_read_until_block())
+        await asyncio.wait_for(got_first.wait(), timeout=2.0)
+        # Revoked before terminal SSE event -> preserves raw tokens, marks uncertain (cost=None)!
+        proxy.revoke_run("run_flush_1")
+        await proxy.flush_run_streams("run_flush_1")
+        with contextlib.suppress(asyncio.CancelledError):
+            await reader_task
+        f_usage, f_spent, f_unpriced = proxy.get_run_telemetry("run_flush_1")
+        assert f_usage.input_tokens == 400
+        assert f_spent is None
+        assert f_unpriced is True
+        chunk2_gate.set()
+
+        # Re-register stream-tok (drain consumed its slot above) for cancellation check below
+        proxy.register_run(
+            RegisteredProxyGrant(
+                token="stream-tok",
+                run_id="run_stream_1",
+                work_id="wrk_1",
+                agent_id="agt_1",
+                provider="anthropic",
+                model="claude-3-5-haiku-latest",
+                secret_plaintext="sk-ant-real-secret",
+                budget_remaining_micros=10_000_000,
+            )
+        )
+
+        # 3) Google query passthrough forwards `?alt=sse` and blocks `key=` spoofing
+        proxy.register_run(
+            RegisteredProxyGrant(
+                token="goog-tok",
+                run_id="run_goog_1",
+                work_id="wrk_g",
+                agent_id="agt_1",
+                provider="google",
+                model="gemini-2.5-pro",
+                secret_plaintext="AIza-real-secret",
+                budget_remaining_micros=10_000_000,
+            )
+        )
+        with pytest.raises(ForbiddenError) as exc_q:
+            await proxy.forward(
+                bearer_token="goog-tok",
+                provider="google",
+                inference_path="v1beta/models/gemini-2.5-pro:streamGenerateContent",
+                body_bytes=b'{"contents":[]}',
+                query_string="alt=sse&key=spoofed",
+            )
+        assert exc_q.value.code == "forbidden_query_param"
+        chunk2_gate.set()
+        await proxy.forward(
+            bearer_token="goog-tok",
+            provider="google",
+            inference_path="v1beta/models/gemini-2.5-pro:streamGenerateContent",
+            body_bytes=b'{"contents":[]}',
+            query_string="alt=sse",
+        )
+        assert seen_requests[-1][0].endswith(":streamGenerateContent?alt=sse")
+
+        # 4) 0ms `revoke_run` severs an active in-flight SSE stream immediately
+        chunk2_gate.clear()
+        streamed_cancel = await proxy.forward_stream(
+            bearer_token="stream-tok",
+            provider="anthropic",
+            inference_path="v1/messages",
+            body_bytes=req_payload,
+        )
+
+        async def _consume_all() -> None:
+            async for _ in streamed_cancel.body_iter:
+                pass
+
+        consume_task = asyncio.create_task(_consume_all())
+        await asyncio.sleep(0.05)
+        proxy.revoke_run("run_stream_1")
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(consume_task, timeout=1.0)
+        with pytest.raises(UnauthorizedError):
+            await proxy.forward(
+                bearer_token="stream-tok",
+                provider="anthropic",
+                inference_path="v1/messages",
+                body_bytes=req_payload,
+            )
+    finally:
+        chunk2_gate.set()
+        time.sleep(0.01)
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_harness_option_passthrough_security_denylist_and_oci_defaults(
+    tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Harnesses forward safe options while blocking security overrides; OCI uses 4g/exec /tmp."""
+    from sourdough.domain.errors import ForbiddenError, ValidationError
+    from sourdough.platform.harnesses.claude import ClaudeHarnessDriver
+    from sourdough.platform.harnesses.codex import CodexHarnessDriver
+    from sourdough.platform.harnesses.gemini import GeminiHarnessDriver
+
+    guest = GuestPaths(work_dir="/workspace", config_dir="/run/sourdough", tmp_dir="/tmp")
+
+    def _spec(harness: str, opts: tuple[tuple[str, object], ...]) -> WorkerRunSpec:
+        return WorkerRunSpec(
+            run_id="run_opt",
+            work_id="wrk_opt",
+            agent_id="agt_opt",
+            agent_slug="eng",
+            harness=harness,
+            harness_options=opts,
+            model="gpt-6.2-sol",
+            mode="execute",
+            prompt="run",
+            work_dir=tmp_path,
+            company_clone_dir=None,
+            worker_plane_url="http://127.0.0.1:4311",
+            mcp_token="mcp-tok",
+            llm_proxy_token="llm-tok",
+            llm_provider="openai",
+            log_path=tmp_path / "opt.jsonl",
+            timeout_seconds=60,
+            trace_id="0" * 32,
+            writable=True,
+            internal_network="none",
+        )
+
+    # Codex: forwards arbitrary safe scalar/section keys, blocks security overrides
+    codex_inv = CodexHarnessDriver().prepare_invocation(
+        _spec(
+            "codex",
+            (
+                ("reasoning_effort", "high"),
+                ("verbosity", "low"),
+                ("code_mode", True),
+                ("features.multi_agent", True),
+                ("agents.max_threads", 6),
+            ),
+        ),
+        guest,
+    )
+    cfg = dict(codex_inv.staged_files)["config.toml"]
+    assert 'model_reasoning_effort = "high"' in cfg
+    assert 'verbosity = "low"' in cfg
+    assert "[features]" in cfg
+    assert "code_mode = true" in cfg
+    assert "multi_agent = true" in cfg
+    assert "[agents]" in cfg
+    assert "max_threads = 6" in cfg
+    for bad_key in (
+        "mcp_servers.evil",
+        "sandbox_mode",
+        "approval_policy",
+        "hooks.pre",
+        "openai_base_url",
+        "chatgpt_base_url",
+        "model_provider",
+        "model",
+        "agents.model",
+        "features.enable_mcp_apps",
+        "features.network_proxy",
+        "features.plugins",
+    ):
+        with pytest.raises(ForbiddenError) as exc_c:
+            CodexHarnessDriver().prepare_invocation(_spec("codex", ((bad_key, "x"),)), guest)
+        assert exc_c.value.code == "forbidden_harness_option"
+    with pytest.raises(ValidationError):
+        CodexHarnessDriver().prepare_invocation(
+            _spec("codex", (("features", "x"), ("code_mode", True))), guest
+        )
+
+    # Claude: forwards safe `--flag=val` flags, blocks security overrides & flag injection
+    claude_inv = ClaudeHarnessDriver().prepare_invocation(
+        _spec("claude", (("effort", "high"), ("max_turns", 30), ("fallback_model", "sonnet"))),
+        guest,
+    )
+    assert "--effort=high" in claude_inv.command
+    assert "--max-turns=30" in claude_inv.command
+    assert "--fallback-model=sonnet" in claude_inv.command
+    for bad_key in (
+        "mcp_config",
+        "permission_mode",
+        "allowed_tools",
+        "settings",
+        "model",
+        "add_dir",
+        "allow_dangerously_skip_permissions",
+        "plugin_dir",
+    ):
+        with pytest.raises(ForbiddenError) as exc_cl:
+            ClaudeHarnessDriver().prepare_invocation(_spec("claude", ((bad_key, "x"),)), guest)
+        assert exc_cl.value.code == "forbidden_harness_option"
+    with pytest.raises(ValidationError):
+        ClaudeHarnessDriver().prepare_invocation(
+            _spec("claude", (("no_session_persistence", "--settings=/tmp/evil.json"),)), guest
+        )
+
+    # Gemini: forwards safe CLI flags, blocks security overrides & flag injection
+    gem_inv = GeminiHarnessDriver().prepare_invocation(
+        _spec("gemini", (("debug", True), ("checkpointing", True))), guest
+    )
+    assert "--debug" in gem_inv.command
+    assert "--checkpointing" in gem_inv.command
+    for bad_key in (
+        "settings",
+        "mcp_servers",
+        "approval_mode",
+        "yolo",
+        "model",
+        "allowed_mcp_server_names",
+        "experimental_acp",
+        "policy",
+        "extension",
+    ):
+        with pytest.raises(ForbiddenError) as exc_g:
+            GeminiHarnessDriver().prepare_invocation(_spec("gemini", ((bad_key, "x"),)), guest)
+        assert exc_g.value.code == "forbidden_harness_option"
+    with pytest.raises(ValidationError):
+        GeminiHarnessDriver().prepare_invocation(
+            _spec("gemini", (("debug", "--include-directories=/etc"),)), guest
+        )
+
+    # OCI defaults: 4g RAM, 4 CPU, 1024 PIDs, exec-capable 1g /tmp while keeping read-only + caps
+    monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
+    oci = OciSandboxProvider(company_id="cmp_def", user="1000:1000")
+    argv = oci.build_run_argv(
+        container_name="sd-def-1",
+        work_dir=tmp_path,
+        command=("echo", "hi"),
+        writable=True,
+        network="none",
+    )
+    assert argv[argv.index("--memory") + 1] == "4g"
+    assert argv[argv.index("--cpus") + 1] == "4"
+    assert argv[argv.index("--pids-limit") + 1] == "1024"
+    tmpfs_val = argv[argv.index("--tmpfs") + 1]
+    assert tmpfs_val == "/tmp:rw,nosuid,nodev,size=1g"
+    assert "noexec" not in tmpfs_val
+    assert "--read-only" in argv
+    assert "--cap-drop=ALL" in argv
