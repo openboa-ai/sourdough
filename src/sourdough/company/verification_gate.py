@@ -167,7 +167,11 @@ def _check_landing_rejection_tx(
             f"Cannot land changeset for terminal work {work.work_id} ({work.status}).",
         )
     raw_r = json.loads(chg.check_receipt_json) if chg.check_receipt_json else {}
-    sub_seq = raw_r.get("submitted_update_seq") if isinstance(raw_r, dict) else None
+    sub_seq = (
+        raw_r["submitted_update_seq"]
+        if isinstance(raw_r, dict) and "submitted_update_seq" in raw_r
+        else (raw_r.get("expected_update_seq") if isinstance(raw_r, dict) else None)
+    )
     if (
         isinstance(sub_seq, int)
         and not isinstance(sub_seq, bool)
@@ -1206,6 +1210,7 @@ async def submit_git_push(
             "checks": receipts,
             "changed_paths": list(changed_paths),
             "submit_action": eff_action,
+            "close_work_done": (tier != "tier0_auto" and eff_action == "complete"),
             "ref_name": ref_name,
             "submitted_update_seq": ctx.observed_update_seq,
         },
@@ -1912,6 +1917,18 @@ async def undo_changeset(
     return rec, False
 
 
+def _extract_close_work_done(receipt_json: str | None) -> bool:
+    if not receipt_json:
+        return True
+    try:
+        parsed = json.loads(receipt_json)
+    except json.JSONDecodeError:
+        return True
+    if isinstance(parsed, dict) and isinstance(parsed.get("close_work_done"), bool):
+        return bool(parsed["close_work_done"])
+    return _extract_submit_action(receipt_json) == "complete"
+
+
 async def converge_merging_changesets(rt: CompanyRuntime) -> int:
     """Crash recovery (`start == recover`): converge `status='merging'` rows via Git trailers."""
     rows = rt.db.fetchall("SELECT * FROM changesets WHERE status = 'merging'")
@@ -1938,7 +1955,7 @@ async def converge_merging_changesets(rt: CompanyRuntime) -> int:
                     """,
                     (found_sha, now, chg.changeset_id),
                 )
-                if _extract_submit_action(chg.check_receipt_json) == "complete":
+                if _extract_close_work_done(chg.check_receipt_json):
                     cur = tx.execute(
                         """
                         UPDATE work

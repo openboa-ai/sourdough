@@ -5120,6 +5120,91 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
         assert w_ov_post is not None
         assert str(w_ov_post["status"]) == "queued"
 
+        # - Codex PR #478 P1/P2 regressions:
+        #   1) Tier-0 Phase B->C crash recovery converges changeset='merged' WITHOUT closing work!
+        from sourdough.company.verification_gate import converge_merging_changesets
+
+        w_t0c = create_work(
+            rt,
+            title="Tier-0 crash recovery preserves continuation",
+            instructions="Push Tier-0 then simulate Phase B->C crash",
+            origin="founder",
+            trust_level="founder",
+            agent_id=ops.agent_id,
+        )
+        ctx_t0c = await bind_running_run_ctx(
+            rt, work_id=w_t0c.work_id, agent_id=ops.agent_id, agent_slug="ops"
+        )
+        (ctx_t0c.work_clone_dir / "docs").mkdir(exist_ok=True)
+        (ctx_t0c.work_clone_dir / "docs" / "t0_crash.md").write_text("ok\n", encoding="utf-8")
+        sub_t0c = await commit_and_submit_clone(rt, ctx=ctx_t0c, action="complete")
+        assert sub_t0c["status"] == "merged"
+        chg_t0c_id = str(sub_t0c["changeset_id"])
+        msha_t0c = str(sub_t0c["merge_sha"])
+        # Extract Sourdough-Merge-Id trailer from Git and rewind SQLite row to status='merging'
+        _, commit_msg_out, _ = await run_git(
+            ("-C", co_ws.root_path, "show", "-s", "--format=%B", msha_t0c)
+        )
+        mrg_id_line = next(
+            ln for ln in commit_msg_out.splitlines() if ln.startswith("Sourdough-Merge-Id: ")
+        )
+        mrg_id_val = mrg_id_line.split(": ", 1)[1].strip()
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                "UPDATE changesets SET status = 'merging', merge_sha = NULL, "
+                "pending_merge_id = ? WHERE changeset_id = ?",
+                (mrg_id_val, chg_t0c_id),
+            )
+        assert await converge_merging_changesets(rt) == 1
+        chg_t0c_row = rt.db.fetchone(
+            "SELECT status, merge_sha FROM changesets WHERE changeset_id = ?", (chg_t0c_id,)
+        )
+        w_t0c_row = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_t0c.work_id,))
+        assert chg_t0c_row is not None
+        assert str(chg_t0c_row["status"]) == "merged"
+        assert str(chg_t0c_row["merge_sha"]) == msha_t0c
+        assert w_t0c_row is not None
+        assert str(w_t0c_row["status"]) == "running"
+
+        #   2) Pre-upgrade receipt with legacy `expected_update_seq` still rejects stale steer!
+        w_leg = create_work(
+            rt,
+            title="Legacy receipt freshness",
+            instructions="Check expected_update_seq fallback",
+            origin="founder",
+            trust_level="founder",
+            agent_id=ops.agent_id,
+        )
+        ctx_leg = await bind_running_run_ctx(
+            rt, work_id=w_leg.work_id, agent_id=ops.agent_id, agent_slug="ops"
+        )
+        leg_chg_id = new_id("changeset")
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                """
+                INSERT INTO changesets (
+                    changeset_id, work_id, run_id, workspace_id, agent_id, base_sha,
+                    checked_sha, status, check_receipt_json, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending_audit', ?, ?, ?)
+                """,
+                (
+                    leg_chg_id,
+                    w_leg.work_id,
+                    ctx_leg.run_id,
+                    co_ws.workspace_id,
+                    ops.agent_id,
+                    co_head,
+                    co_head,
+                    json.dumps({"expected_update_seq": 0, "changed_paths": ["docs/x.md"]}),
+                    rt.now_iso(),
+                    rt.now_iso(),
+                ),
+            )
+        steer_work(rt, work_id=w_leg.work_id, note="Steered after pre-upgrade receipt")
+        with pytest.raises(ConflictError) as exc_leg:
+            await land_changeset_three_step(rt, changeset_id=leg_chg_id)
+        assert exc_leg.value.code == "stale_context"
+
         # 4) P1-2 & P1-4: Auth/pause checked BEFORE body read; submit_attempts capped pre-unpack!
         worker_app = create_worker_app(rt)
         async with httpx.AsyncClient(
