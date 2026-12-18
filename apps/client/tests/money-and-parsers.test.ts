@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseBriefingSnapshot } from "../src/api/types.ts";
+import {
+  parseAgentList,
+  parseBriefingSnapshot,
+  parseEventEnvelope,
+  parseWorkList,
+} from "../src/api/types.ts";
 import { formatLosslessJson, formatMicrosUsd, formatShortTimestamp } from "../src/shared/money.ts";
 
 test("formatMicrosUsd uses exact integer micro-USD formatting without float drift", () => {
@@ -96,4 +101,56 @@ test("boundary parsers validate canonical Briefing snapshots including nullable 
   assert.equal(briefing.spend.daily_spent_micros, 1_500_000);
 
   assert.throws(() => parseBriefingSnapshot({ company_id: "cmp_01" }), /Briefing arrays missing/);
+});
+
+test("work, agent, and SSE boundary parsers validate canonical server envelopes", () => {
+  const works = parseWorkList({
+    items: [
+      {
+        work_id: "wrk_01",
+        title: "Daily reconciliation",
+        status: "running",
+        agent_id: "agt_01",
+        priority: 2,
+        updated_at: "2026-12-18T16:10:00Z",
+        completed_at: null,
+      },
+    ],
+  });
+  assert.equal(works.length, 1);
+  assert.equal(works[0]?.priority, 2);
+
+  const agents = parseAgentList({
+    items: [
+      {
+        agent_id: "agt_01",
+        slug: "analyst",
+        name: "Analyst",
+        status: "active",
+        harness: "codex",
+        model: "gpt-6-luna",
+      },
+    ],
+  });
+  assert.equal(agents[0]?.slug, "analyst");
+
+  const ev = parseEventEnvelope(
+    "42",
+    JSON.stringify({
+      event_type: "proposal.created",
+      occurred_at: "2026-12-18T16:01:00Z",
+      payload: { proposal_id: "prp_01", meta: { count: 2 } },
+    }),
+  );
+  assert.equal(ev?.event_id, "42");
+  assert.equal(ev?.cursor_id, "42");
+  assert.equal(ev?.event_type, "proposal.created");
+  assert.match(ev?.summary ?? "", /meta=\{"count":2\}/);
+
+  const synthetic = parseEventEnvelope(
+    "",
+    JSON.stringify({ event_type: "heartbeat", occurred_at: "2026-12-18T16:02:00Z", payload: {} }),
+  );
+  assert.equal(synthetic?.cursor_id, null);
+  assert.equal(parseEventEnvelope("43", "not-json"), null);
 });

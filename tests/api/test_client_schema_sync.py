@@ -10,8 +10,14 @@ import httpx
 import pytest
 from scripts.generate_client_schema import OUTPUT_PATH, render_client_schema
 
-from sourdough.api.schemas import BriefingResponse, ProposalResponse
-from sourdough.company.company import init_company
+from sourdough.api.schemas import (
+    AgentListResponse,
+    BriefingResponse,
+    ProposalResponse,
+    WorkListResponse,
+)
+from sourdough.company.company import create_agent, init_company
+from sourdough.company.work import create_work
 from sourdough.server import ServerConfig, SourdoughServer
 
 if TYPE_CHECKING:
@@ -25,14 +31,30 @@ def test_generated_client_schema_is_in_sync() -> None:
 
 
 @pytest.mark.asyncio
-async def test_live_briefing_and_proposal_resolve_conform_to_canonical_schema(
+async def test_live_control_plane_responses_conform_to_canonical_schema(
     tmp_path: pathlib.Path,
 ) -> None:
-    """Live Briefing and Proposal CAS resolution responses validate strictly."""
+    """Live Briefing, Work, Agents, and Proposal CAS responses validate strictly."""
     srv = SourdoughServer(ServerConfig(company_dir=tmp_path / "company"))
     try:
         rt = srv.runtime
         await init_company(rt, name="Schema Parity Co")
+        agent = create_agent(
+            rt,
+            slug="analyst",
+            name="Analyst",
+            mandate="Verify reports",
+            harness="codex",
+            model="gpt-6-luna",
+        )
+        create_work(
+            rt,
+            title="Check ledger",
+            instructions="Verify daily totals",
+            origin="founder",
+            trust_level="founder",
+            agent_id=agent.agent_id,
+        )
         payload_json = json.dumps({"scope": "monthly_limit"}, sort_keys=True)
         payload_sha = hashlib.sha256(payload_json.encode("utf-8")).hexdigest()
         now = rt.now_iso()
@@ -67,6 +89,15 @@ async def test_live_briefing_and_proposal_resolve_conform_to_canonical_schema(
             briefing_resp = await client.get("/api/v1/briefing", headers=headers)
             assert briefing_resp.status_code == 200
             briefing = BriefingResponse.model_validate(briefing_resp.json())
+
+            work_resp = await client.get("/api/v1/work", headers=headers)
+            assert work_resp.status_code == 200
+            works = WorkListResponse.model_validate(work_resp.json())
+
+            agents_resp = await client.get("/api/v1/agents", headers=headers)
+            assert agents_resp.status_code == 200
+            agents = AgentListResponse.model_validate(agents_resp.json())
+
             resolve_resp = await client.post(
                 "/api/v1/proposals/prp_company_level_01/resolve",
                 headers=headers,
@@ -80,6 +111,9 @@ async def test_live_briefing_and_proposal_resolve_conform_to_canonical_schema(
             resolved = ProposalResponse.model_validate(resolve_resp.json())
         assert briefing.company_name == "Schema Parity Co"
         assert briefing.pending_proposals[0].work_id is None
+        assert len(works.items) == 1
+        assert works.items[0].agent_id == agent.agent_id
+        assert len(agents.items) == 1
         assert resolved.status == "approved"
     finally:
         srv.db.close()

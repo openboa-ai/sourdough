@@ -30,11 +30,28 @@ export type ProposalStatus = (typeof PROPOSAL_STATUSES)[number];
 export const FULFILLMENT_STATUSES = ["none", "pending", "completed", "failed"] as const;
 export type FulfillmentStatus = (typeof FULFILLMENT_STATUSES)[number];
 
+export const WORK_STATUSES = [
+  "queued",
+  "running",
+  "waiting",
+  "blocked",
+  "done",
+  "failed",
+  "cancelled",
+] as const;
+export type WorkStatus = (typeof WORK_STATUSES)[number];
+
+export const AGENT_STATUSES = ["active", "paused", "retired"] as const;
+export type AgentStatus = (typeof AGENT_STATUSES)[number];
+
 export const RESOLUTION_ACTIONS = ["approve", "steer", "reject", "reconcile"] as const;
 export type ResolutionAction = (typeof RESOLUTION_ACTIONS)[number];
 
 export const RECONCILE_OUTCOMES = ["succeeded", "failed"] as const;
 export type ReconcileOutcome = (typeof RECONCILE_OUTCOMES)[number];
+
+export const WORK_PRIORITIES = [1, 2, 3] as const;
+export type WorkPriority = (typeof WORK_PRIORITIES)[number];
 
 export interface BriefingCountsResponse {
   readonly running: number;
@@ -88,9 +105,59 @@ export interface BriefingResponse {
   readonly spend: BriefingSpendResponse;
 }
 
+export interface WorkSummaryResponse {
+  readonly work_id: string;
+  readonly title: string;
+  readonly status: WorkStatus;
+  readonly agent_id: string | null;
+  readonly priority: WorkPriority;
+  readonly updated_at: string;
+  readonly completed_at: string | null;
+}
+
+export interface WorkListResponse {
+  readonly items: readonly WorkSummaryResponse[];
+}
+
+export interface AgentSummaryResponse {
+  readonly agent_id: string;
+  readonly slug: string;
+  readonly name: string;
+  readonly status: AgentStatus;
+  readonly harness: string;
+  readonly model: string;
+}
+
+export interface AgentListResponse {
+  readonly items: readonly AgentSummaryResponse[];
+}
+
 export interface ResolveProposalRequest {
   readonly action: ResolutionAction;
   readonly expected_payload_sha256: string;
   readonly resolution_note?: string;
   readonly reconcile_outcome?: ReconcileOutcome | null;
+}
+
+export interface CreateWorkRequest {
+  readonly title: string;
+  readonly instructions: string;
+  readonly agent_id?: string | null;
+  readonly agent_slug?: string | null;
+  readonly workspace_id?: string | null;
+  readonly workspace_slug?: string | null;
+  readonly partition_key?: string | null;
+  readonly priority?: WorkPriority;
+  readonly available_at?: string | null;
+  readonly claim_key?: string | null;
+  readonly depends_on?: readonly string[];
+  readonly max_tree_cost_micros?: number | null;
+}
+
+export interface SteerWorkRequest {
+  readonly note: string;
+}
+
+export interface CancelWorkRequest {
+  readonly reason?: string;
 }

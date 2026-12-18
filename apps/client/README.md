@@ -1,12 +1,13 @@
 # Sourdough Web Client (`apps/client`)
 
-Domain-neutral presentation tier for supervising an autonomous Sourdough Server over the headless `/api/v1` HTTP contract. See [PRINCIPLES.md](../../PRINCIPLES.md), [TypeScript Contract](AGENTS.md), and [Operating Model & Calm Briefing](../../docs/company-os/operating-model.md#6-crash-convergence-start--recover--calm-briefing) for the 99%-absence `Briefing`, 3-state `Presence`, and `0ms` Company Pause model.
+Domain-neutral presentation tier for supervising an autonomous Sourdough Server over the headless `/api/v1` HTTP and `/api/v1/events` SSE contract. See [PRINCIPLES.md](../../PRINCIPLES.md), [TypeScript Contract](AGENTS.md), and [Operating Model & Calm Briefing](../../docs/company-os/operating-model.md#6-crash-convergence-start--recover--calm-briefing) for the 99%-absence `Briefing`, 3-state `Presence`, and `0ms` Company Pause model.
 
 ## Surfaces Included
 
 - **In-Memory Loopback Connect:** Authenticates directly to the loopback Control Plane using the operator `host.token` held strictly in browser memory (never persisted to browser storage, cookies, URLs, or proxy headers).
 - **Calm `$0`-LLM Briefing:** Live 3-state `Presence`, exact integer micro-USD spend (`daily_spent_micros`, `monthly_spent_micros`, `financial_committed_micros`), active work counts, and `HonestRealityTray` disclosure whenever paused or degraded.
 - **Pending Human Stops (`ApprovalFolio`):** Strict `expected_payload_sha256` CAS resolution (`approve`, `steer`, `reject`, `reconcile`) with verified host `Receipt` records and raw payload inspection.
+- **Work Board & Live Control Plane Log:** Founder work direction (`POST /api/v1/work`), steering, cancellation, recent verified completions, and authenticated `fetch()` SSE event streaming (zero tokens in URLs).
 - **`0ms` Company Pause / Resume:** Immediate token revocation and scheduled-dispatch halt with confirmation dialog.
 
 ## UI development with Yogurt
