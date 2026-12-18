@@ -1,0 +1,32 @@
+{
+  "name": "@openboa/sourdough-client",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview --host 127.0.0.1",
+    "lint": "biome check src tests vite.config.ts",
+    "format": "biome format --write src tests vite.config.ts",
+    "typecheck": "tsc --noEmit",
+    "check:yogurt": "npx --no-install yogurt check",
+    "test:arch": "node --test tests/architecture.test.mjs",
+    "test:unit": "node --experimental-strip-types --test tests/money-and-parsers.test.ts",
+    "verify": "npm run lint && npm run typecheck && npm run check:yogurt && npm run test:arch && npm run test:unit && npm run build"
+  },
+  "dependencies": {
+    "@openboa/yogurt": "https://github.com/openboa-ai/yogurt/releases/download/v2.0.0/openboa-yogurt-2.0.0.tgz",
+    "react": "19.2.0",
+    "react-dom": "19.2.0"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.10",
+    "@types/node": "22.19.1",
+    "@types/react": "19.2.10",
+    "@types/react-dom": "19.2.2",
+    "@vitejs/plugin-react": "6.0.1",
+    "typescript": "5.9.3",
+    "vite": "8.3.8"
+  }
+}

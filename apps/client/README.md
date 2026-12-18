@@ -1,11 +1,41 @@
 # Sourdough Web Client (`apps/client`)
 
-Domain-neutral presentation tier for supervising an autonomous Sourdough Server over the headless `/api/v1` HTTP/SSE API. See [PRINCIPLES.md](../../PRINCIPLES.md), [TypeScript Contract](AGENTS.md), and [Operating Model & Calm Briefing](../../docs/company-os/operating-model.md#6-crash-convergence-start--recover--calm-briefing) for the 99%-absence `Briefing` and 3-state `Presence` model.
+Domain-neutral presentation tier for supervising an autonomous Sourdough Server over the headless `/api/v1` HTTP contract. See [PRINCIPLES.md](../../PRINCIPLES.md), [TypeScript Contract](AGENTS.md), and [Operating Model & Calm Briefing](../../docs/company-os/operating-model.md#6-crash-convergence-start--recover--calm-briefing) for the 99%-absence `Briefing`, 3-state `Presence`, and `0ms` Company Pause model.
 
-## Design System
+## Surfaces Included
 
-Built strictly on `@openboa/yogurt` + `@ui-sdk/react` with semantic neutral surface tokens and automated Yogurt compliance (`npm run check:yogurt`).
+- **In-Memory Loopback Connect:** Authenticates directly to the loopback Control Plane using the operator `host.token` held strictly in browser memory (never persisted to browser storage, cookies, URLs, or proxy headers).
+- **Calm `$0`-LLM Briefing:** Live 3-state `Presence`, exact integer micro-USD spend (`daily_spent_micros`, `monthly_spent_micros`, `financial_committed_micros`), active work counts, and `HonestRealityTray` disclosure whenever paused or degraded.
+- **`0ms` Company Pause / Resume:** Immediate token revocation and scheduled-dispatch halt with confirmation dialog.
 
-## Status
+## UI development with Yogurt
 
-Reserved for the `@openboa/yogurt` presentation client targeting the headless `/api/v1` HTTP and `/api/v1/events` SSE contract. Follow [AGENTS.md](AGENTS.md) when rebuilding the client package.
+This app uses Yogurt's shared components, tokens, and composition rules. Its [Yogurt configuration][config] declares the UI surfaces.
+
+[config]: ./yogurt.config.json
+
+### Install the UI SDK
+
+For Web, the dependency lock pins `@openboa/yogurt` to `https://github.com/openboa-ai/yogurt/releases/download/v2.0.0/openboa-yogurt-2.0.0.tgz`.
+
+```sh
+cd apps/client
+npm ci
+npx --no-install yogurt check
+```
+
+### Local Development & Verification
+
+Start a Sourdough Control Plane (`sourdough up --company-dir <dir> --port 4310`), then launch the local Vite client bound strictly to loopback `127.0.0.1` (`cors: false`) and paste `<company_dir>/host.token` in the browser connect screen:
+
+```sh
+cd apps/client
+npm run dev
+```
+
+Run the full client verification suite (Biome lint/format, strict TypeScript, Yogurt SDK check, structural DAG tests, unit tests, and production Vite bundle):
+
+```sh
+cd apps/client
+npm run verify
+```
