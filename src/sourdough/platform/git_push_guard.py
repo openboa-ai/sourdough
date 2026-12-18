@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import pathlib
 import re
 from typing import TYPE_CHECKING, Final
@@ -63,6 +64,32 @@ async def _write_stdin_closed(stdin: asyncio.StreamWriter | None, stdin_bytes: b
         stdin.close()
 
 
+async def _cleanup_git_rpc_proc(
+    proc: asyncio.subprocess.Process, tasks: Sequence[asyncio.Task[object]]
+) -> None:
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    if proc.stdin is not None:
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            with contextlib.suppress(OSError, TimeoutError):
+                async with asyncio.timeout(2.0):
+                    while await stream.read(65_536):
+                        pass
+    if proc.returncode is None:
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(2.0):
+                await proc.wait()
+
+
 async def run_git_rpc(
     args: Sequence[str],
     *,
@@ -79,26 +106,25 @@ async def run_git_rpc(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
+    t_in: asyncio.Task[None] = asyncio.create_task(_write_stdin_closed(proc.stdin, stdin_bytes))
+    t_out: asyncio.Task[bytes] = asyncio.create_task(
+        _read_stream_bounded(proc.stdout, limit=max_stdout_bytes, err_code="git_response_too_large")
+    )
+    t_err: asyncio.Task[bytes] = asyncio.create_task(
+        _read_stream_bounded(
+            proc.stderr, limit=MAX_GIT_STDERR_BYTES, err_code="git_stderr_too_large"
+        )
+    )
+    tasks: tuple[asyncio.Task[object], ...] = (t_in, t_out, t_err)
     try:
         async with asyncio.timeout(DEFAULT_GIT_TIMEOUT_SECONDS):
-            _, out_b, err_b = await asyncio.gather(
-                _write_stdin_closed(proc.stdin, stdin_bytes),
-                _read_stream_bounded(
-                    proc.stdout, limit=max_stdout_bytes, err_code="git_response_too_large"
-                ),
-                _read_stream_bounded(
-                    proc.stderr, limit=MAX_GIT_STDERR_BYTES, err_code="git_stderr_too_large"
-                ),
-            )
+            _, out_b, err_b = await asyncio.gather(t_in, t_out, t_err)
             rc = await proc.wait()
     except TimeoutError as exc:
-        proc.kill()
-        await proc.wait()
+        await _cleanup_git_rpc_proc(proc, tasks)
         raise InvariantError("git_rpc_timeout", "Git Smart-HTTP subprocess timed out.") from exc
     except BaseException:
-        if proc.returncode is None:
-            proc.kill()
-            await proc.wait()
+        await _cleanup_git_rpc_proc(proc, tasks)
         raise
     return rc, out_b, err_b.decode("utf-8", errors="replace")
 

@@ -8,6 +8,7 @@ import datetime as dt
 import logging
 import os
 import pathlib
+import stat
 from typing import TYPE_CHECKING, Final
 
 from sourdough.company.memory import build_lazy_memory_index, run_sleep_time_memory_gc
@@ -646,15 +647,27 @@ def _persist_sandbox_bases_tx(
 
 
 def _read_text_nofollow(path: pathlib.Path) -> str | None:
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NOFOLLOW", 0)
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+    )
     try:
         fd = os.open(str(path), flags)
     except OSError:
         return None
     try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
         with os.fdopen(fd, "rb") as fh:
+            fd = -1
             return fh.read(256 * 1024).decode("utf-8")
     except OSError, UnicodeDecodeError:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         return None
 
 

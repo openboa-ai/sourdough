@@ -5232,11 +5232,32 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
         _, br_out, _ = await run_git(("-C", str(pre_clone), "symbolic-ref", "--short", "HEAD"))
         assert br_out.strip() == "main"
 
-        #   4) Bounded `run_git_rpc` stdout cap kills runaway Git output; Worker Plane Git read
-        #      rate & concurrency limits return 429 cleanly!
+        #   3b) Hostile FIFO at `.git/config` is rejected immediately without blocking!
+        import os
+
+        fifo_clone = tmp_path / "fifo_clone"
+        (fifo_clone / ".git").mkdir(parents=True)
+        os.mkfifo(fifo_clone / ".git" / "config")
+        assert (
+            _ensure_reused_clone_git_remote(
+                fifo_clone,
+                remote_url="http://sourdough.local/git/company.git",
+                default_branch="main",
+                base_sha=co_head,
+            )
+            is False
+        )
+
+        #   4) Bounded `run_git_rpc` stdout cap drains & kills buffered multi-MiB output cleanly;
+        #      Worker Plane Git read rate & concurrency limits return 429 cleanly!
+        big_file = tmp_path / "big_blob.bin"
+        big_file.write_bytes(b"Z" * (1_500_000))
+        _, big_blob_sha, _ = await run_git(
+            ("-C", str(pre_clone), "hash-object", "-w", str(big_file))
+        )
         with pytest.raises(ValidationError) as exc_big_out:
             await run_git_rpc(
-                ("-C", co_ws.root_path, "cat-file", "-p", co_head),
+                ("-C", str(pre_clone), "cat-file", "-p", big_blob_sha.strip()),
                 max_stdout_bytes=16,
             )
         assert exc_big_out.value.code == "git_response_too_large"
