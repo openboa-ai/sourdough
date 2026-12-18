@@ -29,7 +29,6 @@ from sourdough.platform.db import CompanyDatabase
 from sourdough.platform.egress.llm_proxy import LlmBudgetProxy
 from sourdough.platform.egress.ssrf import SsrfPolicy
 from sourdough.platform.harnesses.runner import HarnessWorker, build_default_registry
-from sourdough.platform.sandbox.apple_container import AppleContainerSandboxProvider
 from sourdough.platform.sandbox.host_os import HostOsSandboxProvider
 from sourdough.platform.sandbox.in_container import ContainerSandboxProvider
 from sourdough.platform.sandbox.oci import DEFAULT_OCI_IMAGE, OciSandboxProvider
@@ -40,7 +39,7 @@ if TYPE_CHECKING:
 
     from sourdough.domain.ports import SandboxProvider
 
-SandboxMode = Literal["auto", "oci", "apple", "host", "container"]
+SandboxMode = Literal["auto", "oci", "host", "container"]
 logger = logging.getLogger("sourdough.server")
 
 
@@ -89,10 +88,6 @@ def build_sandbox_provider(cfg: ServerConfig, *, company_tag: str) -> SandboxPro
         return OciSandboxProvider(
             company_id=company_tag, image=cfg.oci_image, runtime=cfg.oci_runtime
         )
-    if cfg.sandbox == "apple":
-        return AppleContainerSandboxProvider(
-            company_id=company_tag, image=cfg.oci_image, is_production=cfg.is_production
-        )
     if cfg.sandbox == "host":
         return HostOsSandboxProvider(company_dir=cfg.company_dir, is_production=cfg.is_production)
     if cfg.sandbox == "container":
@@ -114,7 +109,6 @@ def build_sandbox_provider(cfg: ServerConfig, *, company_tag: str) -> SandboxPro
         lambda: OciSandboxProvider(
             company_id=company_tag, image=cfg.oci_image, runtime=cfg.oci_runtime
         ),
-        lambda: AppleContainerSandboxProvider(company_id=company_tag, image=cfg.oci_image),
         lambda: HostOsSandboxProvider(company_dir=cfg.company_dir, is_production=False),
     ):
         try:
@@ -274,7 +268,7 @@ def build_server_parser() -> argparse.ArgumentParser:
     parser.add_argument("--worker-port", type=int, default=4311, help="Worker Plane bind port.")
     parser.add_argument(
         "--sandbox",
-        choices=("auto", "oci", "apple", "host", "container"),
+        choices=("auto", "oci", "host", "container"),
         default="auto",
         help="Sandbox provider backend.",
     )

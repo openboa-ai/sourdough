@@ -11,21 +11,30 @@ from typing import TYPE_CHECKING, Final
 
 from sourdough.company.memory import build_lazy_memory_index, run_sleep_time_memory_gc
 from sourdough.company.runtime import (
+    TERMINAL_WORK_STATUSES,
     ActiveRunContext,
     CompanyRuntime,
     add_budget_window,
+    destroy_work_sandbox,
     get_company_required,
     read_budget_window,
     row_to_agent,
     row_to_secret,
     row_to_work,
+    sweep_terminal_sandboxes,
     write_audit,
 )
 from sourdough.company.triggers import evaluate_due_triggers
 from sourdough.company.work import append_work_update_tx, wake_dependent_works_tx
 from sourdough.company.workspaces import get_workspace_by_id, get_workspace_by_slug
 from sourdough.domain.clock import format_utc, utc_day_key, utc_month_key
-from sourdough.domain.errors import ConflictError, NotFoundError
+from sourdough.domain.errors import (
+    ConflictError,
+    ForbiddenError,
+    InvariantError,
+    NotFoundError,
+    ValidationError,
+)
 from sourdough.domain.ids import new_ephemeral_token, new_id, new_trace_id
 from sourdough.domain.scheduling import compute_audit_daily_cap_micros, select_next_dispatchable
 from sourdough.domain.types import (
@@ -38,7 +47,8 @@ from sourdough.domain.types import (
     WorkRecord,
 )
 from sourdough.platform.egress.llm_proxy import RegisteredProxyGrant
-from sourdough.platform.git_cli import clone_standalone, resolve_ref_sha
+from sourdough.platform.git_cli import clone_standalone, resolve_ref_sha, sync_or_detect_overlap
+from sourdough.platform.harnesses.registry import try_parse_session_id
 from sourdough.platform.host_files import rmtree_nofollow_force
 
 if TYPE_CHECKING:
@@ -291,6 +301,7 @@ def _select_dispatchable_from_db(
             w
             for w in queued
             if w.agent_id in agents
+            and not rt.is_work_active(w.work_id)
             and _has_budget_headroom(rt, tx, company=company, agent=agents[w.agent_id], work=w)
         ]
         picked = select_next_dispatchable(
@@ -465,9 +476,26 @@ _ISOLATED_RESEARCH_DISCIPLINE_BLOCK: Final[str] = (
 )
 
 
-async def _build_run_prompt(rt: CompanyRuntime, *, work: WorkRecord, agent: AgentRecord) -> str:
+async def _build_run_prompt(
+    rt: CompanyRuntime,
+    *,
+    work: WorkRecord,
+    agent: AgentRecord,
+    resume_session_id: str | None = None,
+) -> str:
     if agent.harness == "scripted":
         return work.instructions
+    if resume_session_id is not None:
+        new_updates = [u for u in work.updates if u.seq > work.harness_session_update_seq]
+        updates_block = "\n".join(f"- [seq={u.seq}] ({u.kind}) {u.note}" for u in new_updates[-20:])
+        body = (
+            f"## New Updates Since Last Turn\n{updates_block}\n"
+            if updates_block
+            else "Continue from your preserved workspace and conversation state.\n"
+        )
+        return (
+            f"# Resumed Work `{work.work_id}` (latest_update_seq={work.latest_update_seq})\n{body}"
+        )
     mem_index = (
         ""
         if work.mode in {"audit", "isolated_research"}
@@ -577,6 +605,166 @@ async def _prepare_run_clones(
     return work, base_sha, work_clone, company_clone, company_base_sha
 
 
+_REBASE_FORCING_UPDATE_KINDS: Final[frozenset[str]] = frozenset(
+    {"merge_conflict", "proposal_fulfillment_failed", "proposal_merge_conflict"}
+)
+
+
+async def _can_reuse_persistent_clone(
+    repo_path: pathlib.Path, clone_dir: pathlib.Path, saved_base_sha: str | None
+) -> str | None:
+    if (
+        not saved_base_sha
+        or clone_dir.is_symlink()
+        or not (clone_dir / ".git").is_dir()
+        or (clone_dir / ".git").is_symlink()
+    ):
+        return None
+    try:
+        return await resolve_ref_sha(repo_path, saved_base_sha)
+    except NotFoundError, ValidationError, InvariantError:
+        return None
+
+
+def _persist_sandbox_bases_tx(
+    rt: CompanyRuntime, work_id: str, base_sha: str, company_base_sha: str | None
+) -> None:
+    with rt.db.write_tx() as tx:
+        tx.execute(
+            "UPDATE work SET sandbox_base_sha = ?, sandbox_company_base_sha = ? WHERE work_id = ?",
+            (base_sha, company_base_sha, work_id),
+        )
+
+
+async def _sync_or_reclone_persistent_repo(
+    rt: CompanyRuntime,
+    *,
+    work: WorkRecord,
+    ws: WorkspaceRecord,
+    clone_dir: pathlib.Path,
+    saved_base_sha: str | None,
+    wip_ref: str | None,
+    force_rebase: bool,
+    company_workspace: bool = False,
+) -> tuple[WorkRecord, str]:
+    repo_path = pathlib.Path(ws.root_path)
+    current_head = await resolve_ref_sha(repo_path, f"refs/heads/{ws.default_branch}")
+    reused_sha = await _can_reuse_persistent_clone(repo_path, clone_dir, saved_base_sha)
+    overlap: tuple[str, ...] = ()
+    sync_failed = False
+    if reused_sha is not None and not force_rebase:
+        if reused_sha == current_head:
+            return work, current_head
+        try:
+            synced, overlap = await sync_or_detect_overlap(
+                repo_path,
+                clone_dir,
+                rt.staging_dir,
+                old_base_sha=reused_sha,
+                new_base_sha=current_head,
+            )
+        except ForbiddenError, ValidationError, InvariantError, OSError:
+            synced, overlap, sync_failed = False, (), True
+        if synced:
+            return work, current_head
+
+    rmtree_nofollow_force(clone_dir)
+    if await clone_standalone(repo_path, clone_dir, commit_sha=current_head, wip_ref=wip_ref):
+        refreshed = _record_wip_conflict_tx(
+            rt, work_id=work.work_id, base_sha=current_head, company_workspace=company_workspace
+        )
+        return (refreshed or work), current_head
+    if reused_sha is not None and (overlap or force_rebase or sync_failed):
+        ws_label = "company workspace" if company_workspace else "workspace"
+        note = (
+            f"Local {ws_label} edits overlapped newer main ({current_head[:8]}) on "
+            f"{list(overlap)[:5]}; reset to {current_head[:8]}."
+            if overlap
+            else f"Reset {ws_label} to current main ({current_head[:8]}) after conflict/rebase."
+        )
+        with rt.db.write_tx() as tx:
+            work = append_work_update_tx(
+                rt,
+                tx,
+                work_id=work.work_id,
+                actor_type="system",
+                actor_id="scheduler",
+                kind="workspace_rebased",
+                note=note,
+            )
+    return work, current_head
+
+
+async def _prepare_persistent_work_sandbox(
+    rt: CompanyRuntime, *, work: WorkRecord, ws: WorkspaceRecord, company_ws: WorkspaceRecord
+) -> tuple[WorkRecord, str, pathlib.Path, pathlib.Path | None, str | None, pathlib.Path, bool]:
+    sandbox_root = rt.sandboxes_dir / work.work_id
+    work_clone, harness_home = sandbox_root / "repo", sandbox_root / "harness-home"
+    await rt.sandbox.provision_sandbox(work.work_id)
+
+    reused_sha = await _can_reuse_persistent_clone(
+        pathlib.Path(ws.root_path), work_clone, work.sandbox_base_sha
+    )
+    if reused_sha is not None:
+        harness_home.mkdir(mode=0o700, parents=True, exist_ok=True)
+        force_rebase = any(
+            u.seq > work.harness_session_update_seq and u.kind in _REBASE_FORCING_UPDATE_KINDS
+            for u in work.updates
+        )
+        work, base_sha = await _sync_or_reclone_persistent_repo(
+            rt,
+            work=work,
+            ws=ws,
+            clone_dir=work_clone,
+            saved_base_sha=work.sandbox_base_sha,
+            wip_ref=work.wip_ref,
+            force_rebase=force_rebase,
+        )
+        company_clone: pathlib.Path | None = None
+        company_base_sha: str | None = None
+        if ws.kind == "attached_git":
+            company_clone = sandbox_root / "company"
+            work, company_base_sha = await _sync_or_reclone_persistent_repo(
+                rt,
+                work=work,
+                ws=company_ws,
+                clone_dir=company_clone,
+                saved_base_sha=work.sandbox_company_base_sha,
+                wip_ref=work.company_wip_ref,
+                force_rebase=force_rebase,
+                company_workspace=True,
+            )
+        if base_sha != work.sandbox_base_sha or company_base_sha != work.sandbox_company_base_sha:
+            _persist_sandbox_bases_tx(rt, work.work_id, base_sha, company_base_sha)
+        return work, base_sha, work_clone, company_clone, company_base_sha, harness_home, True
+
+    rmtree_nofollow_force(sandbox_root)
+    sandbox_root.mkdir(parents=True, exist_ok=True)
+    harness_home.mkdir(mode=0o700, exist_ok=True)
+    work, base_sha, work_clone, company_clone, company_base_sha = await _prepare_run_clones(
+        rt, work=work, ws=ws, company_ws=company_ws, run_clone_root=sandbox_root
+    )
+    _persist_sandbox_bases_tx(rt, work.work_id, base_sha, company_base_sha)
+    return work, base_sha, work_clone, company_clone, company_base_sha, harness_home, False
+
+
+async def _settle_run_sandbox(
+    rt: CompanyRuntime,
+    *,
+    is_persistent: bool,
+    work_id: str,
+    ephemeral_root: pathlib.Path,
+) -> None:
+    if not is_persistent:
+        rmtree_nofollow_force(ephemeral_root)
+        return
+    w_row = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (work_id,))
+    if w_row is None or str(w_row["status"]) in TERMINAL_WORK_STATUSES:
+        await destroy_work_sandbox(rt, work_id)
+    else:
+        await rt.sandbox.hibernate_sandbox(work_id)
+
+
 async def execute_claimed_run(
     rt: CompanyRuntime,
     *,
@@ -585,11 +773,14 @@ async def execute_claimed_run(
     run_id: str,
     trace_id: str,
 ) -> None:
-    """Prepare dual-plane standalone clones, register `0ms` tokens, execute `WorkerPort`, settle."""
+    """Prepare work-scoped or clean-room sandbox, register `0ms` tokens, run, and settle."""
+    is_persistent = work.mode == "execute"
     run_clone_root = rt.clones_dir / run_id
     mcp_token = new_ephemeral_token()
     llm_token: str | None = None
     finalized = False
+    used_resume = False
+    rt.mark_work_active(work.work_id)
     try:
         with rt.db.write_tx() as tx:
             company = get_company_required(rt, tx=tx)
@@ -605,13 +796,45 @@ async def execute_claimed_run(
                     for scope_key, cap, db_settled in shared_scopes
                 ),
             )
-        work, base_sha, work_clone, company_clone, company_base_sha = await _prepare_run_clones(
-            rt,
-            work=work,
-            ws=ws,
-            company_ws=company_ws,
-            run_clone_root=run_clone_root,
+        harness_home: pathlib.Path | None = None
+        resumed_sandbox = False
+        if is_persistent:
+            (
+                work,
+                base_sha,
+                work_clone,
+                company_clone,
+                company_base_sha,
+                harness_home,
+                resumed_sandbox,
+            ) = await _prepare_persistent_work_sandbox(rt, work=work, ws=ws, company_ws=company_ws)
+        else:
+            work, base_sha, work_clone, company_clone, company_base_sha = await _prepare_run_clones(
+                rt,
+                work=work,
+                ws=ws,
+                company_ws=company_ws,
+                run_clone_root=run_clone_root,
+            )
+
+        run_live = rt.db.fetchone(
+            """
+            SELECT r.status AS run_status, w.status AS work_status, c.status AS company_status
+            FROM runs r
+            JOIN work w ON w.work_id = r.work_id
+            JOIN company c ON c.singleton_slot = 1
+            WHERE r.run_id = ?
+            """,
+            (run_id,),
         )
+        if (
+            run_live is None
+            or str(run_live["run_status"]) != "running"
+            or str(run_live["work_status"]) != "running"
+            or str(run_live["company_status"]) != "active"
+        ):
+            finalized = True
+            return
 
         ctx = ActiveRunContext(
             token=mcp_token,
@@ -649,7 +872,20 @@ async def execute_claimed_run(
                 )
             )
 
-        prompt = await _build_run_prompt(rt, work=work, agent=agent)
+        can_resume = (
+            is_persistent
+            and resumed_sandbox
+            and work.harness_session_id is not None
+            and work.harness_session_harness == agent.harness
+            and work.harness_session_agent_id == agent.agent_id
+            and harness_home is not None
+            and harness_home.is_dir()
+        )
+        resume_session_id = work.harness_session_id if can_resume else None
+        used_resume = resume_session_id is not None
+        prompt = await _build_run_prompt(
+            rt, work=work, agent=agent, resume_session_id=resume_session_id
+        )
 
         spec = WorkerRunSpec(
             run_id=run_id,
@@ -670,18 +906,37 @@ async def execute_claimed_run(
             log_path=rt.logs_dir / f"{run_id}.jsonl",
             timeout_seconds=company.policy.default_lease_seconds,
             trace_id=trace_id,
-            writable=(work.mode != "audit"),
+            writable=(work.mode != "isolated_research"),
             internal_network=rt.internal_network,
             is_production=rt.is_production,
             allow_host_auth=(not rt.is_production and not has_vault_provider),
+            harness_home_dir=harness_home,
+            resume_session_id=resume_session_id,
+            persistent_home=is_persistent,
         )
         res = await rt.worker.run(spec)
-        _finalize_run(rt, work=work, agent=agent, run_id=run_id, trace_id=trace_id, res=res)
+        _finalize_run(
+            rt,
+            work=work,
+            agent=agent,
+            run_id=run_id,
+            trace_id=trace_id,
+            res=res,
+            used_resume_session=used_resume,
+        )
         finalized = True
     except BaseException as exc:
         if not finalized:
             err_res = _build_exception_run_result(rt, run_id=run_id, exc=exc)
-            _finalize_run(rt, work=work, agent=agent, run_id=run_id, trace_id=trace_id, res=err_res)
+            _finalize_run(
+                rt,
+                work=work,
+                agent=agent,
+                run_id=run_id,
+                trace_id=trace_id,
+                res=err_res,
+                used_resume_session=used_resume,
+            )
         if isinstance(exc, asyncio.CancelledError):
             raise
         logger.exception("execute_claimed_run failed for run_id=%s", run_id)
@@ -689,8 +944,50 @@ async def execute_claimed_run(
         rt.mcp_tokens.revoke_run(run_id)
         rt.llm_proxy.revoke_run(run_id)
         rt.llm_proxy.mark_run_settled(run_id)
-        rmtree_nofollow_force(run_clone_root)
-        rt.signal_wakeup()
+        try:
+            await _settle_run_sandbox(
+                rt,
+                is_persistent=is_persistent,
+                work_id=work.work_id,
+                ephemeral_root=run_clone_root,
+            )
+        except Exception:
+            logger.exception("Failed to settle sandbox for work_id=%s", work.work_id)
+        finally:
+            rt.unmark_work_active(work.work_id)
+            rt.signal_wakeup()
+
+
+def _update_work_session_tx(
+    tx: WriteTransaction,
+    *,
+    work: WorkRecord,
+    agent: AgentRecord,
+    res: WorkerRunResult,
+    used_resume_session: bool,
+    run_owned: bool,
+    persisted_status: str,
+) -> None:
+    if work.mode != "execute" or (not run_owned and persisted_status != "completed"):
+        return
+    if used_resume_session and persisted_status != "completed" and not res.killed:
+        tx.execute(
+            "UPDATE work SET harness_session_id = NULL, harness_session_harness = NULL, "
+            "harness_session_agent_id = NULL WHERE work_id = ?",
+            (work.work_id,),
+        )
+        return
+    if persisted_status != "completed":
+        return
+    ag_row = tx.fetchone("SELECT mandate FROM agents WHERE agent_id = ?", (agent.agent_id,))
+    if ag_row is None or str(ag_row["mandate"]) != agent.mandate:
+        return
+    if (parsed_sid := try_parse_session_id(res.session_id)) is not None:
+        tx.execute(
+            "UPDATE work SET harness_session_id = ?, harness_session_harness = ?, "
+            "harness_session_agent_id = ?, harness_session_update_seq = ? WHERE work_id = ?",
+            (parsed_sid, agent.harness, agent.agent_id, work.latest_update_seq, work.work_id),
+        )
 
 
 def _finalize_run(
@@ -701,6 +998,7 @@ def _finalize_run(
     run_id: str,
     trace_id: str,
     res: WorkerRunResult,
+    used_resume_session: bool = False,
 ) -> None:
     now_dt = rt.clock.now()
     now_iso = format_utc(now_dt)
@@ -832,6 +1130,16 @@ def _finalize_run(
                         wake_dependent_works_tx(
                             rt, tx, finished_work_ids=(work.work_id,), terminal_status="failed"
                         )
+        _update_work_session_tx(
+            tx,
+            work=work,
+            agent=agent,
+            res=res,
+            used_resume_session=used_resume_session,
+            run_owned=run_owned,
+            persisted_status=persisted_status,
+        )
+
         write_audit(
             rt,
             tx,
@@ -865,6 +1173,7 @@ class WorkScheduler:
         self._poll_interval = poll_interval_seconds
         self._gc_interval = dt.timedelta(seconds=memory_gc_interval_seconds)
         self._last_gc_at: dt.datetime | None = None
+        self._last_sandbox_sweep_at: dt.datetime | None = None
         self._stop = asyncio.Event()
         self._loop_task: asyncio.Task[None] | None = None
         self._run_tasks: set[asyncio.Task[None]] = set()
@@ -914,6 +1223,12 @@ class WorkScheduler:
             task.add_done_callback(self._run_tasks.discard)
             launched += 1
         now_dt = self._rt.clock.now()
+        if (
+            self._last_sandbox_sweep_at is None
+            or (now_dt - self._last_sandbox_sweep_at) >= self._gc_interval
+        ):
+            self._last_sandbox_sweep_at = now_dt
+            await sweep_terminal_sandboxes(self._rt)
         if (
             launched == 0
             and not self._run_tasks

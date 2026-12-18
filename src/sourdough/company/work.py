@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Final
 from sourdough.company.runtime import (
     CompanyRuntime,
     add_budget_window,
+    destroy_work_sandbox,
     get_company_required,
     read_budget_window,
     row_to_agent,
@@ -578,6 +579,8 @@ async def cancel_work_cascade(
         rt.mcp_tokens.revoke_run(rid)
         rt.llm_proxy.revoke_run(rid)
         await rt.worker.kill_run(rid)
+    for cid in cancelled_ids:
+        await destroy_work_sandbox(rt, cid)
 
     if updated_root is None:
         raise NotFoundError("work_not_found", f"Work {work_id!r} missing.")

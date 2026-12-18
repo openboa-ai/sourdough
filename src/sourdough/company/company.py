@@ -15,6 +15,7 @@ from sourdough.company.runtime import (
     row_to_agent,
     row_to_audit,
     row_to_company,
+    sweep_terminal_sandboxes,
     write_audit,
 )
 from sourdough.company.verification_gate import converge_merging_changesets
@@ -31,6 +32,7 @@ from sourdough.domain.types import (
     CompanyRecord,
 )
 from sourdough.platform.git_cli import init_bare_company_repo
+from sourdough.platform.harnesses.runner import scrub_harness_home_ephemeral_files
 from sourdough.platform.host_files import rmtree_nofollow_force
 
 if TYPE_CHECKING:
@@ -363,6 +365,17 @@ def update_agent(
             """,
             (new_status, new_mandate, new_budget, new_conc, now, agent_id),
         )
+        if new_mandate != cur.mandate:
+            tx.execute(
+                """
+                UPDATE work
+                SET harness_session_id = NULL, harness_session_harness = NULL,
+                    harness_session_agent_id = NULL, updated_at = ?
+                WHERE agent_id = ? AND status NOT IN ('done', 'no_op', 'failed', 'cancelled')
+                  AND harness_session_id IS NOT NULL
+                """,
+                (now, agent_id),
+            )
         if new_status == "retired":
             tx.execute(
                 "UPDATE triggers SET enabled = 0, updated_at = ? WHERE agent_id = ?",
@@ -527,6 +540,16 @@ async def resume_company(rt: CompanyRuntime) -> CompanyRecord:
     return resumed
 
 
+def _scrub_all_persistent_harness_homes(rt: CompanyRuntime) -> None:
+    if not rt.sandboxes_dir.is_dir() or rt.sandboxes_dir.is_symlink():
+        return
+    for child in list(rt.sandboxes_dir.iterdir()):
+        if child.is_dir() and not child.is_symlink():
+            harness_home = child / "harness-home"
+            if harness_home.is_dir() and not harness_home.is_symlink():
+                scrub_harness_home_ephemeral_files(harness_home)
+
+
 async def start_recover(rt: CompanyRuntime) -> dict[str, int]:
     """Unified crash convergence (`start == recover`) executed unconditionally on every startup."""
     reaped_sandboxes = await rt.sandbox.reap_orphans()
@@ -534,6 +557,7 @@ async def start_recover(rt: CompanyRuntime) -> dict[str, int]:
         if ephemeral_dir.is_dir():
             for child in list(ephemeral_dir.iterdir()):
                 rmtree_nofollow_force(child)
+    _scrub_all_persistent_harness_homes(rt)
 
     # Re-hydrate active secrets into scrubber
     for secret_row in rt.db.fetchall("SELECT * FROM secrets WHERE status = 'active'"):
@@ -602,9 +626,10 @@ async def start_recover(rt: CompanyRuntime) -> dict[str, int]:
 
     settled_proposals = await settle_pending_fulfillments(rt)
     retired_work_cancelled = _drain_retired_agent_work(rt)
+    swept_sandboxes = await sweep_terminal_sandboxes(rt)
 
     return {
-        "reaped_sandboxes": reaped_sandboxes,
+        "reaped_sandboxes": reaped_sandboxes + swept_sandboxes,
         "converged_changesets": converged_changesets,
         "settled_proposals": settled_proposals,
         "interrupted_runs": interrupted_runs,

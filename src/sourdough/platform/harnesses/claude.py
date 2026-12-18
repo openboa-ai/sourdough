@@ -9,6 +9,8 @@ from sourdough.platform.harnesses.registry import (
     BASE_FORBIDDEN_OPTION_TOKENS,
     HarnessInvocation,
     build_cli_option_flags,
+    try_parse_session_id,
+    validate_session_id,
 )
 
 if TYPE_CHECKING:
@@ -40,6 +42,13 @@ _FORBIDDEN_CLAUDE_KEYS: Final[frozenset[str]] = frozenset(
         "add_dir",
         "system_prompt",
         "append_system_prompt",
+        "resume",
+        "continue",
+        "r",
+        "c",
+        "session_id",
+        "fork_session",
+        "no_session_persistence",
     }
 )
 
@@ -82,12 +91,17 @@ class ClaudeHarnessDriver:
         }
         cfg_dir = guest_paths.config_dir or guest_paths.tmp_dir
         mcp_path = f"{cfg_dir}/mcp.json"
-        env_pairs: list[tuple[str, str]] = []
+        env_pairs: list[tuple[str, str]] = [("CLAUDE_CONFIG_DIR", cfg_dir)]
         if spec.llm_proxy_token:
             env_pairs.append(("ANTHROPIC_API_KEY", spec.llm_proxy_token))
             env_pairs.append(
                 ("ANTHROPIC_BASE_URL", f"{spec.worker_plane_url.rstrip('/')}/llm-proxy/anthropic")
             )
+        resume_flags: tuple[str, ...] = (
+            (f"--resume={validate_session_id(spec.resume_session_id)}",)
+            if spec.resume_session_id
+            else ()
+        )
         argv = (
             "claude",
             "-p",
@@ -100,6 +114,7 @@ class ClaudeHarnessDriver:
             mcp_path,
             "--permission-mode",
             "bypassPermissions",
+            *resume_flags,
             *extra_flags,
         )
         return HarnessInvocation(
@@ -107,10 +122,11 @@ class ClaudeHarnessDriver:
             env=tuple(env_pairs),
             staged_files=(("mcp.json", json.dumps(mcp_cfg, indent=2)),),
             stdin_payload=spec.prompt.encode("utf-8"),
+            writable_config_dir=True,
         )
 
     def parse_output_line(self, line: str, acc: UsageAccumulator) -> None:
-        """Extract token usage and summary from Claude `stream-json` events."""
+        """Extract token usage, session_id, and summary from Claude `stream-json` events."""
         if not line.startswith("{"):
             return
         try:
@@ -119,6 +135,10 @@ class ClaudeHarnessDriver:
             return
         if not isinstance(event, dict):
             return
+        if acc.session_id is None or event.get("type") == "system":
+            parsed_sid = try_parse_session_id(event.get("session_id"))
+            if parsed_sid is not None:
+                acc.session_id = parsed_sid
         usage = event.get("usage")
         if isinstance(usage, dict):
             acc.set_totals(

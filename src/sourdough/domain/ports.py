@@ -84,6 +84,15 @@ class SandboxProvider(Protocol):
     async def verify_network(self, internal_network: str) -> None:
         """Fail-closed verify that `internal_network` blocks direct internet egress."""
 
+    async def provision_sandbox(self, sandbox_key: str) -> None:
+        """Idempotently prepare work-scoped persistent sandbox state for `sandbox_key`."""
+
+    async def hibernate_sandbox(self, sandbox_key: str) -> None:
+        """Stop active compute to `$0` while retaining persistent state for `sandbox_key`."""
+
+    async def destroy_sandbox(self, sandbox_key: str) -> None:
+        """Permanently destroy compute and runtime state associated with `sandbox_key`."""
+
     async def reap_orphans(self) -> int:
         """Reap orphaned managed sandboxes from prior crashed runs and return count reaped."""
 

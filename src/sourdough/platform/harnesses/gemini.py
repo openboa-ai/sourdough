@@ -9,6 +9,8 @@ from sourdough.platform.harnesses.registry import (
     BASE_FORBIDDEN_OPTION_TOKENS,
     HarnessInvocation,
     build_cli_option_flags,
+    try_parse_session_id,
+    validate_session_id,
 )
 
 if TYPE_CHECKING:
@@ -41,6 +43,11 @@ _FORBIDDEN_GEMINI_KEYS: Final[frozenset[str]] = frozenset(
         "include_directories",
         "prompt",
         "prompt_interactive",
+        "resume",
+        "continue",
+        "r",
+        "c",
+        "session_id",
     }
 )
 
@@ -84,12 +91,18 @@ class GeminiHarnessDriver:
         settings_path = f"{cfg_dir}/settings.json"
         env_pairs: list[tuple[str, str]] = [
             ("GEMINI_CLI_SYSTEM_SETTINGS_PATH", settings_path),
+            ("GEMINI_CLI_HOME", cfg_dir),
         ]
         if spec.llm_proxy_token:
             env_pairs.append(("GEMINI_API_KEY", spec.llm_proxy_token))
             env_pairs.append(
                 ("GOOGLE_GEMINI_BASE_URL", f"{spec.worker_plane_url.rstrip('/')}/llm-proxy/google")
             )
+        resume_flags: tuple[str, ...] = (
+            (f"--resume={validate_session_id(spec.resume_session_id)}",)
+            if spec.resume_session_id
+            else ()
+        )
         argv = (
             "gemini",
             "--output-format",
@@ -97,6 +110,7 @@ class GeminiHarnessDriver:
             "--model",
             spec.model,
             "--yolo",
+            *resume_flags,
             *extra_flags,
         )
         return HarnessInvocation(
@@ -104,10 +118,11 @@ class GeminiHarnessDriver:
             env=tuple(env_pairs),
             staged_files=(("settings.json", json.dumps(settings, indent=2)),),
             stdin_payload=spec.prompt.encode("utf-8"),
+            writable_config_dir=True,
         )
 
     def parse_output_line(self, line: str, acc: UsageAccumulator) -> None:
-        """Extract lossless usage and final response from Gemini stream-json events."""
+        """Extract lossless usage, session_id, and response from Gemini stream-json events."""
         if not line.startswith("{"):
             return
         try:
@@ -116,6 +131,10 @@ class GeminiHarnessDriver:
             return
         if not isinstance(event, dict):
             return
+        if acc.session_id is None or event.get("type") == "init":
+            parsed_sid = try_parse_session_id(event.get("session_id"))
+            if parsed_sid is not None:
+                acc.session_id = parsed_sid
         stats = event.get("stats") or event.get("usageMetadata")
         if isinstance(stats, dict):
             acc.set_totals(

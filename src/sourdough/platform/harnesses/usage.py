@@ -15,6 +15,7 @@ class UsageAccumulator:
     cached_input_tokens: int = 0
     output_tokens: int = 0
     last_summary: str | None = None
+    session_id: str | None = None
     saw_usage_event: bool = False
 
     def add(

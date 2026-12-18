@@ -26,7 +26,7 @@ Sourdough runs **two isolated HTTP listeners**:
 `sourdough` provides core operator lifecycle commands over loopback HTTP (`host.token` read automatically from `<company_dir>/host.token`):
 
 ```sh
-sourdough up [--company-dir PATH] [--port 4310] [--worker-host 127.0.0.1] [--worker-port 4311] [--sandbox auto|oci|apple|host|container] [--worker-user USER[:GROUP]] [--oci-image IMAGE] [--oci-network NET] [--allow-dev-loopback] [--allow-private-hosts] [--log-level LEVEL]
+sourdough up [--company-dir PATH] [--port 4310] [--worker-host 127.0.0.1] [--worker-port 4311] [--sandbox auto|oci|host|container] [--worker-user USER[:GROUP]] [--oci-image IMAGE] [--oci-network NET] [--allow-dev-loopback] [--allow-private-hosts] [--log-level LEVEL]
 sourdough init --name "Acme" [--charter FILE]
 sourdough policy set <policy.json>
 sourdough workspace attach --slug engine --path /path/to/repo [--branch main]

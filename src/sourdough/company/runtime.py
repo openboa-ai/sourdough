@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
 from sourdough.domain.clock import format_utc
-from sourdough.domain.errors import NotFoundError, PausedError, UnauthorizedError
+from sourdough.domain.errors import NotFoundError, PausedError, UnauthorizedError, ValidationError
 from sourdough.domain.ids import new_id
 from sourdough.domain.types import (
     ActionRisk,
@@ -61,6 +61,7 @@ from sourdough.domain.types import (
     WorkStatus,
     WorkUpdate,
 )
+from sourdough.platform.host_files import rmtree_nofollow_force
 
 if TYPE_CHECKING:
     import pathlib
@@ -233,6 +234,25 @@ class CompanyRuntime:
         self._mcp_cache_gen = 0
         self._mcp_tool_cache: dict[str, tuple[float, str, tuple[DiscoveredMcpTool, ...]]] = {}
         self._bg_kill_tasks: set[asyncio.Task[object]] = set()
+        self._active_work_counts: dict[str, int] = {}
+
+    def mark_work_active(self, work_id: str) -> None:
+        """Increment live execution refcount for `work_id`."""
+        with self._mcp_cache_lock:
+            self._active_work_counts[work_id] = self._active_work_counts.get(work_id, 0) + 1
+
+    def unmark_work_active(self, work_id: str) -> None:
+        """Decrement live execution refcount for `work_id`."""
+        with self._mcp_cache_lock:
+            nxt = self._active_work_counts.get(work_id, 0) - 1
+            self._active_work_counts.pop(
+                work_id, None
+            ) if nxt <= 0 else self._active_work_counts.__setitem__(work_id, nxt)
+
+    def is_work_active(self, work_id: str) -> bool:
+        """Return whether an active run still owns `work_id`'s sandbox."""
+        with self._mcp_cache_lock:
+            return self._active_work_counts.get(work_id, 0) > 0
 
     def mcp_tool_cache_generation(self) -> int:
         """Return current monotonic invalidation generation for the MCP discovery cache."""
@@ -316,8 +336,13 @@ class CompanyRuntime:
 
     @property
     def clones_dir(self) -> pathlib.Path:
-        """Return untrusted per-run clones directory."""
+        """Return untrusted ephemeral per-run clones directory (audits & isolated research)."""
         return self.company_dir / "clones"
+
+    @property
+    def sandboxes_dir(self) -> pathlib.Path:
+        """Return persistent work-scoped sandbox directory (`<company_dir>/sandboxes/<work_id>`)."""
+        return self.company_dir / "sandboxes"
 
     @property
     def logs_dir(self) -> pathlib.Path:
@@ -331,6 +356,52 @@ class CompanyRuntime:
     def signal_wakeup(self) -> None:
         """Wake scheduler immediately at `<0.01ms` without polling."""
         self.wakeup_event.set()
+
+
+TERMINAL_WORK_STATUSES: frozenset[str] = frozenset({"done", "no_op", "failed", "cancelled"})
+
+
+def _is_safe_sandbox_key(key: str) -> bool:
+    return bool(key) and key not in {".", ".."} and "/" not in key and "\\" not in key
+
+
+async def destroy_work_sandbox(rt: CompanyRuntime, work_id: str) -> None:
+    """Destroy compute and persistent disk state for one `work_id` safely."""
+    if not _is_safe_sandbox_key(work_id):
+        return
+    try:
+        try:
+            await rt.sandbox.destroy_sandbox(work_id)
+        except ValidationError, TimeoutError, OSError:
+            logging.getLogger(__name__).warning(
+                "Sandbox backend destroy_sandbox(%r) failed; purging host dir anyway.", work_id
+            )
+    finally:
+        sandbox_dir = rt.sandboxes_dir / work_id
+        if sandbox_dir.parent == rt.sandboxes_dir and sandbox_dir.name == work_id:
+            rmtree_nofollow_force(sandbox_dir)
+
+
+async def sweep_terminal_sandboxes(rt: CompanyRuntime) -> int:
+    """Purge persistent sandboxes belonging to terminal or deleted works."""
+    if not rt.sandboxes_dir.is_dir():
+        return 0
+    swept = 0
+    for child in list(rt.sandboxes_dir.iterdir()):
+        wid = child.name
+        if rt.is_work_active(wid):
+            continue
+        row = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (wid,))
+        if row is None or str(row["status"]) in TERMINAL_WORK_STATUSES:
+            try:
+                await rt.sandbox.destroy_sandbox(wid)
+            except ValidationError, TimeoutError, OSError:
+                logging.getLogger(__name__).warning(
+                    "Skipping backend destroy for stray/terminal sandbox entry %r.", wid
+                )
+            rmtree_nofollow_force(child)
+            swept += 1
+    return swept
 
 
 def parse_policy_json(raw: str) -> CompanyPolicy:
@@ -535,6 +606,28 @@ def row_to_work(row: Mapping[str, object]) -> WorkRecord:
         wip_ref=str(row["wip_ref"]) if row["wip_ref"] is not None else None,
         company_wip_ref=(
             str(row["company_wip_ref"]) if row.get("company_wip_ref") is not None else None
+        ),
+        harness_session_id=(
+            str(row["harness_session_id"]) if row.get("harness_session_id") is not None else None
+        ),
+        harness_session_harness=(
+            str(row["harness_session_harness"])
+            if row.get("harness_session_harness") is not None
+            else None
+        ),
+        harness_session_agent_id=(
+            str(row["harness_session_agent_id"])
+            if row.get("harness_session_agent_id") is not None
+            else None
+        ),
+        harness_session_update_seq=int(cast("int", row.get("harness_session_update_seq") or 0)),
+        sandbox_base_sha=(
+            str(row["sandbox_base_sha"]) if row.get("sandbox_base_sha") is not None else None
+        ),
+        sandbox_company_base_sha=(
+            str(row["sandbox_company_base_sha"])
+            if row.get("sandbox_company_base_sha") is not None
+            else None
         ),
         created_at=str(row["created_at"]),
         updated_at=str(row["updated_at"]),

@@ -323,6 +323,12 @@ class WorkRecord:
     updated_at: str
     completed_at: str | None
     company_wip_ref: str | None = None
+    harness_session_id: str | None = None
+    harness_session_harness: str | None = None
+    harness_session_agent_id: str | None = None
+    harness_session_update_seq: int = 0
+    sandbox_base_sha: str | None = None
+    sandbox_company_base_sha: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -537,6 +543,7 @@ class SandboxLaunchSpec:
     company_clone_writable: bool = False
     extra_ro_mounts: tuple[tuple[pathlib.Path, str], ...] = ()
     extra_rw_mounts: tuple[tuple[pathlib.Path, str], ...] = ()
+    work_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -585,6 +592,9 @@ class WorkerRunSpec:
     internal_network: str = "none"
     is_production: bool = False
     allow_host_auth: bool = True
+    harness_home_dir: pathlib.Path | None = None
+    resume_session_id: str | None = None
+    persistent_home: bool = False
     scripted_payload: tuple[tuple[str, object], ...] = field(default_factory=tuple)
 
 
@@ -598,6 +608,7 @@ class WorkerRunResult:
     cost_basis: CostBasis
     summary: str | None = None
     sandbox_id: str | None = None
+    session_id: str | None = None
     killed: bool = False
     timed_out: bool = False
     error_message: str | None = None

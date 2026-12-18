@@ -279,6 +279,18 @@ class HostOsSandboxProvider:
         """No-op for local-dev host OS sandboxes."""
         _ = internal_network
 
+    async def provision_sandbox(self, sandbox_key: str) -> None:
+        """No-op for local-dev host OS sandboxes (filesystem managed by `CompanyRuntime`)."""
+        _ = sandbox_key
+
+    async def hibernate_sandbox(self, sandbox_key: str) -> None:
+        """No-op for local-dev host OS sandboxes (process exits to `$0`, workspace kept)."""
+        _ = sandbox_key
+
+    async def destroy_sandbox(self, sandbox_key: str) -> None:
+        """No-op for local-dev host OS sandboxes (filesystem purged by `CompanyRuntime`)."""
+        _ = sandbox_key
+
     async def reap_orphans(self) -> int:
         """No-op for process-group-managed host OS sandboxes."""
         return 0

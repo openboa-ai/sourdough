@@ -105,6 +105,7 @@ class OciSandboxProvider:
         company_clone_writable: bool = False,
         extra_ro_mounts: Sequence[tuple[pathlib.Path, str]] = (),
         extra_rw_mounts: Sequence[tuple[pathlib.Path, str]] = (),
+        work_id: str | None = None,
     ) -> list[str]:
         """Construct hardened non-root OCI `docker run` argv with key-only `-e` env forwarding."""
         cmd = clean_argv(command)
@@ -145,6 +146,8 @@ class OciSandboxProvider:
         ]
         if self._runtime:
             argv.extend(["--runtime", self._runtime])
+        if work_id:
+            argv.extend(["--label", f"sourdough.work={validate_oci_token(work_id, 'work_id')}"])
         if company_clone_dir is not None:
             argv.extend(
                 [
@@ -190,6 +193,7 @@ class OciSandboxProvider:
             company_clone_writable=spec.company_clone_writable,
             extra_ro_mounts=spec.extra_ro_mounts,
             extra_rw_mounts=spec.extra_rw_mounts,
+            work_id=spec.work_id,
         )
         client_env = build_docker_client_env(env_map)
         proc = await asyncio.create_subprocess_exec(
@@ -252,6 +256,47 @@ class OciSandboxProvider:
             raise InvariantError("oci_network_inspect_failed", f"inspect {net!r} failed: {detail}")
         if out_b.decode("utf-8", errors="replace").strip().lower() != "true":
             raise ForbiddenError("oci_network_not_internal", f"Network {net!r} is not --internal.")
+
+    async def provision_sandbox(self, sandbox_key: str) -> None:
+        """Validate `sandbox_key` for work-scoped OCI execution (bind-mounted storage)."""
+        validate_oci_token(sandbox_key, "sandbox_key")
+
+    async def hibernate_sandbox(self, sandbox_key: str) -> None:
+        """Stop any running containers for `sandbox_key` to `$0` while keeping host volume state."""
+        await self._rm_containers_for_work(sandbox_key)
+
+    async def destroy_sandbox(self, sandbox_key: str) -> None:
+        """Force-remove any OCI containers labelled for `sandbox_key`."""
+        await self._rm_containers_for_work(sandbox_key)
+
+    async def _rm_containers_for_work(self, sandbox_key: str) -> None:
+        safe_key = validate_oci_token(sandbox_key, "sandbox_key")
+        rc, out_b, _ = await run_control_cmd(
+            (
+                self._docker_bin,
+                "ps",
+                "-aq",
+                "--filter",
+                "label=sourdough.managed=1",
+                "--filter",
+                f"label=sourdough.company={self._company_id}",
+                "--filter",
+                f"label=sourdough.work={safe_key}",
+            ),
+            timeout=10.0,
+            env=build_docker_client_env(),
+        )
+        if rc != 0:
+            return
+        ids = [
+            line.strip() for line in out_b.decode("utf-8", errors="replace").splitlines() if line
+        ]
+        if ids:
+            await run_control_cmd(
+                (self._docker_bin, "rm", "-f", "--", *ids),
+                timeout=20.0,
+                env=build_docker_client_env(),
+            )
 
     async def reap_orphans(self) -> int:
         """Kill and remove orphaned containers labelled for this company on startup recovery."""

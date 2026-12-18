@@ -41,7 +41,7 @@ _SENSITIVE_COMPANY_FILES: Final[tuple[str, ...]] = (
     "node.lock",
 )
 _SENSITIVE_COMPANY_DIRS: Final[tuple[str, ...]] = ("company.git", "staging", "logs")
-_TRAVERSABLE_COMPANY_DIRS: Final[tuple[str, ...]] = ("clones", "checks")
+_TRAVERSABLE_COMPANY_DIRS: Final[tuple[str, ...]] = ("clones", "sandboxes", "checks")
 
 
 def _harden_dir_nofollow(parent_fd: int, name: str, *, mode: int, create: bool = False) -> None:
@@ -60,7 +60,7 @@ def _harden_dir_nofollow(parent_fd: int, name: str, *, mode: int, create: bool =
 
 
 def _harden_company_dir_for_worker(company_dir: pathlib.Path) -> None:
-    """Keep `<company_dir>`, `clones/`, `checks/` traversable while locking state to `0:0`."""
+    """Keep `<company_dir>`, `clones/`, `sandboxes/`, `checks/` traversable (`0:0 0711`)."""
     if os.geteuid() != 0 or not company_dir.is_dir():
         return
     try:
@@ -93,10 +93,13 @@ def _harden_company_dir_for_worker(company_dir: pathlib.Path) -> None:
 
 
 def _harden_clones_run_parent(company_dir: pathlib.Path, work_resolved: pathlib.Path) -> None:
-    """Set `0:0` `0711` ONLY on `<company_dir>/clones/<run_id>` (never `/tmp` or `staging`)."""
-    clones_root = (company_dir / "clones").resolve()
+    """Set `0:0` `0711` ONLY on `<company_dir>/{clones,sandboxes}/<id>` (never `/tmp`)."""
+    allowed_roots = (
+        (company_dir / "clones").resolve(),
+        (company_dir / "sandboxes").resolve(),
+    )
     parent = work_resolved.parent
-    if parent.parent != clones_root:
+    if parent.parent not in allowed_roots:
         return
     try:
         fd = os.open(str(parent), DIR_NOFOLLOW_FLAGS)
@@ -276,6 +279,37 @@ class ContainerSandboxProvider:
     async def verify_network(self, internal_network: str) -> None:
         """No-op for outer-container-isolated non-prod runtime."""
         _ = internal_network
+
+    async def provision_sandbox(self, sandbox_key: str) -> None:
+        """No-op for in-container non-prod sandbox (workspace dir managed by `CompanyRuntime`)."""
+        _ = sandbox_key
+
+    async def hibernate_sandbox(self, sandbox_key: str) -> None:
+        """Lock hibernated `<company_dir>/sandboxes/<sandbox_key>` to `0:0 0700` against peers."""
+        if (
+            os.geteuid() != 0
+            or not sandbox_key
+            or sandbox_key in {".", ".."}
+            or "/" in sandbox_key
+            or "\\" in sandbox_key
+        ):
+            return
+        sb_dir = self._company_dir / "sandboxes" / sandbox_key
+        try:
+            fd = os.open(str(sb_dir), DIR_NOFOLLOW_FLAGS)
+        except OSError:
+            return
+        try:
+            os.fchown(fd, 0, 0)
+            os.fchmod(fd, 0o700)
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+
+    async def destroy_sandbox(self, sandbox_key: str) -> None:
+        """No-op for in-container non-prod sandbox (workspace dir purged by `CompanyRuntime`)."""
+        _ = sandbox_key
 
     async def reap_orphans(self) -> int:
         """Terminate any tracked active worker process groups."""
