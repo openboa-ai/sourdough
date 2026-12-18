@@ -1717,7 +1717,9 @@ async def test_git_http_push_guard_and_clone_isolation(tmp_path: pathlib.Path) -
     assert exc_msg.value.code == "secret_leak_detected"
 
     await run_git(("-C", str(work_sec), "reset", "--hard", base_sha))
-    tip_fn = await _mk_commit(work_sec, "sk-hidden-token-777.txt", "hi\n", "Clean msg")
+    # Reused blob content ("hello\n", identical to README.md in base_sha) omitted by `rev-list
+    # --objects` MUST STILL be caught by full-tree filename secret scanning!
+    tip_fn = await _mk_commit(work_sec, "sk-hidden-token-777.txt", "hello\n", "Clean msg")
     with pytest.raises(ForbiddenError) as exc_fn:
         await validate_pushed_tree_boundaries(
             work_sec / ".git",
@@ -1831,6 +1833,29 @@ async def test_git_http_push_guard_and_clone_isolation(tmp_path: pathlib.Path) -
     )
     assert (chk_out / "README.md").read_text(encoding="utf-8") == "main\n"
     assert not (chk_out / "ui.txt").exists()
+
+    # - Non-`main` sole branch (`trunk`) works with both explicit `default_branch="trunk"` and None
+    trunk_repo = tmp_path / "trunk_only_repo"
+    trunk_repo.mkdir()
+    await run_git(("-C", str(trunk_repo), "init", "-b", "trunk"))
+    await run_git(("-C", str(trunk_repo), "config", "user.name", "Test"))
+    await run_git(("-C", str(trunk_repo), "config", "user.email", "t@local"))
+    trunk_sha = await _mk_commit(trunk_repo, "README.md", "trunk\n", "Trunk init")
+    await clone_standalone(trunk_repo, tmp_path / "trunk_cl_none", commit_sha=trunk_sha)
+    await clone_standalone(
+        trunk_repo, tmp_path / "trunk_cl_explicit", commit_sha=trunk_sha, default_branch="trunk"
+    )
+    await prepare_merged_check_tree(
+        trunk_repo, tmp_path / "trunk_chk_none", branch_head_sha=trunk_sha, checked_sha=trunk_sha
+    )
+    await prepare_merged_check_tree(
+        trunk_repo,
+        tmp_path / "trunk_chk_explicit",
+        branch_head_sha=trunk_sha,
+        checked_sha=trunk_sha,
+        default_branch="trunk",
+    )
+    assert (tmp_path / "trunk_chk_explicit" / "README.md").read_text(encoding="utf-8") == "trunk\n"
 
     # - P0-3: `stage_receive_pack_push` does NOT mount `alternates` to hidden `refs/changesets/*`!
     #   Craft a push referencing `chg_b_sha` (which exists ONLY in bare `refs/changesets/chg_b`)

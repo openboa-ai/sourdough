@@ -575,6 +575,7 @@ async def _prepare_run_clones(
         repo_path,
         work_clone,
         commit_sha=base_sha,
+        default_branch=ws.default_branch,
         wip_ref=work.wip_ref,
         extra_fetch_refs=extra_fetch_refs,
     )
@@ -591,6 +592,7 @@ async def _prepare_run_clones(
             pathlib.Path(company_ws.root_path),
             company_clone,
             commit_sha=company_base_sha,
+            default_branch=company_ws.default_branch,
             wip_ref=work.company_wip_ref,
         )
         if co_wip_conflicted:
@@ -669,7 +671,13 @@ async def _sync_or_reclone_persistent_repo(
             return work, current_head
 
     rmtree_nofollow_force(clone_dir)
-    if await clone_standalone(repo_path, clone_dir, commit_sha=current_head, wip_ref=wip_ref):
+    if await clone_standalone(
+        repo_path,
+        clone_dir,
+        commit_sha=current_head,
+        default_branch=ws.default_branch,
+        wip_ref=wip_ref,
+    ):
         refreshed = _record_wip_conflict_tx(
             rt, work_id=work.work_id, base_sha=current_head, company_workspace=company_workspace
         )

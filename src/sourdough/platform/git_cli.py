@@ -240,7 +240,7 @@ async def clone_standalone(
     *,
     commit_sha: str,
     remote_url: str | None = None,
-    default_branch: str = "main",
+    default_branch: str | None = None,
     checkout_branch: bool = True,
     author_name: str = "Sourdough Agent",
     author_email: str = "agent@sourdough.local",
@@ -249,28 +249,21 @@ async def clone_standalone(
 ) -> bool:
     """Create worker clone at `commit_sha`, pointing `origin` to `remote_url` (zero host paths)."""
     sha = _validate_sha(commit_sha)
-    branch = _validate_ref(default_branch)
+    branch = _validate_ref(default_branch) if default_branch is not None else None
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
-    await run_git(
-        (
-            "clone",
-            "--no-local",
-            "--single-branch",
-            "--branch",
-            branch,
-            str(repo_path),
-            str(dest_dir),
-        ),
-        safe_dirs=(repo_path,),
-    )
+    clone_args: list[str] = ["clone", "--no-local", "--no-tags", "--single-branch"]
+    if branch is not None:
+        clone_args.extend(["--branch", branch])
+    clone_args.extend([str(repo_path), str(dest_dir)])
+    await run_git(clone_args, safe_dirs=(repo_path,))
     for extra_ref in extra_fetch_refs:
         await _ensure_commit_present(
             dest_dir, repo_path=repo_path, ref_or_sha=extra_ref, required=False
         )
     await _ensure_commit_present(dest_dir, repo_path=repo_path, ref_or_sha=sha, required=True)
-    if checkout_branch:
+    if checkout_branch and branch is not None:
         await run_git(("checkout", "-B", branch, sha), cwd=dest_dir)
     else:
         await run_git(("checkout", "--detach", sha), cwd=dest_dir)
@@ -305,7 +298,7 @@ async def clone_standalone(
     await run_git(("config", "user.email", author_email), cwd=dest_dir)
     if remote_url:
         await run_git(("remote", "set-url", "origin", remote_url), cwd=dest_dir)
-        if checkout_branch:
+        if checkout_branch and branch is not None:
             await run_git(("update-ref", f"refs/remotes/origin/{branch}", sha), cwd=dest_dir)
             await run_git(("config", f"branch.{branch}.remote", "origin"), cwd=dest_dir)
             await run_git(
@@ -324,30 +317,22 @@ async def prepare_merged_check_tree(
     *,
     branch_head_sha: str,
     checked_sha: str,
-    default_branch: str = "main",
+    default_branch: str | None = None,
     candidate_repo_path: pathlib.Path | None = None,
     post_merge_validator: Callable[[pathlib.Path, str], Awaitable[None]] | None = None,
 ) -> None:
     """Materialize the exact merged tree of `checked_sha` onto `branch_head_sha` for checks."""
     head = _validate_sha(branch_head_sha)
     cand = _validate_sha(checked_sha)
-    branch = _validate_ref(default_branch)
+    branch = _validate_ref(default_branch) if default_branch is not None else None
     if dest_dir.exists():
         shutil.rmtree(dest_dir)
     dest_dir.parent.mkdir(parents=True, exist_ok=True)
-    await run_git(
-        (
-            "clone",
-            "--no-local",
-            "--no-tags",
-            "--single-branch",
-            "--branch",
-            branch,
-            str(repo_path),
-            str(dest_dir),
-        ),
-        safe_dirs=(repo_path,),
-    )
+    clone_args: list[str] = ["clone", "--no-local", "--no-tags", "--single-branch"]
+    if branch is not None:
+        clone_args.extend(["--branch", branch])
+    clone_args.extend([str(repo_path), str(dest_dir)])
+    await run_git(clone_args, safe_dirs=(repo_path,))
     await _ensure_commit_present(dest_dir, repo_path=repo_path, ref_or_sha=head, required=True)
     await run_git(("checkout", "--detach", head), cwd=dest_dir)
     if cand != head:

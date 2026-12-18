@@ -296,7 +296,9 @@ async def _fire_single_trigger(
         try:
             repo_path = pathlib.Path(ws.root_path)
             head_sha = await resolve_ref_sha(repo_path, f"refs/heads/{ws.default_branch}")
-            await clone_standalone(repo_path, pre_dir, commit_sha=head_sha)
+            await clone_standalone(
+                repo_path, pre_dir, commit_sha=head_sha, default_branch=ws.default_branch
+            )
             res = await rt.sandbox.run_airgapped_command(
                 work_dir=pre_dir,
                 command=trg.precheck_cmd,

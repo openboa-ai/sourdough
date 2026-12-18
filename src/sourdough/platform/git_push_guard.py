@@ -139,7 +139,10 @@ async def _batch_read_blobs(stage_bare: pathlib.Path, shas: Sequence[str]) -> di
 
 
 def _parse_ls_tree_entry(
-    item: bytes, forbid_symlink_prefixes: tuple[str, ...]
+    item: bytes,
+    forbid_symlink_prefixes: tuple[str, ...],
+    *,
+    scrubber: SecretScrubber | None = None,
 ) -> tuple[str, str] | None:
     meta_b, sep, path_b = item.partition(b"\t")
     if not sep:
@@ -148,6 +151,8 @@ def _parse_ls_tree_entry(
         rel = path_b.decode("utf-8", errors="strict")
     except UnicodeDecodeError as exc:
         raise ValidationError("invalid_git_path", "Non-UTF8 filename in commit tree.") from exc
+    if scrubber is not None and scrubber.contains_secret(rel):
+        raise ForbiddenError("secret_leak_detected", "Active secret detected in pushed filename.")
     norm = normalize_repo_path(rel)
     if rel != norm:
         raise ValidationError("non_canonical_git_path", f"Non-canonical Git path rejected: {rel!r}")
@@ -187,6 +192,7 @@ async def _validate_commit_trees(
     commit_shas: Sequence[str],
     *,
     forbid_symlink_prefixes: tuple[str, ...],
+    scrubber: SecretScrubber | None = None,
 ) -> None:
     gd = ("--git-dir", str(stage_bare))
     for c_sha in commit_shas:
@@ -196,7 +202,11 @@ async def _validate_commit_trees(
         sym_shas: dict[str, str] = {}
         seen_low: set[str] = set()
         for item in raw_tree.split(b"\x00"):
-            if item and (sym := _parse_ls_tree_entry(item, forbid_symlink_prefixes)) is not None:
+            if (
+                item
+                and (sym := _parse_ls_tree_entry(item, forbid_symlink_prefixes, scrubber=scrubber))
+                is not None
+            ):
                 pl = sym[0].lower()
                 if pl in seen_low:
                     raise ForbiddenError("symlink_rejected", f"Case-colliding symlink: {sym[0]}")
@@ -335,6 +345,6 @@ async def validate_pushed_tree_boundaries(
     if scrubber.contains_secret(raw_log):
         raise ForbiddenError("secret_leak_detected", "Active secret in commit metadata/message.")
     await _validate_commit_trees(
-        stage_bare, commit_shas, forbid_symlink_prefixes=forbid_symlink_prefixes
+        stage_bare, commit_shas, forbid_symlink_prefixes=forbid_symlink_prefixes, scrubber=scrubber
     )
     return tuple(sorted(changed_paths))
