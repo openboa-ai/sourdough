@@ -117,6 +117,7 @@ async def run_standing_checks_on_commit(
             check_dir,
             branch_head_sha=pinned_head,
             checked_sha=commit_sha,
+            default_branch=workspace.default_branch,
         )
         for chk in checks:
             res = await rt.sandbox.run_airgapped_command(

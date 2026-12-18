@@ -4697,3 +4697,110 @@ async def test_persistent_sandbox_syncs_main_advances_and_self_heals_sessions(
             assert await read_file_at_ref(repo_path, "cp.txt", ref="refs/heads/main") == "cp-v1"
     finally:
         rt.db.close()
+
+
+@pytest.mark.asyncio
+async def test_worker_git_smart_http_security_edge_cases(tmp_path: pathlib.Path) -> None:
+    """Lock PR 3 Worker Plane Git Smart-HTTP security boundaries against hostile pack inputs."""
+    import base64
+    import gzip
+
+    from sourdough.platform.git_http import (
+        ZERO_SHA,
+        assert_safe_intra_repo_symlink,
+        decompress_git_body,
+        extract_git_auth_token,
+        parse_receive_pack_commands,
+        pkt_line,
+        stage_receive_pack_push,
+        validate_pushed_tree_boundaries,
+    )
+
+    # 1) Auth header parsing: Bearer + Basic accepted; missing/malformed rejected
+    assert extract_git_auth_token("Bearer tok-123") == "tok-123"
+    b64 = base64.b64encode(b"x-token:tok-456").decode("ascii")
+    assert extract_git_auth_token(f"Basic {b64}") == "tok-456"
+    for bad_hdr in (None, "", "Digest abc", "Basic !!!not-b64!!!"):
+        with pytest.raises(UnauthorizedError):
+            extract_git_auth_token(bad_hdr)
+
+    # 2) Gzip bomb decompression strictly bounded by max_bytes
+    bomb = gzip.compress(b"A" * 4096)
+    assert len(decompress_git_body(bomb, "gzip", max_bytes=4096)) == 4096
+    with pytest.raises(ValidationError) as exc_gz:
+        decompress_git_body(bomb, "gzip", max_bytes=1024)
+    assert exc_gz.value.code == "git_payload_too_large"
+    with pytest.raises(ValidationError) as exc_enc:
+        decompress_git_body(b"hi", "br", max_bytes=1024)
+    assert exc_enc.value.code == "unsupported_encoding"
+
+    # 3) Symlink boundary: relative intra-repo OK; non-UTF8, NUL, absolute, escaping, .git rejected
+    assert_safe_intra_repo_symlink("a/b/link.txt", b"../sibling.txt")
+    for rel, tgt in (
+        ("a/link", b"\xff\xfe"),
+        ("a/link", b"ok\x00bad"),
+        ("a/link", b"/etc/passwd"),
+        ("a/link", b"../../outside"),
+        ("a/link", b"../.git/hooks/pre-commit"),
+    ):
+        with pytest.raises(ForbiddenError) as exc_sym:
+            assert_safe_intra_repo_symlink(rel, tgt)
+        assert exc_sym.value.code == "symlink_rejected"
+
+    # 4) Receive-pack command guards: ref delete, non-heads ref, multi-ref, stale base rejected
+    sha_a = "a" * 40
+    sha_b = "b" * 40
+    del_body = pkt_line(f"{sha_a} {ZERO_SHA} refs/heads/main\n".encode()) + b"0000"
+    cmds, _ = parse_receive_pack_commands(del_body)
+    assert cmds == [(sha_a, ZERO_SHA, "refs/heads/main")]
+    with pytest.raises(ForbiddenError) as exc_del:
+        await stage_receive_pack_push(
+            tmp_path, tmp_path / "st", default_branch="main", pinned_main_sha=sha_a, body=del_body
+        )
+    assert exc_del.value.code == "ref_delete_forbidden"
+
+    tag_body = pkt_line(f"{ZERO_SHA} {sha_b} refs/tags/v1\n".encode()) + b"0000"
+    with pytest.raises(ForbiddenError) as exc_tag:
+        await stage_receive_pack_push(
+            tmp_path, tmp_path / "st", default_branch="main", pinned_main_sha=sha_a, body=tag_body
+        )
+    assert exc_tag.value.code == "invalid_push_ref"
+
+    multi_body = (
+        pkt_line(f"{sha_a} {sha_b} refs/heads/main\n".encode())
+        + pkt_line(f"{ZERO_SHA} {sha_b} refs/heads/dev\n".encode())
+        + b"0000"
+    )
+    with pytest.raises(ValidationError) as exc_multi:
+        await stage_receive_pack_push(
+            tmp_path, tmp_path / "st", default_branch="main", pinned_main_sha=sha_a, body=multi_body
+        )
+    assert exc_multi.value.code == "single_ref_push_only"
+
+    stale_body = pkt_line(f"{sha_b} {sha_a} refs/heads/main\n".encode()) + b"0000"
+    with pytest.raises(ConflictError) as exc_stale:
+        await stage_receive_pack_push(
+            tmp_path, tmp_path / "st", default_branch="main", pinned_main_sha=sha_a, body=stale_body
+        )
+    assert exc_stale.value.code == "stale_branch_base"
+
+    # 5) Tree boundary validation rejects submodule (160000) and .gitmodules entries immediately
+    scrubber = SecretScrubber()
+    with pytest.raises(ForbiddenError) as exc_sub:
+        await validate_pushed_tree_boundaries(
+            tmp_path,
+            excluded_base_sha=sha_a,
+            new_sha=sha_b,
+            entries=(("vendor/sub", "160000", sha_b, "A"),),
+            scrubber=scrubber,
+        )
+    assert exc_sub.value.code == "submodule_rejected"
+    with pytest.raises(ForbiddenError) as exc_gm:
+        await validate_pushed_tree_boundaries(
+            tmp_path,
+            excluded_base_sha=sha_a,
+            new_sha=sha_b,
+            entries=((".gitmodules", "100644", sha_b, "A"),),
+            scrubber=scrubber,
+        )
+    assert exc_gm.value.code == "git_metadata_forbidden"
