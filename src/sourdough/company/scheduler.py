@@ -484,6 +484,9 @@ async def _prepare_work_sandbox(
     harness_home.mkdir(mode=0o700, parents=True, exist_ok=True)
     if ws.kind == "company":
         rt.company_workspace_dir.mkdir(parents=True, exist_ok=True)
+        legacy_repo = sandbox_root / "repo"
+        if legacy_repo.is_dir() and not legacy_repo.is_symlink():
+            return legacy_repo, rt.company_workspace_dir, harness_home, resumed
         return rt.company_workspace_dir, None, harness_home, resumed
     if ws.kind == "directory":
         safe_root = assert_safe_external_workspace_root(rt.company_dir, pathlib.Path(ws.root_path))
@@ -509,12 +512,15 @@ async def _settle_run_sandbox(rt: CompanyRuntime, *, work_id: str) -> None:
         (work_id,),
     )
     if w_row is None or str(w_row["status"]) in TERMINAL_WORK_STATUSES:
+        repo_dir = rt.sandboxes_dir / work_id / "repo"
+        has_repo = repo_dir.is_dir() and not repo_dir.is_symlink()
         keep_repo = (
-            w_row is not None and str(w_row["status"]) == "done" and str(w_row["ws_kind"]) == "git"
+            w_row is not None
+            and str(w_row["status"]) == "done"
+            and (str(w_row["ws_kind"]) == "git" or has_repo)
         )
         await destroy_work_sandbox(rt, work_id, preserve_git_repo=keep_repo)
-        repo_dir = rt.sandboxes_dir / work_id / "repo"
-        if keep_repo and repo_dir.is_dir() and not repo_dir.is_symlink():
+        if keep_repo and has_repo:
             with rt.db.write_tx() as tx:
                 write_audit(
                     rt,

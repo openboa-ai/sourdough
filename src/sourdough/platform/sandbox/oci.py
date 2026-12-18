@@ -185,13 +185,11 @@ class OciSandboxProvider:
         extra_rw = tuple((self._safe_path(src), dst) for src, dst in spec.extra_rw_mounts)
         if os.geteuid() == 0 and (uid_gid := parse_numeric_uid_gid(self._user)) is not None:
             uid, gid = uid_gid
-            prepare_tree_nofollow(work_dir, uid=uid, gid=gid, writable=spec.writable)
+            if self._company_dir is None or work_dir.is_relative_to(self._company_dir):
+                prepare_tree_nofollow(work_dir, uid=uid, gid=gid, writable=spec.writable)
             if company_dir_mount is not None:
                 prepare_tree_nofollow(
-                    company_dir_mount,
-                    uid=uid,
-                    gid=gid,
-                    writable=spec.company_clone_writable,
+                    company_dir_mount, uid=uid, gid=gid, writable=spec.company_clone_writable
                 )
             for mounts, is_rw in ((extra_ro, False), (extra_rw, True)):
                 for hp, _ in mounts:

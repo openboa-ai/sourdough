@@ -3884,5 +3884,70 @@ async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_an
         )
         assert "Updated Charter v2" in resumed_prompt
         assert "Always append cleanly past 4 MiB" in resumed_prompt
+
+        # 6. In-flight v1 company work with existing sandboxes/<id>/repo preserves & resumes it
+        from unittest.mock import AsyncMock, patch
+
+        from sourdough.company.runtime import sweep_terminal_sandboxes
+        from sourdough.company.scheduler import _prepare_work_sandbox, _settle_run_sandbox
+        from sourdough.company.workspaces import get_workspace_by_slug
+        from sourdough.domain.types import SandboxLaunchSpec
+        from sourdough.platform.sandbox.oci import OciSandboxProvider
+
+        co_ws = get_workspace_by_slug(rt, "company")
+        w_inflight = create_work(
+            rt,
+            title="Legacy in-flight company work",
+            instructions="Finish draft",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+            workspace_id=co_ws.workspace_id,
+        )
+        legacy_sb = rt.sandboxes_dir / w_inflight.work_id
+        (legacy_sb / "repo").mkdir(parents=True)
+        (legacy_sb / "repo" / "draft.md").write_text("in-flight edits\n", encoding="utf-8")
+        (legacy_sb / "harness-home").mkdir(parents=True)
+        wd, cdir, _, _ = await _prepare_work_sandbox(rt, work=w_inflight, agent=alice, ws=co_ws)
+        assert wd == legacy_sb / "repo"
+        assert cdir == rt.company_workspace_dir
+        with rt.db.write_tx() as tx:
+            tx.execute("UPDATE work SET status = 'done' WHERE work_id = ?", (w_inflight.work_id,))
+        await _settle_run_sandbox(rt, work_id=w_inflight.work_id)
+        assert not (legacy_sb / "harness-home").exists()
+        assert (legacy_sb / "repo" / "draft.md").read_text(encoding="utf-8") == "in-flight edits\n"
+        assert await sweep_terminal_sandboxes(rt) == 0
+        assert (legacy_sb / "repo" / "draft.md").exists()
+
+        # 7. Root OCI sandbox skips prepare_tree_nofollow on external directory workspaces
+        ext_dir = tmp_path / "founder_host_dir"
+        ext_dir.mkdir()
+        oci = OciSandboxProvider(company_id="cmp_1", company_dir=rt.company_dir)
+        prepared_paths: list[pathlib.Path] = []
+        with (
+            patch("sourdough.platform.sandbox.oci.os.geteuid", return_value=0),
+            patch(
+                "sourdough.platform.sandbox.oci.prepare_tree_nofollow",
+                side_effect=lambda p, **_kw: prepared_paths.append(p),
+            ),
+            patch(
+                "sourdough.platform.sandbox.oci.asyncio.create_subprocess_exec",
+                new=AsyncMock(return_value=AsyncMock(pid=99999)),
+            ),
+        ):
+            await oci.spawn_worker(
+                SandboxLaunchSpec(
+                    run_id="run_extdir_01",
+                    work_id="wrk_extdir_01",
+                    work_dir=ext_dir,
+                    command=("echo", "ok"),
+                    env=(),
+                    writable=True,
+                    internal_network="none",
+                    company_clone_dir=rt.company_workspace_dir,
+                )
+            )
+        assert ext_dir.resolve() not in prepared_paths
+        assert rt.company_workspace_dir.resolve() in prepared_paths
     finally:
         rt.db.close()

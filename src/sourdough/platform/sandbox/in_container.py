@@ -209,19 +209,18 @@ class ContainerSandboxProvider:
             if spec.company_clone_dir is not None
             else None
         )
-        safe_extra_ro = tuple(
-            assert_safe_sandbox_path(self._company_dir, host_path)
-            for host_path, _ in spec.extra_ro_mounts
+        safe_ro = tuple(
+            assert_safe_sandbox_path(self._company_dir, p) for p, _ in spec.extra_ro_mounts
         )
-        safe_extra_rw = tuple(
-            assert_safe_sandbox_path(self._company_dir, host_path)
-            for host_path, _ in spec.extra_rw_mounts
+        safe_rw = tuple(
+            assert_safe_sandbox_path(self._company_dir, p) for p, _ in spec.extra_rw_mounts
         )
         if os.geteuid() == 0:
-            _harden_clones_run_parent(self._company_dir, work_resolved)
-            prepare_tree_nofollow(
-                work_resolved, uid=self._uid, gid=self._gid, writable=spec.writable
-            )
+            if work_resolved.is_relative_to(self._company_dir):
+                _harden_clones_run_parent(self._company_dir, work_resolved)
+                prepare_tree_nofollow(
+                    work_resolved, uid=self._uid, gid=self._gid, writable=spec.writable
+                )
             if company_resolved is not None:
                 _harden_clones_run_parent(self._company_dir, company_resolved)
                 prepare_tree_nofollow(
@@ -230,7 +229,7 @@ class ContainerSandboxProvider:
                     gid=self._gid,
                     writable=spec.company_clone_writable,
                 )
-            for mounts, is_rw in ((safe_extra_ro, False), (safe_extra_rw, True)):
+            for mounts, is_rw in ((safe_ro, False), (safe_rw, True)):
                 for hp in mounts:
                     if hp.is_dir():
                         _harden_clones_run_parent(self._company_dir, hp)

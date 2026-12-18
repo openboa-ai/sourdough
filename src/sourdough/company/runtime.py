@@ -367,12 +367,16 @@ async def sweep_terminal_sandboxes(rt: CompanyRuntime) -> int:
             (wid,),
         )
         if row is None or str(row["status"]) in TERMINAL_WORK_STATUSES:
+            repo_dir = child / "repo"
             keep = (
                 row is not None
                 and str(row["status"]) == "done"
-                and str(row["ws_kind"]) == "git"
                 and child.is_dir()
                 and not child.is_symlink()
+                and (
+                    str(row["ws_kind"]) == "git"
+                    or (repo_dir.is_dir() and not repo_dir.is_symlink())
+                )
             )
             if keep and not any(e.name != "repo" for e in child.iterdir()):
                 continue

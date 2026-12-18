@@ -124,25 +124,27 @@ def rmtree_nofollow_force(path: pathlib.Path) -> None:
         os.close(parent_fd)
 
 
-def _open_or_create_subdir_nofollow(
-    cur_fd: int, part: str, *, norm_path: str, uid: int, gid: int
+def _open_subdir_nofollow(
+    cur_fd: int, part: str, *, norm_path: str, create: bool, uid: int = 0, gid: int = 0
 ) -> int:
     try:
         return os.open(part, _DIR_FLAGS, dir_fd=cur_fd)
     except OSError as exc:
         if exc.errno == errno.ELOOP:
-            raise ForbiddenError(
-                "symlink_rejected", f"Symlink component rejected during write: {norm_path}"
-            ) from exc
+            raise ForbiddenError("symlink_rejected", f"Symlink component: {norm_path}") from exc
         if exc.errno == errno.ENOTDIR:
-            st_res = os.lstat(part, dir_fd=cur_fd)
-            if stat.S_ISLNK(st_res.st_mode):
-                raise ForbiddenError(
-                    "symlink_rejected", f"Symlink component rejected during write: {norm_path}"
-                ) from exc
+            with contextlib.suppress(OSError):
+                if stat.S_ISLNK(os.lstat(part, dir_fd=cur_fd).st_mode):
+                    raise ForbiddenError(
+                        "symlink_rejected", f"Symlink component: {norm_path}"
+                    ) from exc
+            if not create:
+                raise NotFoundError("workspace_file_not_found", f"Not found: {norm_path}") from exc
             os.unlink(part, dir_fd=cur_fd)
         elif exc.errno != errno.ENOENT:
             raise
+        elif not create:
+            raise NotFoundError("workspace_file_not_found", f"Not found: {norm_path}") from exc
     os.mkdir(part, 0o755, dir_fd=cur_fd)
     child_fd = os.open(part, _DIR_FLAGS, dir_fd=cur_fd)
     if os.geteuid() == 0:
@@ -166,10 +168,8 @@ def _open_parent_dir_nofollow(
         root_st = os.fstat(cur_fd)
         uid, gid = root_st.st_uid, root_st.st_gid
         for part in parts[:-1]:
-            next_fd = (
-                _open_or_create_subdir_nofollow(cur_fd, part, norm_path=norm, uid=uid, gid=gid)
-                if create
-                else _open_existing_subdir_nofollow(cur_fd, part, norm_path=norm)
+            next_fd = _open_subdir_nofollow(
+                cur_fd, part, norm_path=norm, create=create, uid=uid, gid=gid
             )
             os.close(cur_fd)
             cur_fd = next_fd
@@ -278,24 +278,6 @@ def assert_safe_sandbox_path(company_dir: pathlib.Path, path: pathlib.Path) -> p
     raise ForbiddenError("unsafe_sandbox_path", f"Forbidden company_dir sandbox path: {res}")
 
 
-def _open_existing_subdir_nofollow(cur_fd: int, part: str, *, norm_path: str) -> int:
-    try:
-        return os.open(part, _DIR_FLAGS, dir_fd=cur_fd)
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:
-            raise ForbiddenError("symlink_rejected", f"Symlink component: {norm_path}") from exc
-        if exc.errno == errno.ENOTDIR:
-            with contextlib.suppress(OSError):
-                if stat.S_ISLNK(os.lstat(part, dir_fd=cur_fd).st_mode):
-                    raise ForbiddenError(
-                        "symlink_rejected", f"Symlink component: {norm_path}"
-                    ) from exc
-            raise NotFoundError("workspace_file_not_found", f"Not found: {norm_path}") from exc
-        if exc.errno == errno.ENOENT:
-            raise NotFoundError("workspace_file_not_found", f"Not found: {norm_path}") from exc
-        raise
-
-
 def _open_leaf_reg_nofollow(cur_fd: int, leaf: str, *, norm: str, rel_path: str) -> int:
     try:
         f_fd = os.open(leaf, _READ_NOFOLLOW_FLAGS, dir_fd=cur_fd)
@@ -331,20 +313,19 @@ def read_relpath_nofollow(
     try:
         f_fd = _open_leaf_reg_nofollow(cur_fd, parts[-1], norm=norm, rel_path=rel_path)
         try:
-            f_st = os.fstat(f_fd)
-            if truncate and from_tail and f_st.st_size > max_bytes:
-                os.lseek(f_fd, f_st.st_size - max_bytes, os.SEEK_SET)
+            if truncate and from_tail and (sz := os.fstat(f_fd).st_size) > max_bytes:
+                os.lseek(f_fd, sz - max_bytes, os.SEEK_SET)
             with os.fdopen(f_fd, "rb") as fh:
                 f_fd = -1
                 data = fh.read(max_bytes + 1)
         finally:
             if f_fd >= 0:
                 os.close(f_fd)
-        if len(data) > max_bytes:
-            if truncate:
-                return data[-max_bytes:] if from_tail else data[:max_bytes]
-            raise ValidationError("file_too_large", f"File {norm!r} exceeds maximum readable size.")
-        return data
+        if len(data) <= max_bytes:
+            return data
+        if truncate:
+            return data[-max_bytes:] if from_tail else data[:max_bytes]
+        raise ValidationError("file_too_large", f"File {norm!r} exceeds maximum readable size.")
     finally:
         os.close(cur_fd)
 
@@ -357,8 +338,7 @@ def _copy_reg_file_nofollow(s_fd: int, d_fd: int, name: str, *, remaining_bytes:
             return 0
         raise
     try:
-        f_st = os.fstat(r_fd)
-        if not stat.S_ISREG(f_st.st_mode):
+        if not stat.S_ISREG((f_st := os.fstat(r_fd)).st_mode):
             return 0
         dst_mode = 0o700 if (f_st.st_mode & stat.S_IXUSR) else 0o600
         w_fd = os.open(name, _WRITE_NOFOLLOW_FLAGS, dst_mode, dir_fd=d_fd)
@@ -366,8 +346,7 @@ def _copy_reg_file_nofollow(s_fd: int, d_fd: int, name: str, *, remaining_bytes:
         try:
             os.fchmod(w_fd, dst_mode)
             while chunk := os.read(r_fd, _COPY_CHUNK_BYTES):
-                copied += len(chunk)
-                if copied > remaining_bytes:
+                if (copied := copied + len(chunk)) > remaining_bytes:
                     raise ValidationError("precheck_copy_too_large", "Precheck copy exceeded cap.")
                 os.write(w_fd, chunk)
             return copied
