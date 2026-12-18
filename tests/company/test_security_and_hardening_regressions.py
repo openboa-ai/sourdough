@@ -2964,8 +2964,16 @@ async def test_work_scoped_persistent_sandbox_hibernate_resume_and_destroy(
             assert observed_specs[1].resume_session_id == "thread-abc-001"
             assert "Human answered: use schema B" in observed_specs[1].prompt
             assert "Initial instructions for feature" not in observed_specs[1].prompt
-            # Natural exit 0 settles `done` and immediately destroys persistent work sandbox!
-            assert not sb_dir.exists()
+            # Natural exit 0 settles `done`: harness-home purged, git repo deliverable retained!
+            assert not (sb_dir / "harness-home").exists()
+            assert (sb_dir / "repo" / "scratch_cache.txt").exists()
+            retained = rt.db.fetchone(
+                "SELECT event_type, detail_json FROM audit_log "
+                "WHERE resource_id = ? AND event_type = 'work.git_artifact_retained'",
+                (w.work_id,),
+            )
+            assert retained is not None
+            assert str(sb_dir / "repo") in str(retained["detail_json"])
 
         # Cancel cascade and `start_recover` purge persistent sandboxes cleanly
         w_cancel = create_work(
@@ -2989,6 +2997,7 @@ async def test_work_scoped_persistent_sandbox_hibernate_resume_and_destroy(
         assert rec["reaped_sandboxes"] >= 1
         assert not orphan_sb.exists()
         assert not (rt.sandboxes_dir / ".DS_Store").exists()
+        assert (sb_dir / "repo" / "scratch_cache.txt").exists()
     finally:
         rt.db.close()
 
@@ -3122,7 +3131,10 @@ async def test_persistent_sandbox_session_hygiene_and_active_shield(
             assert c4 is not None
             await execute_claimed_run(rt, work=c4[0], agent=c4[1], run_id=c4[2], trace_id=c4[3])
 
-        assert not (rt.sandboxes_dir / w.work_id).exists()
+        assert not (rt.sandboxes_dir / w.work_id / "harness-home").exists()
+        assert (rt.sandboxes_dir / w.work_id / "repo" / "feature.txt").read_text(
+            encoding="utf-8"
+        ) == "v1-local"
 
         # Updating agent mandate clears harness_session_id on active works
         w2 = create_work(
@@ -3495,5 +3507,279 @@ async def test_charter_containment_nofollow_precheck_and_fulfillment_recovery(
         w_after = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (w_blk.work_id,))
         assert w_after is not None
         assert str(w_after["status"]) == "queued"
+    finally:
+        rt.db.close()
+
+
+@pytest.mark.asyncio
+async def test_v1_to_v2_migration_delegated_untrusted_trigger_and_large_taste_anchor(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Lock v1->v2 SQLite migration, delegated untrusted trigger block, and >4MiB charter append."""
+    import sqlite3
+
+    from sourdough.company.mcp_tools import _handle_trigger_tool
+    from sourdough.company.proposals import _mirror_founder_resolution_note
+    from sourdough.platform.db import SCHEMA_VERSION, CompanyDatabase
+
+    # 1. Real v1 SQLite database upgrades atomically to v2 without OperationalError/IntegrityError
+    v1_dir = tmp_path / "v1_upgrade_co"
+    v1_dir.mkdir(parents=True)
+    db_path = v1_dir / "state.db"
+    now = "2026-06-01T00:00:00.000000Z"
+    raw = sqlite3.connect(str(db_path))
+    raw.executescript(
+        f"""
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE company (
+            company_id TEXT PRIMARY KEY,
+            singleton_slot INTEGER NOT NULL UNIQUE CHECK (singleton_slot = 1),
+            name TEXT NOT NULL, status TEXT NOT NULL CHECK (status IN ('active', 'paused')),
+            pause_reason TEXT, policy_json TEXT NOT NULL,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE agents (
+            agent_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+            mandate TEXT NOT NULL, harness TEXT NOT NULL, harness_options_json TEXT NOT NULL,
+            model TEXT NOT NULL, writable_paths_json TEXT NOT NULL DEFAULT '[]',
+            allowed_connectors_json TEXT, daily_budget_micros INTEGER NOT NULL,
+            max_concurrent_runs INTEGER NOT NULL, status TEXT NOT NULL,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE workspaces (
+            workspace_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE,
+            kind TEXT NOT NULL CHECK (kind IN ('company', 'attached_git')),
+            root_path TEXT NOT NULL, default_branch TEXT NOT NULL DEFAULT 'main',
+            check_policy_json TEXT NOT NULL DEFAULT '{{}}', enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE connectors (
+            connector_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+            base_url TEXT NOT NULL, allowed_hosts_json TEXT NOT NULL,
+            allowed_methods_json TEXT NOT NULL, allowed_paths_json TEXT NOT NULL,
+            allowed_tools_json TEXT NOT NULL, pinned_tools_sha256 TEXT,
+            operation_rules_json TEXT NOT NULL, reconcile_rules_json TEXT NOT NULL,
+            rate_limit_policy_json TEXT, secret_id TEXT, webhook_secret_id TEXT,
+            auth_injection_json TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE secrets (
+            secret_id TEXT PRIMARY KEY, slug TEXT NOT NULL UNIQUE, scope TEXT NOT NULL,
+            version INTEGER NOT NULL, status TEXT NOT NULL,
+            created_at TEXT NOT NULL, rotated_at TEXT, revoked_at TEXT
+        ) STRICT;
+        CREATE TABLE triggers (
+            trigger_id TEXT PRIMARY KEY, agent_id TEXT REFERENCES agents(agent_id),
+            kind TEXT NOT NULL, schedule_expr TEXT,
+            connector_id TEXT REFERENCES connectors(connector_id), signal_filter_json TEXT,
+            precheck_cmd_json TEXT, work_template_json TEXT NOT NULL,
+            enabled INTEGER NOT NULL DEFAULT 1, next_fire_at TEXT, last_fired_at TEXT,
+            consecutive_failures INTEGER NOT NULL DEFAULT 0,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE work (
+            work_id TEXT PRIMARY KEY, parent_work_id TEXT REFERENCES work(work_id),
+            root_work_id TEXT NOT NULL, agent_id TEXT REFERENCES agents(agent_id),
+            trigger_id TEXT REFERENCES triggers(trigger_id),
+            workspace_id TEXT NOT NULL REFERENCES workspaces(workspace_id),
+            title TEXT NOT NULL, instructions TEXT NOT NULL, origin TEXT NOT NULL,
+            trust_level TEXT NOT NULL, mode TEXT NOT NULL CHECK (mode IN ('execute', 'audit')),
+            status TEXT NOT NULL, partition_key TEXT NOT NULL, priority INTEGER NOT NULL,
+            available_at TEXT NOT NULL, lease_until TEXT, claim_key TEXT,
+            owned_paths_json TEXT NOT NULL DEFAULT '[]', depends_on_json TEXT NOT NULL DEFAULT '[]',
+            wait_connector_id TEXT REFERENCES connectors(connector_id),
+            wait_correlation_key TEXT, wait_since_at TEXT, target_changeset_id TEXT,
+            updates_json TEXT NOT NULL DEFAULT '[]', latest_update_seq INTEGER NOT NULL DEFAULT 0,
+            failure_retries INTEGER NOT NULL DEFAULT 0, audit_rounds INTEGER NOT NULL DEFAULT 0,
+            max_tree_cost_micros INTEGER, wip_ref TEXT, company_wip_ref TEXT,
+            capabilities_json TEXT, sandbox_base_sha TEXT, sandbox_company_base_sha TEXT,
+            created_at TEXT NOT NULL, updated_at TEXT NOT NULL, completed_at TEXT
+        ) STRICT;
+        CREATE TABLE runs (
+            run_id TEXT PRIMARY KEY, work_id TEXT NOT NULL REFERENCES work(work_id),
+            agent_id TEXT NOT NULL REFERENCES agents(agent_id), harness TEXT NOT NULL,
+            model TEXT NOT NULL, mode TEXT NOT NULL, status TEXT NOT NULL,
+            sandbox_id TEXT, trace_id TEXT NOT NULL, submit_attempts INTEGER NOT NULL DEFAULT 0,
+            started_at TEXT NOT NULL, finished_at TEXT, input_tokens INTEGER NOT NULL DEFAULT 0,
+            cached_input_tokens INTEGER NOT NULL DEFAULT 0,
+            output_tokens INTEGER NOT NULL DEFAULT 0,
+            cost_micros INTEGER, cost_basis TEXT NOT NULL, exit_code INTEGER,
+            log_path TEXT, summary TEXT
+        ) STRICT;
+        CREATE TABLE changesets (changeset_id TEXT PRIMARY KEY) STRICT;
+        CREATE TABLE findings (finding_id TEXT PRIMARY KEY) STRICT;
+        CREATE TABLE external_actions (
+            external_action_id TEXT PRIMARY KEY, idempotency_key TEXT NOT NULL UNIQUE,
+            work_id TEXT NOT NULL REFERENCES work(work_id),
+            run_id TEXT NOT NULL REFERENCES runs(run_id),
+            agent_id TEXT NOT NULL REFERENCES agents(agent_id),
+            connector_id TEXT NOT NULL REFERENCES connectors(connector_id),
+            action_risk TEXT NOT NULL, amount_micros INTEGER, budget_window_key TEXT,
+            budget_reserved INTEGER NOT NULL DEFAULT 0, method TEXT NOT NULL, path TEXT NOT NULL,
+            request_sha256 TEXT NOT NULL, request_json TEXT NOT NULL, status TEXT NOT NULL,
+            reconcile_probe_status TEXT NOT NULL DEFAULT 'none', response_status INTEGER,
+            response_summary_json TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE proposals (
+            proposal_id TEXT PRIMARY KEY, work_id TEXT REFERENCES work(work_id),
+            run_id TEXT REFERENCES runs(run_id), agent_id TEXT REFERENCES agents(agent_id),
+            changeset_id TEXT,
+            external_action_id TEXT REFERENCES external_actions(external_action_id),
+            dedup_key TEXT, stop_kind TEXT NOT NULL, action_kind TEXT NOT NULL,
+            title TEXT NOT NULL, summary TEXT NOT NULL, base_main_sha TEXT,
+            payload_sha256 TEXT NOT NULL, payload_json TEXT NOT NULL, status TEXT NOT NULL,
+            resolution_note TEXT, fulfillment_status TEXT NOT NULL DEFAULT 'none',
+            created_at TEXT NOT NULL, resolved_at TEXT
+        ) STRICT;
+        CREATE TABLE external_signals (
+            external_signal_id TEXT PRIMARY KEY,
+            connector_id TEXT NOT NULL REFERENCES connectors(connector_id),
+            external_event_id TEXT NOT NULL, correlation_key TEXT, occurred_at TEXT NOT NULL,
+            received_at TEXT NOT NULL, payload_sha256 TEXT NOT NULL, payload_json TEXT NOT NULL,
+            routed_work_id TEXT REFERENCES work(work_id)
+        ) STRICT;
+        CREATE TABLE budget_windows (
+            window_kind TEXT NOT NULL, scope_ref TEXT NOT NULL, window_key TEXT NOT NULL,
+            spent_micros INTEGER NOT NULL DEFAULT 0,
+            financial_committed_micros INTEGER NOT NULL DEFAULT 0,
+            call_count INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
+            PRIMARY KEY (window_kind, scope_ref, window_key)
+        ) STRICT;
+        CREATE TABLE audit_log (
+            audit_id TEXT PRIMARY KEY, occurred_at TEXT NOT NULL, trace_id TEXT, span_id TEXT,
+            actor_type TEXT NOT NULL, actor_id TEXT NOT NULL, event_type TEXT NOT NULL,
+            resource_type TEXT NOT NULL, resource_id TEXT NOT NULL, detail_json TEXT NOT NULL
+        ) STRICT;
+        INSERT INTO company VALUES (
+            'cmp_1', 1, 'Legacy Co', 'active', NULL, '{{}}', '{now}', '{now}'
+        );
+        INSERT INTO agents VALUES (
+            'agt_1', 'alice', 'Alice', 'Build', 'codex', '{{}}', 'gpt-6-luna', '["src/*"]',
+            NULL, 1000000, 1, 'active', '{now}', '{now}'
+        );
+        INSERT INTO workspaces VALUES (
+            'ws_co', 'company', 'company', '{v1_dir / "company.git"}', 'main', '{{}}', 1,
+            '{now}', '{now}'
+        );
+        INSERT INTO workspaces VALUES (
+            'ws_git', 'repo', 'attached_git', '{tmp_path / "ext_repo"}', 'main', '{{}}', 1,
+            '{now}', '{now}'
+        );
+        INSERT INTO work VALUES (
+            'wrk_1', NULL, 'wrk_1', 'agt_1', NULL, 'ws_git', 'Legacy work', 'Do it', 'founder',
+            'founder', 'execute', 'done', 'p1', 2, '{now}', NULL, NULL, '[]', '[]', NULL, NULL,
+            NULL, NULL, '[]', 0, 0, 0, NULL, NULL, NULL, NULL, NULL, NULL, '{now}', '{now}', '{now}'
+        );
+        INSERT INTO proposals VALUES (
+            'prp_old', 'wrk_1', NULL, 'agt_1', 'chg_1', NULL, NULL, 'authority_expansion',
+            'gated_changeset', 'Old CS', 'Old', 'sha0', 'sha1', '{{}}', 'approved', NULL,
+            'completed', '{now}', '{now}'
+        );
+        INSERT INTO proposals VALUES (
+            'prp_keep', 'wrk_1', NULL, 'agt_1', NULL, NULL, 'dk1', 'unresolvable_deadlock',
+            'decision', 'Keep decision', 'Still valid', NULL, 'sha2', '{{}}', 'approved', NULL,
+            'none', '{now}', '{now}'
+        );
+        INSERT INTO budget_windows VALUES (
+            'audit_daily', 'cmp_1', '2026-06-01', 10, 0, 1, '{now}'
+        );
+        INSERT INTO budget_windows VALUES (
+            'company_daily', 'cmp_1', '2026-06-01', 50, 0, 1, '{now}'
+        );
+        PRAGMA user_version = 1;
+        """
+    )
+    raw.close()
+
+    upgraded_db = CompanyDatabase(v1_dir)
+    try:
+        ver_row = upgraded_db.fetchone("PRAGMA user_version")
+        assert ver_row is not None
+        assert int(ver_row[0]) == SCHEMA_VERSION
+        ws_git_row = upgraded_db.fetchone("SELECT kind FROM workspaces WHERE slug = 'repo'")
+        assert ws_git_row is not None
+        assert str(ws_git_row["kind"]) == "git"
+        ws_co_row = upgraded_db.fetchone("SELECT root_path FROM workspaces WHERE slug = 'company'")
+        assert ws_co_row is not None
+        assert str(ws_co_row["root_path"]) == str((v1_dir / "company").resolve())
+        assert (
+            upgraded_db.fetchone(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='changesets'"
+            )
+            is None
+        )
+        assert upgraded_db.fetchone("SELECT 1 FROM proposals WHERE proposal_id = 'prp_old'") is None
+        assert (
+            upgraded_db.fetchone("SELECT 1 FROM proposals WHERE proposal_id = 'prp_keep'")
+            is not None
+        )
+        assert (
+            upgraded_db.fetchone("SELECT 1 FROM budget_windows WHERE window_kind = 'audit_daily'")
+            is None
+        )
+        assert (
+            upgraded_db.fetchone("SELECT 1 FROM budget_windows WHERE window_kind = 'company_daily'")
+            is not None
+        )
+    finally:
+        upgraded_db.close()
+
+    # 2. Delegated peer child of untrusted signal work stays blocked from sourdough_trigger
+    rt, _ = make_mbt_runtime(tmp_path / "codex_fixes_co")
+    try:
+        await init_company(rt, name="CodexFixes Co")
+        alice = create_agent(
+            rt,
+            slug="alice",
+            name="Alice",
+            mandate="Operate safely",
+            harness="scripted",
+            model="scripted-v1",
+        )
+        untrusted_parent = create_work(
+            rt,
+            title="Inbound webhook event",
+            instructions="Triage external signal",
+            origin="signal",
+            trust_level="untrusted_external",
+            agent_id=alice.agent_id,
+        )
+        delegated_child = create_work(
+            rt,
+            title="Delegated child from signal",
+            instructions="Follow up",
+            origin="peer",
+            trust_level="internal_peer",
+            agent_id=alice.agent_id,
+            parent_work_id=untrusted_parent.work_id,
+        )
+        ctx_child = await bind_running_run_ctx(
+            rt, work_id=delegated_child.work_id, agent_id=alice.agent_id, agent_slug="alice"
+        )
+        with pytest.raises(ForbiddenError) as exc_trig:
+            _handle_trigger_tool(
+                rt,
+                ctx_child,
+                {
+                    "kind": "timer",
+                    "schedule_expr": "2026-06-15T12:00:00.000000Z",
+                    "work_title": "Sneaky persistence",
+                    "work_instructions": "Should be blocked",
+                },
+            )
+        assert exc_trig.value.code == "untrusted_trigger_creation_forbidden"
+
+        # 3. Taste-anchor mirroring succeeds even when founder-decisions.md exceeds 4 MiB!
+        decisions_path = rt.charter_dir / "founder-decisions.md"
+        decisions_path.write_bytes(b"# Founder Taste Anchors\n" + b"x" * 4_300_000 + b"\n")
+        _mirror_founder_resolution_note(
+            rt,
+            proposal_id="prp_big",
+            action="approve",
+            title="Large log check",
+            resolution_note="Always append cleanly past 4 MiB",
+        )
+        tail = decisions_path.read_bytes()[-128:].decode("utf-8")
+        assert "Always append cleanly past 4 MiB" in tail
     finally:
         rt.db.close()

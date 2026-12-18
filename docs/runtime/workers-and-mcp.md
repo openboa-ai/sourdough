@@ -23,7 +23,7 @@ Every `Run` executes via `WorkerPort` (`HarnessWorker` or `$0` `ScriptedWorker`)
 
 ## 2. Inverted `SandboxProvider -> SandboxProcess` Containment (`platform/sandbox/`)
 
-`SandboxProvider` owns full process launch, path translation, and work-scoped sandbox lifecycle via **`provision_sandbox` / `spawn_worker(spec) -> SandboxProcess` / `hibernate_sandbox` / `destroy_sandbox`** and **`resolve_guest_paths(host_paths)`**—eliminating runtime-specific flags and `isinstance` checks from `company/` and `server.py`. Every active `Work` keeps a persistent work-scoped workspace & harness home (`sandboxes/<work_id>/`) that hibernates at `$0` compute across `waiting` and `blocked` cycles (scrubbing staged ephemeral tokens/configs on hibernate and destroying on terminal `done`/`no_op`/`failed`/`cancelled`):
+`SandboxProvider` owns full process launch, path translation, and work-scoped sandbox lifecycle via **`provision_sandbox` / `spawn_worker(spec) -> SandboxProcess` / `hibernate_sandbox` / `destroy_sandbox`** and **`resolve_guest_paths(host_paths)`**—eliminating runtime-specific flags and `isinstance` checks from `company/` and `server.py`. Every active `Work` keeps a persistent work-scoped workspace & harness home (`sandboxes/<work_id>/`) that hibernates at `$0` compute across `waiting` and `blocked` cycles (scrubbing staged ephemeral tokens/configs on hibernate, destroying compute and `harness-home/` on terminal `done` while retaining completed `git` `repo/` deliverables for offline/OCI inspection, and purging everything on `no_op`/`failed`/`cancelled`):
 
 | Dimension | Production OCI / MicroVM (`OciSandboxProvider`) | Local Dev OS Sandbox (`HostOsSandboxProvider`) | In-Container Non-Prod (`ContainerSandboxProvider`) |
 |---|---|---|---|

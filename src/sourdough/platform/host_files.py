@@ -33,6 +33,13 @@ _WRITE_NOFOLLOW_FLAGS: Final[int] = (
     | getattr(os, "O_NOFOLLOW", 0)
     | getattr(os, "O_CLOEXEC", 0)
 )
+_APPEND_NOFOLLOW_FLAGS: Final[int] = (
+    os.O_WRONLY
+    | os.O_CREAT
+    | os.O_APPEND
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
 _MAX_READ_BYTES: Final[int] = 4 * 1024 * 1024
 _MAX_COPY_TREE_BYTES: Final[int] = 32 * 1024 * 1024
 _COPY_CHUNK_BYTES: Final[int] = 65_536
@@ -210,6 +217,61 @@ def write_relpath_nofollow(
             with contextlib.suppress(OSError):
                 os.unlink(tmp_name, dir_fd=cur_fd)
             raise
+    finally:
+        os.close(cur_fd)
+
+
+def append_relpath_nofollow(
+    root: pathlib.Path,
+    rel_path: str,
+    data: bytes,
+    *,
+    mode: int = 0o600,
+    init_header: bytes = b"",
+) -> None:
+    """Append `data` to regular file `rel_path` under `root` via `dir_fd` + `O_NOFOLLOW`."""
+    norm = normalize_repo_path(rel_path)
+    parts = pathlib.PurePosixPath(norm).parts
+    if not parts or ".git" in parts:
+        return
+    cur_fd = os.open(str(root.resolve()), _DIR_FLAGS)
+    try:
+        root_st = os.fstat(cur_fd)
+        uid, gid = root_st.st_uid, root_st.st_gid
+        for part in parts[:-1]:
+            next_fd = _open_or_create_subdir_nofollow(
+                cur_fd, part, norm_path=norm, uid=uid, gid=gid
+            )
+            os.close(cur_fd)
+            cur_fd = next_fd
+        leaf = parts[-1]
+        try:
+            a_fd = os.open(leaf, _APPEND_NOFOLLOW_FLAGS, mode, dir_fd=cur_fd)
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                raise ForbiddenError(
+                    "symlink_rejected", f"Symlink rejected during append: {norm}"
+                ) from exc
+            raise
+        try:
+            a_st = os.fstat(a_fd)
+            if not stat.S_ISREG(a_st.st_mode):
+                raise ForbiddenError(
+                    "non_regular_file_rejected", f"Non-regular file rejected during append: {norm}"
+                )
+            os.fchmod(a_fd, mode)
+            if os.geteuid() == 0:
+                with contextlib.suppress(OSError):
+                    os.fchown(a_fd, uid, gid)
+            payload = (init_header + data) if (a_st.st_size == 0 and init_header) else data
+            with os.fdopen(a_fd, "wb") as fh:
+                a_fd = -1
+                fh.write(payload)
+                fh.flush()
+                os.fsync(fh.fileno())
+        finally:
+            if a_fd >= 0:
+                os.close(a_fd)
     finally:
         os.close(cur_fd)
 

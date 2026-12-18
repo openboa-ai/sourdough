@@ -25,7 +25,7 @@ from sourdough.domain.errors import (
     SourdoughError,
     ValidationError,
 )
-from sourdough.platform.host_files import read_relpath_nofollow, write_relpath_nofollow
+from sourdough.platform.host_files import append_relpath_nofollow
 
 if TYPE_CHECKING:
     from sourdough.domain.types import ExternalActionRecord, ProposalRecord
@@ -47,13 +47,13 @@ def _mirror_founder_resolution_note(
     if not clean:
         return
     rt.charter_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    try:
-        existing = read_relpath_nofollow(rt.charter_dir, "founder-decisions.md").decode("utf-8")
-    except NotFoundError:
-        existing = "# Founder Taste Anchors & Sovereign Decisions\n\n"
     entry = f"- [{rt.now_iso()}] `{proposal_id}` ({action}) **{title}**: {clean}\n"
-    write_relpath_nofollow(
-        rt.charter_dir, "founder-decisions.md", (existing + entry).encode("utf-8"), mode=0o600
+    append_relpath_nofollow(
+        rt.charter_dir,
+        "founder-decisions.md",
+        entry.encode("utf-8"),
+        mode=0o600,
+        init_header=b"# Founder Taste Anchors & Sovereign Decisions\n\n",
     )
     with rt.db.write_tx() as tx:
         write_audit(

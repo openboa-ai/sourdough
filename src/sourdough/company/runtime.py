@@ -324,8 +324,10 @@ def _is_safe_sandbox_key(key: str) -> bool:
     return bool(key) and key not in {".", ".."} and "/" not in key and "\\" not in key
 
 
-async def destroy_work_sandbox(rt: CompanyRuntime, work_id: str) -> None:
-    """Destroy compute and persistent disk state for one `work_id` safely."""
+async def destroy_work_sandbox(
+    rt: CompanyRuntime, work_id: str, *, preserve_git_repo: bool = False
+) -> None:
+    """Destroy compute and disk state for `work_id`, optionally keeping `repo/` for `done` git."""
     if not _is_safe_sandbox_key(work_id):
         return
     try:
@@ -338,7 +340,12 @@ async def destroy_work_sandbox(rt: CompanyRuntime, work_id: str) -> None:
     finally:
         sandbox_dir = rt.sandboxes_dir / work_id
         if sandbox_dir.parent == rt.sandboxes_dir and sandbox_dir.name == work_id:
-            rmtree_nofollow_force(sandbox_dir)
+            if preserve_git_repo and sandbox_dir.is_dir() and not sandbox_dir.is_symlink():
+                for entry in list(sandbox_dir.iterdir()):
+                    if entry.name != "repo":
+                        rmtree_nofollow_force(entry)
+            else:
+                rmtree_nofollow_force(sandbox_dir)
 
 
 async def sweep_terminal_sandboxes(rt: CompanyRuntime) -> int:
@@ -350,15 +357,30 @@ async def sweep_terminal_sandboxes(rt: CompanyRuntime) -> int:
         wid = child.name
         if rt.is_work_active(wid):
             continue
-        row = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (wid,))
-        if row is None or str(row["status"]) in TERMINAL_WORK_STATUSES:
-            try:
-                await rt.sandbox.destroy_sandbox(wid)
-            except ValidationError, TimeoutError, OSError:
-                logging.getLogger(__name__).warning(
-                    "Skipping backend destroy for stray/terminal sandbox entry %r.", wid
-                )
+        if not _is_safe_sandbox_key(wid):
             rmtree_nofollow_force(child)
+            swept += 1
+            continue
+        row = rt.db.fetchone(
+            """
+            SELECT w.status, ws.kind AS ws_kind
+            FROM work w
+            JOIN workspaces ws ON ws.workspace_id = w.workspace_id
+            WHERE w.work_id = ?
+            """,
+            (wid,),
+        )
+        if row is None or str(row["status"]) in TERMINAL_WORK_STATUSES:
+            preserve_repo = (
+                row is not None
+                and str(row["status"]) == "done"
+                and str(row["ws_kind"]) == "git"
+                and child.is_dir()
+                and not child.is_symlink()
+            )
+            if preserve_repo and not any(e.name != "repo" for e in child.iterdir()):
+                continue
+            await destroy_work_sandbox(rt, wid, preserve_git_repo=preserve_repo)
             swept += 1
     return swept
 

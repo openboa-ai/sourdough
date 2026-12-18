@@ -19,7 +19,7 @@ from sourdough.domain.types import (
     TokenUsage,
     WorkerRunSpec,
 )
-from sourdough.platform.db import CompanyDatabase
+from sourdough.platform.db import SCHEMA_VERSION, CompanyDatabase
 from sourdough.platform.egress.llm_proxy import LlmBudgetProxy, RegisteredProxyGrant
 from sourdough.platform.egress.mcp_client import McpRugPullError, _filter_and_sanitize_tools
 from sourdough.platform.egress.pricing import calculate_cost_micros
@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 def test_sqlite_wal_node_lock_and_append_only_audit_log(tmp_path: pathlib.Path) -> None:
     db = CompanyDatabase(tmp_path)
     try:
-        assert db.schema_version == 1
+        assert db.schema_version == SCHEMA_VERSION
         with pytest.raises(ConflictError):
             CompanyDatabase(tmp_path)
 

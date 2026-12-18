@@ -394,8 +394,25 @@ async def _handle_decision_tool(
 
 
 def _is_untrusted_work(rt: CompanyRuntime, work_id: str) -> bool:
-    row = rt.db.fetchone("SELECT trust_level FROM work WHERE work_id = ?", (work_id,))
-    return row is None or str(row["trust_level"]) == "untrusted_external"
+    seen: set[str] = set()
+    cur_id: str | None = work_id
+    for _ in range(64):
+        if cur_id is None or cur_id in seen:
+            break
+        seen.add(cur_id)
+        row = rt.db.fetchone(
+            "SELECT trust_level, parent_work_id, root_work_id FROM work WHERE work_id = ?",
+            (cur_id,),
+        )
+        if row is None or str(row["trust_level"]) == "untrusted_external":
+            return True
+        root_id = str(row["root_work_id"]) if row["root_work_id"] is not None else None
+        if root_id and root_id != cur_id and root_id not in seen:
+            root_row = rt.db.fetchone("SELECT trust_level FROM work WHERE work_id = ?", (root_id,))
+            if root_row is None or str(root_row["trust_level"]) == "untrusted_external":
+                return True
+        cur_id = str(row["parent_work_id"]) if row["parent_work_id"] is not None else None
+    return False
 
 
 def _handle_trigger_tool(

@@ -14,9 +14,165 @@ from sourdough.domain.errors import ConflictError, InvariantError
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
 
-SCHEMA_VERSION: Final[int] = 1
+SCHEMA_VERSION: Final[int] = 2
 _SCHEMA_PATH: Final[pathlib.Path] = pathlib.Path(__file__).with_name("schema.sql")
+_V1_REBUILD_TABLES: Final[tuple[str, ...]] = (
+    "workspaces",
+    "agents",
+    "work",
+    "runs",
+    "proposals",
+    "budget_windows",
+)
 SqlParam = str | int | float | bytes | None
+
+
+def _split_sql_statements(sql: str) -> list[str]:
+    stmts: list[str] = []
+    buf: list[str] = []
+    for line in sql.splitlines(keepends=True):
+        if not buf and (not line.strip() or line.lstrip().startswith("--")):
+            continue
+        buf.append(line)
+        joined = "".join(buf)
+        if sqlite3.complete_statement(joined):
+            if joined.strip():
+                stmts.append(joined)
+            buf.clear()
+    if buf and "".join(buf).strip():
+        stmts.append("".join(buf))
+    return stmts
+
+
+def _copy_v1_tables_to_v2(conn: sqlite3.Connection, company_dir: pathlib.Path) -> None:
+    company_ws_root = str((company_dir / "company").resolve())
+    conn.execute(
+        """
+        INSERT INTO workspaces
+          (workspace_id, slug, kind, root_path, default_branch, enabled, created_at, updated_at)
+        SELECT
+          workspace_id,
+          slug,
+          CASE WHEN kind = 'attached_git' THEN 'git' ELSE kind END,
+          CASE WHEN kind = 'company' AND root_path LIKE '%company.git' THEN ? ELSE root_path END,
+          default_branch, enabled, created_at, updated_at
+        FROM _v1_workspaces
+        """,
+        (company_ws_root,),
+    )
+    conn.execute(
+        """
+        INSERT INTO agents
+          (agent_id, slug, name, mandate, harness, harness_options_json, model,
+           allowed_connectors_json, daily_budget_micros, max_concurrent_runs,
+           status, created_at, updated_at)
+        SELECT
+          agent_id, slug, name, mandate, harness, harness_options_json, model,
+          allowed_connectors_json, daily_budget_micros, max_concurrent_runs,
+          status, created_at, updated_at
+        FROM _v1_agents
+        """
+    )
+    v1_work_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(_v1_work)").fetchall()}
+    hs_id = "harness_session_id" if "harness_session_id" in v1_work_cols else "NULL"
+    hs_har = "harness_session_harness" if "harness_session_harness" in v1_work_cols else "NULL"
+    hs_agt = "harness_session_agent_id" if "harness_session_agent_id" in v1_work_cols else "NULL"
+    hs_seq = "harness_session_update_seq" if "harness_session_update_seq" in v1_work_cols else "0"
+    conn.execute(
+        f"""
+        INSERT INTO work
+          (work_id, parent_work_id, root_work_id, agent_id, trigger_id, workspace_id,
+           title, instructions, origin, trust_level, status, partition_key, priority,
+           available_at, lease_until, claim_key, depends_on_json, wait_connector_id,
+           wait_correlation_key, wait_since_at, updates_json, latest_update_seq,
+           failure_retries, max_tree_cost_micros, harness_session_id,
+           harness_session_harness, harness_session_agent_id, harness_session_update_seq,
+           created_at, updated_at, completed_at)
+        SELECT
+          work_id, parent_work_id, root_work_id, agent_id, trigger_id, workspace_id,
+          title, instructions, origin, trust_level, status, partition_key, priority,
+          available_at, lease_until, claim_key, depends_on_json, wait_connector_id,
+          wait_correlation_key, wait_since_at, updates_json, latest_update_seq,
+          failure_retries, max_tree_cost_micros, {hs_id}, {hs_har}, {hs_agt}, {hs_seq},
+          created_at, updated_at, completed_at
+        FROM _v1_work
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO runs
+          (run_id, work_id, agent_id, harness, model, status, sandbox_id, trace_id,
+           started_at, finished_at, input_tokens, cached_input_tokens, output_tokens,
+           cost_micros, cost_basis, exit_code, log_path, summary)
+        SELECT
+          run_id, work_id, agent_id, harness, model, status, sandbox_id, trace_id,
+          started_at, finished_at, input_tokens, cached_input_tokens, output_tokens,
+          cost_micros, cost_basis, exit_code, log_path, summary
+        FROM _v1_runs
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO proposals
+          (proposal_id, work_id, run_id, agent_id, external_action_id, dedup_key,
+           stop_kind, action_kind, title, summary, payload_sha256, payload_json,
+           status, resolution_note, fulfillment_status, created_at, resolved_at)
+        SELECT
+          proposal_id, work_id, run_id, agent_id, external_action_id, dedup_key,
+          stop_kind, action_kind, title, summary, payload_sha256, payload_json,
+          status, resolution_note, fulfillment_status, created_at, resolved_at
+        FROM _v1_proposals
+        WHERE action_kind IN ('external_action', 'decision')
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO budget_windows
+          (window_kind, scope_ref, window_key, spent_micros,
+           financial_committed_micros, call_count, updated_at)
+        SELECT
+          window_kind, scope_ref, window_key, spent_micros,
+          financial_committed_micros, call_count, updated_at
+        FROM _v1_budget_windows
+        WHERE window_kind IN (
+          'company_daily', 'company_monthly', 'agent_daily', 'connector_window'
+        )
+        """
+    )
+
+
+def _migrate_v1_to_v2(conn: sqlite3.Connection, company_dir: pathlib.Path, sql: str) -> None:
+    stmts = _split_sql_statements(sql)
+    table_stmts = [s for s in stmts if s.lstrip().upper().startswith("CREATE TABLE")]
+    other_stmts = [s for s in stmts if not s.lstrip().upper().startswith("CREATE TABLE")]
+    conn.execute("PRAGMA foreign_keys = OFF")
+    conn.execute("PRAGMA legacy_alter_table = ON")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("DROP TABLE IF EXISTS changesets")
+            conn.execute("DROP TABLE IF EXISTS findings")
+            for tbl in _V1_REBUILD_TABLES:
+                conn.execute(f"ALTER TABLE {tbl} RENAME TO _v1_{tbl}")
+            for stmt in table_stmts:
+                conn.execute(stmt)
+            _copy_v1_tables_to_v2(conn, company_dir)
+            for tbl in reversed(_V1_REBUILD_TABLES):
+                conn.execute(f"DROP TABLE _v1_{tbl}")
+            for stmt in other_stmts:
+                conn.execute(stmt)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+    finally:
+        conn.execute("PRAGMA legacy_alter_table = OFF")
+        conn.execute("PRAGMA foreign_keys = ON")
+    fk_errors = conn.execute("PRAGMA foreign_key_check").fetchall()
+    if fk_errors:
+        raise InvariantError("migration_fk_violation", f"v1->v2 FK violations: {fk_errors[:5]}")
+    (company_dir / "company").mkdir(parents=True, exist_ok=True)
 
 
 class WriteTransaction:
@@ -122,23 +278,12 @@ class CompanyDatabase:
                 f"Database user_version={version} is newer than supported {SCHEMA_VERSION}.",
             )
         sql = _SCHEMA_PATH.read_text(encoding="utf-8")
-        self._writer.executescript(sql)
-        if version == 0:
-            self._writer.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-        existing_cols = {
-            str(r[1]) for r in self._writer.execute("PRAGMA table_info(work)").fetchall()
-        }
-        for col_name, col_def in (
-            ("harness_session_id", "TEXT"),
-            ("harness_session_harness", "TEXT"),
-            ("harness_session_agent_id", "TEXT"),
-            (
-                "harness_session_update_seq",
-                "INTEGER NOT NULL DEFAULT 0 CHECK (harness_session_update_seq >= 0)",
-            ),
-        ):
-            if col_name not in existing_cols:
-                self._writer.execute(f"ALTER TABLE work ADD COLUMN {col_name} {col_def}")
+        if version == 1:
+            _migrate_v1_to_v2(self._writer, self._company_dir, sql)
+        else:
+            self._writer.executescript(sql)
+            if version == 0:
+                self._writer.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         _apply_pragmas(self._writer, read_only=False)
 
     @property

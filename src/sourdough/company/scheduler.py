@@ -512,9 +512,34 @@ async def _prepare_work_sandbox(
 
 
 async def _settle_run_sandbox(rt: CompanyRuntime, *, work_id: str) -> None:
-    w_row = rt.db.fetchone("SELECT status FROM work WHERE work_id = ?", (work_id,))
+    w_row = rt.db.fetchone(
+        """
+        SELECT w.status, ws.kind AS ws_kind
+        FROM work w
+        JOIN workspaces ws ON ws.workspace_id = w.workspace_id
+        WHERE w.work_id = ?
+        """,
+        (work_id,),
+    )
     if w_row is None or str(w_row["status"]) in TERMINAL_WORK_STATUSES:
-        await destroy_work_sandbox(rt, work_id)
+        preserve_repo = (
+            w_row is not None and str(w_row["status"]) == "done" and str(w_row["ws_kind"]) == "git"
+        )
+        await destroy_work_sandbox(rt, work_id, preserve_git_repo=preserve_repo)
+        if preserve_repo:
+            repo_dir = rt.sandboxes_dir / work_id / "repo"
+            if repo_dir.is_dir() and not repo_dir.is_symlink():
+                with rt.db.write_tx() as tx:
+                    write_audit(
+                        rt,
+                        tx,
+                        actor_type="system",
+                        actor_id="scheduler",
+                        event_type="work.git_artifact_retained",
+                        resource_type="work",
+                        resource_id=work_id,
+                        detail={"repo_path": str(repo_dir)},
+                    )
     else:
         await rt.sandbox.hibernate_sandbox(work_id)
 
