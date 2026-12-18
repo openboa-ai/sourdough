@@ -281,7 +281,7 @@ async def test_worker_plane_mcp_and_llm_proxy_zero_ms_revocation(tmp_path: pathl
                 work_id=wk["work_id"],
                 agent_id=ag["agent_id"],
                 agent_slug="dev",
-                workspace_id="wsp_1",
+                workspace_id=str(wk["workspace_id"]),
                 workspace_slug="company",
                 mode="execute",
                 base_sha="a" * 40,
@@ -341,8 +341,19 @@ async def test_worker_plane_mcp_and_llm_proxy_zero_ms_revocation(tmp_path: pathl
         )
         assert r_mcp.status_code == 200
         names = {t["name"] for t in r_mcp.json()["result"]["tools"]}
-        assert "sourdough_submit" in names
+        assert "sourdough_submit" not in names
         assert "sourdough_wait" in names
+
+        # Worker Plane Git Smart-HTTP requires Bearer token and enforces 0ms pause
+        assert (
+            await wrk.get("/git/company.git/info/refs?service=git-upload-pack")
+        ).status_code == 401
+        r_git = await wrk.get(
+            "/git/company.git/info/refs?service=git-upload-pack",
+            headers={"Authorization": f"Bearer {mcp_tok}"},
+        )
+        assert r_git.status_code == 200
+        assert b"service=git-upload-pack" in r_git.content
 
         # /llm-proxy forwards allowlisted inference path and injects real server secret
         r_ok = await wrk.post(
@@ -659,7 +670,7 @@ async def test_worker_plane_ext_mcp_unwraps_clean_content_and_propagates_errors(
                 work_id=wk["work_id"],
                 agent_id=ag["agent_id"],
                 agent_slug="dev",
-                workspace_id="wsp_1",
+                workspace_id=str(wk["workspace_id"]),
                 workspace_slug="company",
                 mode="execute",
                 base_sha="a" * 40,

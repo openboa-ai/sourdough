@@ -26,16 +26,20 @@ from sourdough.platform.egress.pricing import calculate_cost_micros
 from sourdough.platform.egress.ssrf import SsrfPolicy, is_ip_allowed, validate_outbound_url
 from sourdough.platform.git_cli import (
     clone_standalone,
+    fetch_verified_commit,
     find_commit_by_trailer,
     init_bare_company_repo,
     merge_changeset_cas,
     read_file_at_ref,
     resolve_ref_sha,
     revert_changeset_cas,
-    stage_mirror_commit,
+    run_git,
+)
+from sourdough.platform.git_http import (
+    assert_safe_intra_repo_symlink,
+    build_worker_git_env,
 )
 from sourdough.platform.harnesses.runner import HarnessWorker, build_default_registry
-from sourdough.platform.host_files import mirror_untrusted_tree
 from sourdough.platform.sandbox.host_os import HostOsSandboxProvider
 from sourdough.platform.sandbox.oci import OciSandboxProvider
 from sourdough.platform.secrets import LocalAesGcmSecretStore, SecretScrubber
@@ -125,22 +129,23 @@ async def test_git_zero_trust_mirror_cas_merge_trailer_and_revert(
     await clone_standalone(bare, clone, commit_sha=base_sha)
     (clone / "src" / "app.txt").write_text("v2\n", encoding="utf-8")
 
-    # Symlink injection inside untrusted worker clone must fail closed!
-    bad_link = clone / "evil_link"
-    bad_link.symlink_to("/etc/hosts")
-    with pytest.raises(ForbiddenError):
-        mirror_untrusted_tree(clone, tmp_path / "stage_check")
-    bad_link.unlink()
+    # Symlink boundary: relative intra-repo OK; absolute / escaping / .git rejected!
+    assert_safe_intra_repo_symlink("docs/link.md", b"../COMPANY.md")
+    for bad_path, bad_target in (
+        ("evil_link", b"/etc/hosts"),
+        ("docs/escape", b"../../etc/passwd"),
+        ("docs/git_link", b"../.git/config"),
+    ):
+        with pytest.raises(ForbiddenError):
+            assert_safe_intra_repo_symlink(bad_path, bad_target)
 
-    checked_sha, changed = await stage_mirror_commit(
-        bare,
-        clone,
-        staging,
-        base_sha=base_sha,
-        target_ref="refs/changesets/chg_1",
-        commit_message="Update app",
+    await run_git(("add", "-A"), cwd=clone)
+    await run_git(("commit", "-m", "Update app"), cwd=clone)
+    _, head_out, _ = await run_git(("rev-parse", "HEAD"), cwd=clone)
+    checked_sha = head_out.strip()
+    await fetch_verified_commit(
+        bare, clone, commit_sha=checked_sha, target_ref="refs/changesets/chg_1"
     )
-    assert changed == ("src/app.txt",)
     merge_sha = await merge_changeset_cas(
         bare,
         staging,
@@ -340,7 +345,7 @@ def test_codex_driver_flags_and_nonprod_oauth_staging(
 
     from sourdough.domain.types import GuestPaths
     from sourdough.platform.harnesses.codex import CodexHarnessDriver
-    from sourdough.platform.host_files import delete_relpath_nofollow, write_relpath_nofollow
+    from sourdough.platform.host_files import write_relpath_nofollow
 
     codex_home = tmp_path / "codex_home"
     codex_home.mkdir()
@@ -414,11 +419,6 @@ def test_codex_driver_flags_and_nonprod_oauth_staging(
         write_relpath_nofollow(sync_root, "escape_dir/pwn.txt", b"bad")
     assert exc_sym.value.code == "symlink_rejected"
     assert not (outside / "pwn.txt").exists()
-    (outside / "keep.txt").write_text("safe", encoding="utf-8")
-    with pytest.raises(ForbiddenError) as exc_del_sym:
-        delete_relpath_nofollow(sync_root, "escape_dir/keep.txt")
-    assert exc_del_sym.value.code == "symlink_rejected"
-    assert (outside / "keep.txt").exists()
 
     write_relpath_nofollow(sync_root, ".gitignore", b"*.pyc\n")
     write_relpath_nofollow(sync_root, ".github/workflows/ci.yml", b"name: ci\n")
@@ -426,11 +426,9 @@ def test_codex_driver_flags_and_nonprod_oauth_staging(
     assert (sync_root / ".gitignore").read_text(encoding="utf-8") == "*.pyc\n"
     assert (sync_root / ".github/workflows/ci.yml").is_file()
     assert (sync_root / "bin/run.sh").stat().st_mode & 0o111
-    # Replace directory `bin` with regular file `bin`, then delete it
+    # Replace directory `bin` with regular file `bin`
     write_relpath_nofollow(sync_root, "bin", b"now-a-file\n")
     assert (sync_root / "bin").read_text(encoding="utf-8") == "now-a-file\n"
-    delete_relpath_nofollow(sync_root, "bin")
-    assert not (sync_root / "bin").exists()
 
 
 class _StubSandboxProc:
@@ -1878,3 +1876,271 @@ async def test_git_http_push_guard_and_clone_isolation(tmp_path: pathlib.Path) -
     assert exc_steal.value.code == "git_receive_pack_rejected"
     assert str(bare) not in exc_steal.value.message
     assert asyncio.get_running_loop() is not None
+
+
+@pytest.mark.asyncio
+async def test_worker_plane_git_smart_http_live_push_fetch_and_security(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Real `git` CLI push/fetch/rebase over live Worker Plane Smart-HTTP enforces boundaries."""
+    import asyncio
+    import json
+    import os
+    import socket
+
+    import uvicorn
+
+    from sourdough.api.worker_app import create_worker_app
+    from sourdough.company.company import create_agent, init_company, pause_company
+    from sourdough.company.events import EventBroker
+    from sourdough.company.runtime import ActiveRunContext, CompanyRuntime
+    from sourdough.company.work import create_work
+    from sourdough.company.workspaces import get_workspace_by_slug
+    from sourdough.domain.clock import SystemClock
+    from sourdough.domain.ids import new_ephemeral_token
+    from sourdough.platform.git_cli import commit_direct_files_cas
+
+    company_dir = tmp_path / "live_git_co"
+    company_dir.mkdir(parents=True, exist_ok=True)
+    scrubber = SecretScrubber()
+    ssrf = SsrfPolicy(is_production=False, allow_dev_loopback=True, allow_private_hosts=True)
+    sandbox = HostOsSandboxProvider(company_dir=company_dir, is_production=False)
+    llm_proxy = LlmBudgetProxy(ssrf_policy=ssrf, scrubber=scrubber)
+    rt = CompanyRuntime(
+        company_dir=company_dir,
+        db=CompanyDatabase(company_dir),
+        clock=SystemClock(),
+        secret_store=LocalAesGcmSecretStore(company_dir),
+        scrubber=scrubber,
+        sandbox=sandbox,
+        worker=HarnessWorker(
+            sandbox=sandbox,
+            scrubber=scrubber,
+            registry=build_default_registry(),
+            llm_proxy=llm_proxy,
+        ),
+        llm_proxy=llm_proxy,
+        events=EventBroker(),
+        ssrf_policy=ssrf,
+    )
+    await init_company(rt, name="GitCo", charter_md="# GitCo\n")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    worker_url = f"http://127.0.0.1:{port}"
+    server = uvicorn.Server(
+        uvicorn.Config(create_worker_app(rt), host="127.0.0.1", port=port, log_level="warning")
+    )
+    srv_task = asyncio.create_task(server.serve())
+    try:
+        for _ in range(50):
+            if server.started:
+                break
+            await asyncio.sleep(0.05)
+        assert server.started
+
+        ws = get_workspace_by_slug(rt, "company")
+        repo_path = tmp_path / "live_git_co" / "company.git"
+        assert str(repo_path) == ws.root_path
+        ag = create_agent(
+            rt,
+            slug="dev",
+            name="Dev",
+            mandate="Ship cleanly",
+            harness="scripted",
+            model="scripted-v1",
+            writable_paths=("company:**",),
+        )
+        w = create_work(
+            rt,
+            title="Git Smart-HTTP flow",
+            instructions="push commits",
+            agent_id=ag.agent_id,
+            workspace_id=ws.workspace_id,
+        )
+        base_sha = await resolve_ref_sha(repo_path, "refs/heads/main")
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                "INSERT INTO runs(run_id, work_id, agent_id, mode, harness, model, status, "
+                "cost_basis, started_at, trace_id) VALUES ('run_git_1', ?, ?, 'execute', "
+                "'scripted', 'scripted-v1', 'running', 'harness_reported', ?, ?)",
+                (w.work_id, ag.agent_id, rt.now_iso(), "a" * 32),
+            )
+            tx.execute("UPDATE work SET status = 'running' WHERE work_id = ?", (w.work_id,))
+        clone = tmp_path / "worker_clone"
+        await clone_standalone(
+            repo_path,
+            clone,
+            commit_sha=base_sha,
+            remote_url="http://sourdough.local/git/company.git",
+            default_branch="main",
+            checkout_branch=True,
+            author_name=ag.name,
+            author_email="dev@sourdough.local",
+        )
+        git_cfg = (clone / ".git" / "config").read_text(encoding="utf-8")
+        assert "http://sourdough.local/git/company.git" in git_cfg
+        assert str(tmp_path) not in git_cfg
+        assert str(port) not in git_cfg
+
+        tok = new_ephemeral_token()
+        rt.mcp_tokens.register(
+            ActiveRunContext(
+                token=tok,
+                run_id="run_git_1",
+                work_id=w.work_id,
+                agent_id=ag.agent_id,
+                agent_slug=ag.slug,
+                mode="execute",
+                workspace_id=ws.workspace_id,
+                workspace_slug=ws.slug,
+                work_clone_dir=clone,
+                base_sha=base_sha,
+                company_clone_dir=clone,
+                company_base_sha=base_sha,
+                trace_id="a" * 32,
+            )
+        )
+        env = {**os.environ, **dict(build_worker_git_env(worker_url, tok))}
+
+        async def _git(*args: str, git_env: dict[str, str] = env) -> tuple[int, str]:
+            proc = await asyncio.create_subprocess_exec(
+                "git",
+                *args,
+                cwd=str(clone),
+                env=git_env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            out_b, err_b = await proc.communicate()
+            rc = proc.returncode if proc.returncode is not None else -1
+            return rc, (out_b + err_b).decode("utf-8", errors="replace")
+
+        # 1) Normal commit + safe intra-repo relative symlink -> Tier-0 landing
+        (clone / "src").mkdir(exist_ok=True)
+        (clone / "src" / "hello.py").write_text("X = 1\n", encoding="utf-8")
+        (clone / "src" / "charter_link.md").symlink_to("../COMPANY.md")
+        assert (await _git("add", "-A"))[0] == 0
+        assert (await _git("commit", "-m", "Add hello and safe symlink"))[0] == 0
+        rc, out = await _git("push", "origin", "main")
+        assert rc == 0, out
+        assert "Sourdough: landed changeset" in out
+        assert await read_file_at_ref(repo_path, "src/hello.py") == "X = 1\n"
+
+        # 2) Concurrent main advance -> push rejected -> git pull --rebase -> second push succeeds
+        cur_main = await resolve_ref_sha(repo_path, "refs/heads/main")
+        await commit_direct_files_cas(
+            repo_path,
+            rt.staging_dir,
+            branch="main",
+            expected_branch_sha=cur_main,
+            files={"src/peer.py": "PEER = True\n"},
+            commit_message="Peer commit",
+        )
+        (clone / "src" / "hello.py").write_text("X = 2\n", encoding="utf-8")
+        assert (await _git("commit", "-am", "Update X=2"))[0] == 0
+        rc_stale, _ = await _git("push", "origin", "main")
+        assert rc_stale != 0
+        rc_rb, out_rb = await _git("pull", "--rebase", "origin", "main")
+        assert rc_rb == 0, out_rb
+        rc_p2, out_p2 = await _git("push", "origin", "main")
+        assert rc_p2 == 0, out_p2
+        assert await read_file_at_ref(repo_path, "src/hello.py") == "X = 2\n"
+        assert await read_file_at_ref(repo_path, "src/peer.py") == "PEER = True\n"
+
+        # 3) Escaping symlink rejected
+        assert (await _git("pull", "--rebase", "origin", "main"))[0] == 0
+        (clone / "src" / "bad_link").symlink_to("../../../etc/hosts")
+        assert (await _git("add", "-A"))[0] == 0
+        assert (await _git("commit", "-m", "Bad symlink"))[0] == 0
+        rc_sym, out_sym = await _git("push", "origin", "main")
+        assert rc_sym != 0
+        assert "symlink_rejected" in out_sym
+        assert (await _git("reset", "--hard", "origin/main"))[0] == 0
+
+        # 4) Secret committed in intermediate commit and deleted in tip -> STILL rejected!
+        secret_val = "sk-live-git-push-secret-987654321"
+        rt.scrubber.register_secret("sec_live", secret_val)
+        (clone / "src" / "leak.txt").write_text(f"token={secret_val}\n", encoding="utf-8")
+        assert (await _git("add", "-A"))[0] == 0
+        assert (await _git("commit", "-m", "Oops secret"))[0] == 0
+        (clone / "src" / "leak.txt").unlink()
+        (clone / "src" / "clean.txt").write_text("clean\n", encoding="utf-8")
+        assert (await _git("add", "-A"))[0] == 0
+        assert (await _git("commit", "-m", "Delete secret"))[0] == 0
+        rc_sec, out_sec = await _git("push", "origin", "main")
+        assert rc_sec != 0
+        assert "secret_leak_detected" in out_sec
+        assert (await _git("reset", "--hard", "origin/main"))[0] == 0
+
+        # 5) Failing standing check returns sideband diagnostics and rejects push
+        cur_main = await resolve_ref_sha(repo_path, "refs/heads/main")
+        checks_cfg = json.dumps(
+            {
+                "checks": [
+                    {
+                        "name": "require_ok",
+                        "command": [
+                            sys.executable,
+                            "-c",
+                            "import sys; print('FAIL_MARKER'); sys.exit(1)",
+                        ],
+                        "timeout_seconds": 15,
+                    }
+                ]
+            }
+        )
+        await commit_direct_files_cas(
+            repo_path,
+            rt.staging_dir,
+            branch="main",
+            expected_branch_sha=cur_main,
+            files={".sourdough/checks.json": checks_cfg},
+            commit_message="Install failing check",
+        )
+        assert (await _git("pull", "--rebase", "origin", "main"))[0] == 0
+        (clone / "src" / "checked.py").write_text("Z = 1\n", encoding="utf-8")
+        assert (await _git("add", "-A"))[0] == 0
+        assert (await _git("commit", "-m", "Should fail check"))[0] == 0
+        rc_chk, out_chk = await _git("push", "origin", "main")
+        assert rc_chk != 0
+        assert "standing_checks_failed" in out_chk
+        assert "FAIL_MARKER" in out_chk
+        assert (await _git("reset", "--hard", "origin/main"))[0] == 0
+
+        # 6) Audit run token: allowed git fetch, denied git push (403)
+        aud_tok = new_ephemeral_token()
+        rt.mcp_tokens.register(
+            ActiveRunContext(
+                token=aud_tok,
+                run_id="run_git_aud",
+                work_id=w.work_id,
+                agent_id=ag.agent_id,
+                agent_slug=ag.slug,
+                mode="audit",
+                workspace_id=ws.workspace_id,
+                workspace_slug=ws.slug,
+                work_clone_dir=clone,
+                base_sha=base_sha,
+                company_clone_dir=clone,
+                company_base_sha=base_sha,
+                trace_id="b" * 32,
+            )
+        )
+        aud_env = {**os.environ, **dict(build_worker_git_env(worker_url, aud_tok))}
+        assert (await _git("fetch", "origin", git_env=aud_env))[0] == 0
+        (clone / "src" / "aud_try.py").write_text("NO = 1\n", encoding="utf-8")
+        assert (await _git("add", "-A"))[0] == 0
+        assert (await _git("commit", "-m", "Audit push attempt"))[0] == 0
+        rc_aud_push, _ = await _git("push", "origin", "main", git_env=aud_env)
+        assert rc_aud_push != 0
+
+        # 7) 0ms Company Pause revokes Git access immediately
+        await pause_company(rt, reason="Emergency stop")
+        rc_paused, _ = await _git("fetch", "origin")
+        assert rc_paused != 0
+    finally:
+        server.should_exit = True
+        await srv_task
+        rt.db.close()
+        assert isinstance(rt, CompanyRuntime)

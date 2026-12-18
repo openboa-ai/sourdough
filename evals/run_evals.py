@@ -235,8 +235,8 @@ def _scenario_live_standing_check_and_undo(
                     "title": "Publish verified src/result.json",
                     "instructions": (
                         "Create `src/result.json` containing valid JSON with "
-                        '`{"status": "ready", "count": 42}` and deliver it by calling '
-                        "`sourdough_submit` with `action='complete'` and `expected_update_seq=0`."
+                        '`{"status": "ready", "count": 42}`, commit it, run `git push`, '
+                        "and exit cleanly when complete."
                     ),
                 },
                 expected_status=201,

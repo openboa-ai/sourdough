@@ -22,7 +22,6 @@ from sourdough.company.runtime import (
     write_audit,
 )
 from sourdough.company.verification_gate import (
-    _extract_expected_update_seq,
     complete_external_work_tx,
     land_changeset_three_step,
     run_standing_checks_on_commit,
@@ -31,6 +30,7 @@ from sourdough.company.work import append_work_update_tx, cancel_work_cascade
 from sourdough.company.workspaces import get_workspace_by_id
 from sourdough.domain.errors import (
     ConflictError,
+    ForbiddenError,
     InvariantError,
     NotFoundError,
     PausedError,
@@ -40,7 +40,7 @@ from sourdough.domain.errors import (
 from sourdough.platform.git_cli import resolve_ref_sha
 
 if TYPE_CHECKING:
-    from sourdough.domain.types import ExternalActionRecord, ProposalRecord
+    from sourdough.domain.types import ExternalActionRecord, ProposalRecord, WorkspaceRecord
     from sourdough.platform.db import WriteTransaction
 
 ResolutionAction = Literal["approve", "steer", "reject", "reconcile"]
@@ -395,6 +395,33 @@ def _mark_gated_proposal_failed(
     rt.signal_wakeup()
 
 
+async def _check_and_land_proposal_changeset(
+    rt: CompanyRuntime,
+    prop: ProposalRecord,
+    *,
+    ws: WorkspaceRecord,
+    chg_id: str,
+    checked_sha: str,
+    current_head: str,
+    close_work_done: bool,
+) -> None:
+    checks_ok, _ = await run_standing_checks_on_commit(
+        rt, ws, commit_sha=checked_sha, target_branch_sha=current_head
+    )
+    if not checks_ok:
+        raise ConflictError(
+            "standing_checks_failed", "Standing checks failed during proposal fulfillment."
+        )
+    await land_changeset_three_step(
+        rt,
+        changeset_id=chg_id,
+        expected_branch_sha=prop.base_main_sha,
+        audited_by="founder_approved",
+        close_work_done=close_work_done,
+    )
+    _complete_gated_changeset_proposal(rt, prop, chg_id, close_work_done=close_work_done)
+
+
 async def _settle_gated_changeset(
     rt: CompanyRuntime, prop: ProposalRecord, *, action: ResolutionAction, note: str
 ) -> None:
@@ -444,42 +471,30 @@ async def _settle_gated_changeset(
         pathlib.Path(ws.root_path), f"refs/heads/{ws.default_branch}"
     )
     payload = json.loads(prop.payload_json or "{}")
-    stale = prop.base_main_sha is not None and current_head != prop.base_main_sha
-    checks_ok, _ = (
-        (False, [])
-        if stale
-        else await run_standing_checks_on_commit(
-            rt, ws, commit_sha=chg.checked_sha, target_branch_sha=current_head
-        )
-    )
-    if stale or not checks_ok:
-        reason = (
-            "Base main advanced since proposal was created; rebase and submit a new proposal."
-            if stale
-            else "Standing checks failed during proposal fulfillment."
-        )
+    if prop.base_main_sha is not None and current_head != prop.base_main_sha:
         _mark_gated_proposal_failed(
-            rt, prop, chg.changeset_id, kind="proposal_fulfillment_failed", reason=reason
+            rt,
+            prop,
+            chg.changeset_id,
+            kind="proposal_fulfillment_failed",
+            reason="Base main advanced since proposal creation; rebase and resubmit.",
         )
         return
 
     close_work_done = payload.get("action", "complete") == "complete"
-    expected_seq = _extract_expected_update_seq(chg.check_receipt_json)
     try:
-        await land_changeset_three_step(
+        await _check_and_land_proposal_changeset(
             rt,
-            changeset_id=chg.changeset_id,
-            expected_update_seq=expected_seq,
-            expected_branch_sha=prop.base_main_sha,
-            audited_by="founder_approved",
+            prop,
+            ws=ws,
+            chg_id=chg.changeset_id,
+            checked_sha=chg.checked_sha,
+            current_head=current_head,
             close_work_done=close_work_done,
-        )
-        _complete_gated_changeset_proposal(
-            rt, prop, chg.changeset_id, close_work_done=close_work_done
         )
     except PausedError:
         raise
-    except ConflictError as exc:
+    except (ConflictError, ForbiddenError, ValidationError) as exc:
         _mark_gated_proposal_failed(
             rt, prop, chg.changeset_id, kind="proposal_merge_conflict", reason=exc.message
         )

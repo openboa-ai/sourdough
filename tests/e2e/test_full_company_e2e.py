@@ -176,11 +176,12 @@ async def test_full_company_live_e2e_dual_plane_mcp_wait_proposal_undo_and_resta
                 )
             ).json()
 
-            # 2) Scripted worker calls live /mcp external_call + submit -> standing check -> merge
+            # 2) Scripted worker calls live /mcp external_call + real `git push` -> merge -> exit 0
             script_deliver = json.dumps(
                 {
                     "scripted": True,
                     "edits": {"src/app.py": "ANSWER = 42\n"},
+                    "git_push": {"message": "Set ANSWER=42"},
                     "mcp_calls": [
                         {
                             "tool": "sourdough_external_call",
@@ -189,14 +190,6 @@ async def test_full_company_live_e2e_dual_plane_mcp_wait_proposal_undo_and_resta
                                 "client_call_id": "health-1",
                                 "method": "GET",
                                 "path": "/v1/ping",
-                            },
-                        },
-                        {
-                            "tool": "sourdough_submit",
-                            "arguments": {
-                                "action": "complete",
-                                "expected_update_seq": 0,
-                                "summary": "Set ANSWER=42",
                             },
                         },
                     ],

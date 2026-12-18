@@ -15,7 +15,6 @@ from sourdough.company.memory import (
     mirror_founder_resolution_note,
     run_sleep_time_memory_gc,
 )
-from sourdough.company.verification_gate import submit_work
 from sourdough.company.work import create_work
 from sourdough.company.workspaces import get_workspace_by_slug, write_protected_file
 from sourdough.domain.errors import ConflictError, ForbiddenError, ValidationError
@@ -24,6 +23,7 @@ from sourdough.platform.git_cli import list_files_at_ref, read_file_at_ref, reso
 from tests.formal_mbt.itf_loader import (
     as_str_map,
     bind_running_run_ctx,
+    commit_and_submit_clone,
     load_trace_states,
     make_mbt_runtime,
     verify_target_slots_present,
@@ -86,7 +86,7 @@ class _MemoryHarness:
         fp = ctx.work_clone_dir / rel_path
         fp.parent.mkdir(parents=True, exist_ok=True)
         fp.write_text(content, encoding="utf-8")
-        return await submit_work(self.rt, ctx=ctx, action="complete", expected_update_seq=0)
+        return await commit_and_submit_clone(self.rt, ctx=ctx, summary=title)
 
     async def _step_retire(self, target: str, st: dict[str, object]) -> None:
         retired = update_agent(self.rt, self.agents[target].agent_id, status="retired")

@@ -7,7 +7,7 @@ import json
 import logging
 import secrets
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, cast
 
 from sourdough.domain.clock import format_utc
@@ -94,6 +94,7 @@ class ActiveRunContext:
     company_clone_dir: pathlib.Path | None
     trace_id: str
     company_base_sha: str | None = None
+    observed_update_seq: int = 0
 
 
 class McpTokenRegistry:
@@ -140,50 +141,13 @@ class McpTokenRegistry:
             tok = self._token_by_run.get(run_id)
             return self._by_token.get(tok) if tok is not None else None
 
-    def update_base_sha(self, run_id: str, *, workspace_slug: str, new_base_sha: str) -> None:
-        """Advance registered base SHA after a Tier-0 checkpoint lands on `workspace_slug`."""
+    def update_observed_seq(self, run_id: str, seq: int) -> None:
+        """Advance the run's observed `work.latest_update_seq` after reading state."""
         with self._lock:
             tok = self._token_by_run.get(run_id)
-            if tok is None:
-                return
-            ctx = self._by_token.get(tok)
-            if ctx is None:
-                return
-            if workspace_slug == ctx.workspace_slug:
-                updated = ActiveRunContext(
-                    token=ctx.token,
-                    run_id=ctx.run_id,
-                    work_id=ctx.work_id,
-                    agent_id=ctx.agent_id,
-                    agent_slug=ctx.agent_slug,
-                    workspace_id=ctx.workspace_id,
-                    workspace_slug=ctx.workspace_slug,
-                    mode=ctx.mode,
-                    base_sha=new_base_sha,
-                    work_clone_dir=ctx.work_clone_dir,
-                    company_clone_dir=ctx.company_clone_dir,
-                    trace_id=ctx.trace_id,
-                    company_base_sha=ctx.company_base_sha,
-                )
-            elif workspace_slug == "company" and ctx.company_clone_dir is not None:
-                updated = ActiveRunContext(
-                    token=ctx.token,
-                    run_id=ctx.run_id,
-                    work_id=ctx.work_id,
-                    agent_id=ctx.agent_id,
-                    agent_slug=ctx.agent_slug,
-                    workspace_id=ctx.workspace_id,
-                    workspace_slug=ctx.workspace_slug,
-                    mode=ctx.mode,
-                    base_sha=ctx.base_sha,
-                    work_clone_dir=ctx.work_clone_dir,
-                    company_clone_dir=ctx.company_clone_dir,
-                    trace_id=ctx.trace_id,
-                    company_base_sha=new_base_sha,
-                )
-            else:
-                return
-            self._by_token[tok] = updated
+            ctx = self._by_token.get(tok) if tok is not None else None
+            if tok is not None and ctx is not None and seq > ctx.observed_update_seq:
+                self._by_token[tok] = replace(ctx, observed_update_seq=seq)
 
     def active_run_ids(self) -> tuple[str, ...]:
         """Return currently registered active `run_id`s."""

@@ -1,9 +1,8 @@
-"""Worker Plane Streamable HTTP JSON-RPC 2.0 `/mcp` server (8 Company OS tools + `ext__*`)."""
+"""Worker Plane Streamable HTTP JSON-RPC 2.0 `/mcp` server (7 Company OS tools + `ext__*`)."""
 
 from __future__ import annotations
 
 import json
-import pathlib
 import uuid
 from dataclasses import asdict
 from typing import TYPE_CHECKING, cast
@@ -20,7 +19,7 @@ from sourdough.company.runtime import (
     row_to_work,
 )
 from sourdough.company.triggers import create_trigger
-from sourdough.company.verification_gate import record_audit_verdict, submit_work
+from sourdough.company.verification_gate import record_audit_verdict
 from sourdough.company.work import (
     claim_open_work,
     complete_isolated_research_work,
@@ -31,14 +30,12 @@ from sourdough.company.work import (
     request_decision_proposal,
     wait_work,
 )
-from sourdough.company.workspaces import get_workspace_by_id, get_workspace_by_slug
 from sourdough.domain.errors import ForbiddenError, SourdoughError, ValidationError
 from sourdough.domain.policy import (
     canonical_json_sha256,
     classify_external_operation,
     match_external_operation_rule,
 )
-from sourdough.platform.git_cli import stage_mirror_commit
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -47,7 +44,6 @@ if TYPE_CHECKING:
         ActionRisk,
         FindingOutcome,
         FindingSeverity,
-        SubmitAction,
         TriggerKind,
         WorkMode,
         WorkPriority,
@@ -56,23 +52,6 @@ if TYPE_CHECKING:
 
 def _company_tool_specs() -> tuple[dict[str, object], ...]:
     return (
-        {
-            "name": "sourdough_submit",
-            "description": (
-                "Submit verified workspace Changeset (complete|checkpoint) or silent no_op."
-            ),
-            "modes": ("execute",),
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {"type": "string", "enum": ["complete", "checkpoint", "no_op"]},
-                    "expected_update_seq": {"type": "integer", "minimum": 0},
-                    "summary": {"type": "string"},
-                    "workspace_slug": {"type": "string"},
-                },
-                "required": ["action", "expected_update_seq"],
-            },
-        },
         {
             "name": "sourdough_wait",
             "description": (
@@ -357,98 +336,11 @@ async def _handle_ext_tool(
     return asdict(act)
 
 
-async def _handle_submit_tool(
-    rt: CompanyRuntime, ctx: ActiveRunContext, args: Mapping[str, object]
-) -> dict[str, object]:
-    act_str = str(args.get("action", ""))
-    if act_str not in {"complete", "checkpoint", "no_op"}:
-        raise ValidationError("invalid_submit_action", f"Unsupported submit action: {act_str!r}")
-    raw_seq = args.get("expected_update_seq")
-    if not isinstance(raw_seq, int) or isinstance(raw_seq, bool):
-        raise ValidationError("missing_update_seq", "expected_update_seq integer is required.")
-    return await submit_work(
-        rt,
-        ctx=ctx,
-        action=cast("SubmitAction", act_str),
-        expected_update_seq=raw_seq,
-        summary=str(args.get("summary", "")),
-        workspace_slug=str(args["workspace_slug"]) if args.get("workspace_slug") else None,
-    )
-
-
-async def _checkpoint_run_clones_wip(
-    rt: CompanyRuntime, ctx: ActiveRunContext
-) -> tuple[str | None, str | None, bool, bool]:
-    """Persist dirty primary and company clones into WIP refs (or clear when clean)."""
-    live_ctx = rt.mcp_tokens.get_by_run(ctx.run_id) or ctx
-    wip_ref: str | None = None
-    company_wip_ref: str | None = None
-    clear_wip_ref = False
-    clear_company_wip_ref = False
-    if live_ctx.mode != "execute":
-        return wip_ref, company_wip_ref, clear_wip_ref, clear_company_wip_ref
-
-    def _scan_wip_secrets(stage_dir: pathlib.Path, changed: tuple[str, ...]) -> None:
-        for rel in changed:
-            path = stage_dir / rel
-            if path.is_file() and rt.scrubber.contains_secret(
-                path.read_bytes().decode("utf-8", errors="ignore")
-            ):
-                raise ForbiddenError(
-                    "secret_leak_detected", f"Active secret detected in WIP file {rel!r}."
-                )
-
-    if live_ctx.work_clone_dir.is_dir():
-        ws = get_workspace_by_id(rt, live_ctx.workspace_id)
-        candidate_ref = f"refs/wip/{live_ctx.work_id}"
-        _, changed = await stage_mirror_commit(
-            pathlib.Path(ws.root_path),
-            live_ctx.work_clone_dir,
-            rt.staging_dir,
-            base_sha=live_ctx.base_sha,
-            target_ref=candidate_ref,
-            commit_message=f"WIP checkpoint for {live_ctx.work_id}",
-            validate_staged=_scan_wip_secrets,
-        )
-        if changed:
-            wip_ref = candidate_ref
-        else:
-            clear_wip_ref = True
-
-    if (
-        live_ctx.company_clone_dir is not None
-        and live_ctx.company_clone_dir.is_dir()
-        and live_ctx.company_base_sha is not None
-    ):
-        company_ws = get_workspace_by_slug(rt, "company")
-        company_candidate_ref = f"refs/wip/{live_ctx.work_id}-company"
-        _, co_changed = await stage_mirror_commit(
-            pathlib.Path(company_ws.root_path),
-            live_ctx.company_clone_dir,
-            rt.staging_dir,
-            base_sha=live_ctx.company_base_sha,
-            target_ref=company_candidate_ref,
-            commit_message=f"Company WIP checkpoint for {live_ctx.work_id}",
-            validate_staged=_scan_wip_secrets,
-        )
-        if co_changed:
-            company_wip_ref = company_candidate_ref
-        else:
-            clear_company_wip_ref = True
-    return wip_ref, company_wip_ref, clear_wip_ref, clear_company_wip_ref
-
-
 async def _handle_wait_tool(
     rt: CompanyRuntime, ctx: ActiveRunContext, args: Mapping[str, object]
 ) -> dict[str, object]:
     raw_deps = args.get("wait_for_work_ids", [])
     deps = [str(x) for x in raw_deps] if isinstance(raw_deps, list) else []
-    (
-        wip_ref,
-        company_wip_ref,
-        clear_wip_ref,
-        clear_company_wip_ref,
-    ) = await _checkpoint_run_clones_wip(rt, ctx)
     status, detail = wait_work(
         rt,
         work_id=ctx.work_id,
@@ -458,10 +350,8 @@ async def _handle_wait_tool(
         correlation_key=str(args["correlation_key"]) if args.get("correlation_key") else None,
         since_at=str(args["since_at"]) if args.get("since_at") else None,
         wait_for_work_ids=deps,
-        wip_ref=wip_ref,
-        company_wip_ref=company_wip_ref,
-        clear_wip_ref=clear_wip_ref,
-        clear_company_wip_ref=clear_company_wip_ref,
+        clear_wip_ref=True,
+        clear_company_wip_ref=True,
     )
     return {"status": status, **detail}
 
@@ -490,12 +380,6 @@ async def _handle_decision_tool(
 ) -> dict[str, object]:
     raw_opts = args.get("options", [])
     opts = [str(x) for x in raw_opts] if isinstance(raw_opts, list) else []
-    (
-        wip_ref,
-        company_wip_ref,
-        clear_wip_ref,
-        clear_company_wip_ref,
-    ) = await _checkpoint_run_clones_wip(rt, ctx)
     prop = request_decision_proposal(
         rt,
         work_id=ctx.work_id,
@@ -505,10 +389,6 @@ async def _handle_decision_tool(
         summary=str(args.get("summary", "")),
         dedup_key=str(args["dedup_key"]) if args.get("dedup_key") else None,
         options=opts,
-        wip_ref=wip_ref,
-        company_wip_ref=company_wip_ref,
-        clear_wip_ref=clear_wip_ref,
-        clear_company_wip_ref=clear_company_wip_ref,
     )
     return asdict(prop)
 
@@ -551,7 +431,11 @@ def _handle_company_state_tool(
             "invalid_pagination",
             "external_actions_offset (>=0) and external_actions_limit (1..100) must be integers.",
         )
-    return _company_state_snapshot(rt, ctx, external_actions_offset=off, external_actions_limit=lim)
+    snap = _company_state_snapshot(rt, ctx, external_actions_offset=off, external_actions_limit=lim)
+    work_obj = snap.get("current_work")
+    if isinstance(work_obj, dict) and isinstance(work_obj.get("latest_update_seq"), int):
+        rt.mcp_tokens.update_observed_seq(ctx.run_id, int(work_obj["latest_update_seq"]))
+    return snap
 
 
 async def _dispatch_tool_call(
@@ -578,8 +462,6 @@ async def _dispatch_tool_call(
         return await _handle_decision_tool(rt, ctx, args)
     if tool_name == "sourdough_wait":
         return await _handle_wait_tool(rt, ctx, args)
-    if tool_name == "sourdough_submit":
-        return await _handle_submit_tool(rt, ctx, args)
     if tool_name == "sourdough_external_call":
         return await _handle_external_call_tool(rt, ctx, args)
     if tool_name == "sourdough_record_finding":

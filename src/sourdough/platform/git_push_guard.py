@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import pathlib
 import re
 from typing import TYPE_CHECKING, Final
@@ -32,10 +33,71 @@ _SHA_RE: Final[re.Pattern[str]] = re.compile(r"^[0-9a-f]{40}\Z")
 GitDiffEntry = tuple[str, str, str, str]  # (rel_path, new_mode, new_blob_sha, status)
 
 
+MAX_GIT_STDERR_BYTES: Final[int] = 1 * 1024 * 1024
+
+
+async def _read_stream_bounded(
+    stream: asyncio.StreamReader | None, *, limit: int, err_code: str
+) -> bytes:
+    if stream is None:
+        return b""
+    chunks: list[bytes] = []
+    total = 0
+    while chunk := await stream.read(65_536):
+        total += len(chunk)
+        if total > limit:
+            raise ValidationError(err_code, f"Git subprocess output exceeded {limit} bytes.")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+async def _write_stdin_closed(stdin: asyncio.StreamWriter | None, stdin_bytes: bytes) -> None:
+    if stdin is None:
+        return
+    try:
+        if stdin_bytes:
+            stdin.write(stdin_bytes)
+            await stdin.drain()
+    except BrokenPipeError, ConnectionResetError:
+        pass
+    finally:
+        stdin.close()
+
+
+async def _cleanup_git_rpc_proc(
+    proc: asyncio.subprocess.Process, tasks: Sequence[asyncio.Task[object]]
+) -> None:
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+    if proc.stdin is not None:
+        with contextlib.suppress(OSError):
+            proc.stdin.close()
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            with contextlib.suppress(OSError, TimeoutError):
+                async with asyncio.timeout(2.0):
+                    while await stream.read(65_536):
+                        pass
+    if proc.returncode is None:
+        with contextlib.suppress(TimeoutError):
+            async with asyncio.timeout(2.0):
+                await proc.wait()
+
+
 async def run_git_rpc(
-    args: Sequence[str], *, stdin_bytes: bytes = b"", safe_dirs: Sequence[pathlib.Path] = ()
+    args: Sequence[str],
+    *,
+    stdin_bytes: bytes = b"",
+    safe_dirs: Sequence[pathlib.Path] = (),
+    max_stdout_bytes: int = MAX_GIT_HTTP_BODY_BYTES,
 ) -> tuple[int, bytes, str]:
-    """Execute one bounded Git subprocess with raw stdin/stdout bytes."""
+    """Execute one bounded Git subprocess with capped stdout/stderr and timeout."""
     proc = await asyncio.create_subprocess_exec(
         "git",
         *args,
@@ -44,15 +106,26 @@ async def run_git_rpc(
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    try:
-        out_b, err_b = await asyncio.wait_for(
-            proc.communicate(stdin_bytes), timeout=DEFAULT_GIT_TIMEOUT_SECONDS
+    t_in: asyncio.Task[None] = asyncio.create_task(_write_stdin_closed(proc.stdin, stdin_bytes))
+    t_out: asyncio.Task[bytes] = asyncio.create_task(
+        _read_stream_bounded(proc.stdout, limit=max_stdout_bytes, err_code="git_response_too_large")
+    )
+    t_err: asyncio.Task[bytes] = asyncio.create_task(
+        _read_stream_bounded(
+            proc.stderr, limit=MAX_GIT_STDERR_BYTES, err_code="git_stderr_too_large"
         )
+    )
+    tasks: tuple[asyncio.Task[object], ...] = (t_in, t_out, t_err)
+    try:
+        async with asyncio.timeout(DEFAULT_GIT_TIMEOUT_SECONDS):
+            _, out_b, err_b = await asyncio.gather(t_in, t_out, t_err)
+            rc = await proc.wait()
     except TimeoutError as exc:
-        proc.kill()
-        await proc.wait()
+        await _cleanup_git_rpc_proc(proc, tasks)
         raise InvariantError("git_rpc_timeout", "Git Smart-HTTP subprocess timed out.") from exc
-    rc = proc.returncode if proc.returncode is not None else -1
+    except BaseException:
+        await _cleanup_git_rpc_proc(proc, tasks)
+        raise
     return rc, out_b, err_b.decode("utf-8", errors="replace")
 
 

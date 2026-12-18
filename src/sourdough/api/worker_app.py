@@ -1,19 +1,81 @@
-"""Dedicated internal Worker Plane FastAPI app: strictly `/mcp` and `/llm-proxy` ONLY."""
+"""Dedicated internal Worker Plane FastAPI app: `/mcp`, `/llm-proxy`, and `/git` ONLY."""
 
 from __future__ import annotations
 
+import contextlib
 import json
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from sourdough.api.auth import extract_bearer_token
 from sourdough.company.mcp_tools import handle_mcp_jsonrpc
-from sourdough.domain.errors import SourdoughError, ValidationError
+from sourdough.company.verification_gate import (
+    authorize_git_http_request,
+    handle_git_http_request,
+)
+from sourdough.domain.errors import RateLimitError, SourdoughError, ValidationError
+from sourdough.platform.git_http import MAX_GIT_HTTP_BODY_BYTES, extract_git_auth_token
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from sourdough.company.runtime import CompanyRuntime
+
+MAX_CONCURRENT_GIT_RPCS_GLOBAL: Final[int] = 8
+MAX_CONCURRENT_GIT_RPCS_PER_RUN: Final[int] = 2
+MAX_GIT_READS_PER_RUN: Final[int] = 120
+
+
+class _GitRpcLimiter:
+    """Per-app concurrency and per-run read limiter for Worker Plane Git Smart-HTTP routes."""
+
+    def __init__(
+        self,
+        *,
+        max_global: int = MAX_CONCURRENT_GIT_RPCS_GLOBAL,
+        max_per_run: int = MAX_CONCURRENT_GIT_RPCS_PER_RUN,
+        max_reads_per_run: int = MAX_GIT_READS_PER_RUN,
+    ) -> None:
+        self._max_global = max_global
+        self._max_per_run = max_per_run
+        self._max_reads_per_run = max_reads_per_run
+        self._active_global = 0
+        self._active_by_run: dict[str, int] = {}
+        self._reads_by_run: dict[str, int] = {}
+
+    @contextlib.contextmanager
+    def slot(self, run_id: str, *, is_write: bool) -> Iterator[None]:
+        if self._active_global >= self._max_global:
+            raise RateLimitError(
+                "git_concurrency_limit", "Too many concurrent Git requests on Worker Plane."
+            )
+        run_active = self._active_by_run.get(run_id, 0)
+        if run_active >= self._max_per_run:
+            raise RateLimitError(
+                "git_run_concurrency_limit", "Too many concurrent Git requests for this run."
+            )
+        if not is_write:
+            reads = self._reads_by_run.get(run_id, 0)
+            if reads >= self._max_reads_per_run:
+                raise RateLimitError(
+                    "git_read_limit_exceeded", "Per-run Git Smart-HTTP read limit exceeded."
+                )
+            if len(self._reads_by_run) > 512 and run_id not in self._reads_by_run:
+                self._reads_by_run.clear()
+            self._reads_by_run[run_id] = reads + 1
+        self._active_global += 1
+        self._active_by_run[run_id] = run_active + 1
+        try:
+            yield
+        finally:
+            self._active_global = max(0, self._active_global - 1)
+            rem = self._active_by_run.get(run_id, 1) - 1
+            if rem <= 0:
+                self._active_by_run.pop(run_id, None)
+            else:
+                self._active_by_run[run_id] = rem
 
 
 def _extract_proxy_token(request: Request) -> str:
@@ -27,9 +89,31 @@ def _extract_proxy_token(request: Request) -> str:
     return extract_bearer_token(None)
 
 
-def create_worker_app(rt: CompanyRuntime) -> FastAPI:
-    """Construct isolated Worker Plane app serving strictly `/mcp` and `/llm-proxy`."""
+async def _read_bounded_body(request: Request) -> bytes:
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        total += len(chunk)
+        if total > MAX_GIT_HTTP_BODY_BYTES:
+            raise ValidationError("git_payload_too_large", "Git HTTP payload exceeds 64 MiB.")
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def create_worker_app(
+    rt: CompanyRuntime,
+    *,
+    max_git_global: int = MAX_CONCURRENT_GIT_RPCS_GLOBAL,
+    max_git_per_run: int = MAX_CONCURRENT_GIT_RPCS_PER_RUN,
+    max_git_reads_per_run: int = MAX_GIT_READS_PER_RUN,
+) -> FastAPI:
+    """Construct isolated Worker Plane app serving `/mcp`, `/llm-proxy`, and `/git`."""
     app = FastAPI(title="Sourdough Worker Plane", docs_url=None, redoc_url=None, openapi_url=None)
+    git_limiter = _GitRpcLimiter(
+        max_global=max_git_global,
+        max_per_run=max_git_per_run,
+        max_reads_per_run=max_git_reads_per_run,
+    )
 
     @app.exception_handler(SourdoughError)
     async def _handle_sourdough_error(_request: Request, exc: SourdoughError) -> JSONResponse:
@@ -68,5 +152,46 @@ def create_worker_app(rt: CompanyRuntime) -> FastAPI:
             status_code=streamed.status_code,
             media_type=streamed.content_type,
         )
+
+    @app.get("/git/{workspace_slug}.git/info/refs")
+    async def _git_info_refs(workspace_slug: str, request: Request) -> Response:
+        token = extract_git_auth_token(request.headers.get("authorization"))
+        service = request.query_params.get("service", "")
+        ctx, _, _ = authorize_git_http_request(
+            rt, bearer_token=token, workspace_slug=workspace_slug, service=service
+        )
+        with git_limiter.slot(ctx.run_id, is_write=False):
+            payload, media = await handle_git_http_request(
+                rt,
+                bearer_token=token,
+                workspace_slug=workspace_slug,
+                service=service,
+                advertise=True,
+            )
+        return Response(content=payload, media_type=media, headers={"Cache-Control": "no-cache"})
+
+    @app.post("/git/{workspace_slug}.git/{service}")
+    async def _git_rpc(workspace_slug: str, service: str, request: Request) -> Response:
+        token = extract_git_auth_token(request.headers.get("authorization"))
+        is_write = service == "git-receive-pack"
+        ctx, _, _ = authorize_git_http_request(
+            rt,
+            bearer_token=token,
+            workspace_slug=workspace_slug,
+            service=service,
+            charge_write_attempt=is_write,
+        )
+        with git_limiter.slot(ctx.run_id, is_write=is_write):
+            payload, media = await handle_git_http_request(
+                rt,
+                bearer_token=token,
+                workspace_slug=workspace_slug,
+                service=service,
+                advertise=False,
+                raw_body=await _read_bounded_body(request),
+                content_encoding=request.headers.get("content-encoding"),
+                attempt_already_charged=is_write,
+            )
+        return Response(content=payload, media_type=media, headers={"Cache-Control": "no-cache"})
 
     return app
