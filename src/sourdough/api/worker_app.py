@@ -173,10 +173,15 @@ def create_worker_app(
     @app.post("/git/{workspace_slug}.git/{service}")
     async def _git_rpc(workspace_slug: str, service: str, request: Request) -> Response:
         token = extract_git_auth_token(request.headers.get("authorization"))
+        is_write = service == "git-receive-pack"
         ctx, _, _ = authorize_git_http_request(
-            rt, bearer_token=token, workspace_slug=workspace_slug, service=service
+            rt,
+            bearer_token=token,
+            workspace_slug=workspace_slug,
+            service=service,
+            charge_write_attempt=is_write,
         )
-        with git_limiter.slot(ctx.run_id, is_write=(service == "git-receive-pack")):
+        with git_limiter.slot(ctx.run_id, is_write=is_write):
             payload, media = await handle_git_http_request(
                 rt,
                 bearer_token=token,
@@ -185,6 +190,7 @@ def create_worker_app(
                 advertise=False,
                 raw_body=await _read_bounded_body(request),
                 content_encoding=request.headers.get("content-encoding"),
+                attempt_already_charged=is_write,
             )
         return Response(content=payload, media_type=media, headers={"Cache-Control": "no-cache"})
 

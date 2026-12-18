@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import pathlib
 import secrets
@@ -1258,8 +1259,26 @@ async def submit_git_push(
     }
 
 
+def _charge_submit_attempt_tx(rt: CompanyRuntime, ctx: ActiveRunContext) -> None:
+    with rt.db.write_tx() as tx:
+        company = assert_company_active(rt, tx=tx)
+        r_row = tx.fetchone("SELECT submit_attempts FROM runs WHERE run_id = ?", (ctx.run_id,))
+        if r_row is None:
+            raise NotFoundError("run_context_missing", "Active run missing.")
+        if int(r_row["submit_attempts"]) >= company.policy.max_submit_attempts_per_run:
+            raise ForbiddenError("submit_attempts_exceeded", "Max submit attempts per run reached.")
+        tx.execute(
+            "UPDATE runs SET submit_attempts = submit_attempts + 1 WHERE run_id = ?", (ctx.run_id,)
+        )
+
+
 def authorize_git_http_request(
-    rt: CompanyRuntime, *, bearer_token: str, workspace_slug: str, service: str
+    rt: CompanyRuntime,
+    *,
+    bearer_token: str,
+    workspace_slug: str,
+    service: str,
+    charge_write_attempt: bool = False,
 ) -> tuple[ActiveRunContext, WorkspaceRecord, str | None]:
     """Authenticate and authorize a Worker Plane Git Smart-HTTP request before buffering body."""
     if service not in {"git-upload-pack", "git-receive-pack"}:
@@ -1270,6 +1289,8 @@ def authorize_git_http_request(
     _assert_workspace_access(ctx, target_ws)
     if service == "git-receive-pack" and ctx.mode != "execute":
         raise ForbiddenError("git_push_forbidden", f"Mode {ctx.mode!r} has read-only Git access.")
+    if charge_write_attempt and service == "git-receive-pack":
+        _charge_submit_attempt_tx(rt, ctx)
     allow_ref: str | None = None
     if ctx.mode == "audit":
         w_row = rt.db.fetchone(
@@ -1318,7 +1339,7 @@ async def _handle_receive_pack(
     sideband, fallback_ref = False, default_ref
     repo_path, staged = pathlib.Path(target_ws.root_path), None
     try:
-        _load_submit_context(rt, ctx=ctx, workspace_slug=target_ws.slug, charge_attempt=True)
+        _load_submit_context(rt, ctx=ctx, workspace_slug=target_ws.slug, charge_attempt=False)
         cmds, caps = parse_receive_pack_commands(body)
         sideband = "side-band-64k" in caps or "side-band" in caps
         if cmds:
@@ -1395,12 +1416,17 @@ async def handle_git_http_request(
     advertise: bool,
     raw_body: bytes = b"",
     content_encoding: str | None = None,
+    attempt_already_charged: bool = False,
 ) -> tuple[bytes, str]:
     """Authenticate and dispatch Worker Plane Git Smart-HTTP (`info/refs`, upload, receive)."""
-    ctx, ws, allow_ref = authorize_git_http_request(
-        rt, bearer_token=bearer_token, workspace_slug=workspace_slug, service=service
-    )
     is_write = service == "git-receive-pack"
+    ctx, ws, allow_ref = authorize_git_http_request(
+        rt,
+        bearer_token=bearer_token,
+        workspace_slug=workspace_slug,
+        service=service,
+        charge_write_attempt=(is_write and not advertise and not attempt_already_charged),
+    )
     if advertise:
         out = await run_pack_service(
             pathlib.Path(ws.root_path),
@@ -1409,7 +1435,7 @@ async def handle_git_http_request(
             advertise=True,
         )
         return out, f"application/x-{service}-advertisement"
-    body = decompress_git_body(raw_body, content_encoding)
+    body = await asyncio.to_thread(decompress_git_body, raw_body, content_encoding)
     if is_write:
         return await _handle_receive_pack(
             rt, ctx, ws, body

@@ -5314,15 +5314,21 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
             )
             assert r_bad1.status_code == 200
             assert "invalid_git_command" in r_bad1.text
+            # Bad gzip body ALSO charges submit_attempts BEFORE decompression!
             r_bad2 = await wclient.post(
-                "/git/company.git/git-receive-pack", headers=hdr, content=b"0000"
+                "/git/company.git/git-receive-pack",
+                headers={**hdr, "Content-Encoding": "gzip"},
+                content=b"not-valid-gzip",
             )
-            assert r_bad2.status_code == 200
-            assert "single_ref_push_only" in r_bad2.text
+            assert r_bad2.status_code == 422
+            assert "invalid_gzip" in r_bad2.text
+            # 3rd request is rejected 403 BEFORE body buffering or gzip decoding!
             r_third = await wclient.post(
-                "/git/company.git/git-receive-pack", headers=hdr, content=b"0004" * 100
+                "/git/company.git/git-receive-pack",
+                headers={**hdr, "Content-Encoding": "gzip", "Content-Length": str(10**12)},
+                content=b"0004" * 100,
             )
-            assert r_third.status_code == 200
+            assert r_third.status_code == 403
             assert "submit_attempts_exceeded" in r_third.text
 
             # Pause company revokes all active tokens at 0ms -> 401 BEFORE body read (not 413)!
