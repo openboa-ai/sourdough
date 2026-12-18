@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import pathlib
 import secrets
 import shutil
@@ -14,6 +15,7 @@ from sourdough.company.runtime import (
     ActiveRunContext,
     CompanyRuntime,
     assert_company_active,
+    destroy_work_sandbox,
     row_to_agent,
     row_to_changeset,
     row_to_work,
@@ -57,6 +59,7 @@ from sourdough.platform.git_cli import (
     revert_changeset_cas,
     stage_mirror_commit,
     sync_clone_non_overlapping_files,
+    sync_or_detect_overlap,
 )
 
 if TYPE_CHECKING:
@@ -201,6 +204,44 @@ def _land_phase_a_prepare(
     return chg, work, ws
 
 
+async def _sync_persistent_sandbox_after_checkpoint(
+    rt: CompanyRuntime,
+    *,
+    work_id: str,
+    is_primary_workspace: bool,
+    repo_path: pathlib.Path,
+    checked_sha: str,
+    merge_sha: str,
+) -> bool:
+    subdir = "repo" if is_primary_workspace else "company"
+    base_col = "sandbox_base_sha" if is_primary_workspace else "sandbox_company_base_sha"
+    sandbox_clone = rt.sandboxes_dir / work_id / subdir
+    if (
+        not sandbox_clone.is_dir()
+        or sandbox_clone.is_symlink()
+        or (sandbox_clone / ".git").is_symlink()
+    ):
+        return False
+    try:
+        synced, _ = await sync_or_detect_overlap(
+            repo_path,
+            sandbox_clone,
+            rt.staging_dir,
+            old_base_sha=checked_sha,
+            new_base_sha=merge_sha,
+        )
+    except ForbiddenError, ValidationError, InvariantError, OSError:
+        logging.getLogger(__name__).warning(
+            "Skipping best-effort checkpoint sandbox sync for %s; next turn will reclone.",
+            work_id,
+        )
+        return False
+    if synced:
+        with rt.db.write_tx() as tx:
+            tx.execute(f"UPDATE work SET {base_col} = ? WHERE work_id = ?", (merge_sha, work_id))
+    return synced
+
+
 async def land_changeset_three_step(
     rt: CompanyRuntime,
     *,
@@ -324,10 +365,21 @@ async def land_changeset_three_step(
             final_row = tx.fetchone(
                 "SELECT * FROM changesets WHERE changeset_id = ?", (changeset_id,)
             )
+        if not close_work_done:
+            await _sync_persistent_sandbox_after_checkpoint(
+                rt,
+                work_id=chg.work_id,
+                is_primary_workspace=(chg.workspace_id == work.workspace_id),
+                repo_path=repo_path,
+                checked_sha=chg.checked_sha,
+                merge_sha=merge_sha,
+            )
     if final_row is None:
         raise InvariantError(
             "changeset_missing", f"Changeset {changeset_id!r} missing after merge."
         )
+    if close_work_done and not rt.is_work_active(chg.work_id):
+        await destroy_work_sandbox(rt, chg.work_id)
     landed = row_to_changeset(dict(final_row))
     rt.events.publish(
         "changeset.merged", now_c, {"changeset_id": changeset_id, "merge_sha": merge_sha}
@@ -1259,12 +1311,17 @@ async def submit_work(
         if action == "complete":
             rt.schedule_run_termination(ctx.run_id)
         elif landed.merge_sha is not None:
-            await sync_clone_non_overlapping_files(
-                repo_path,
-                clone_dir,
-                old_base_sha=checked_sha,
-                new_base_sha=landed.merge_sha,
+            is_company_secondary = target_ws.slug == "company" and ctx.company_clone_dir is not None
+            sandbox_clone = (
+                rt.sandboxes_dir / ctx.work_id / ("company" if is_company_secondary else "repo")
             )
+            if clone_dir.resolve() != sandbox_clone.resolve():
+                await sync_clone_non_overlapping_files(
+                    repo_path,
+                    clone_dir,
+                    old_base_sha=checked_sha,
+                    new_base_sha=landed.merge_sha,
+                )
             rt.mcp_tokens.update_base_sha(
                 ctx.run_id, workspace_slug=target_ws.slug, new_base_sha=landed.merge_sha
             )
@@ -1604,6 +1661,7 @@ async def _record_external_audit_verdict(
     if stale_err is not None:
         raise stale_err
     if outcome == "approved":
+        await destroy_work_sandbox(rt, parent_work.work_id)
         rt.events.publish("work.completed", now, {"work_id": parent_work.work_id})
     return finding, None
 
@@ -1876,6 +1934,19 @@ async def converge_merging_changesets(rt: CompanyRuntime) -> int:
                     WHERE work_id = ? AND status IN ('running', 'waiting', 'blocked')
                     """,
                     (now, chg.work_id),
+                )
+        if found_sha is not None and _extract_submit_action(chg.check_receipt_json) != "complete":
+            w_row = rt.db.fetchone(
+                "SELECT workspace_id FROM work WHERE work_id = ?", (chg.work_id,)
+            )
+            if w_row is not None:
+                await _sync_persistent_sandbox_after_checkpoint(
+                    rt,
+                    work_id=chg.work_id,
+                    is_primary_workspace=(chg.workspace_id == str(w_row["workspace_id"])),
+                    repo_path=pathlib.Path(ws.root_path),
+                    checked_sha=chg.checked_sha,
+                    merge_sha=found_sha,
                 )
         converged += 1
     return converged

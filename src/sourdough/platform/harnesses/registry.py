@@ -11,6 +11,25 @@ from sourdough.domain.errors import ForbiddenError, NotFoundError, ValidationErr
 from sourdough.domain.policy import validate_harness_slug
 
 _CLI_OPTION_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[a-z][a-z0-9_]{0,63}\Z")
+_SESSION_ID_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
+
+
+def validate_session_id(raw: str) -> str:
+    """Validate a persisted harness session/thread ID against CLI flag injection."""
+    clean = raw.strip()
+    if not _SESSION_ID_RE.fullmatch(clean):
+        raise ValidationError("invalid_session_id", f"Invalid harness session_id {raw!r}.")
+    return clean
+
+
+def try_parse_session_id(raw: object) -> str | None:
+    """Return a validated session/thread ID from untrusted harness output, or None."""
+    if not isinstance(raw, str):
+        return None
+    clean = raw.strip()
+    return clean if _SESSION_ID_RE.fullmatch(clean) else None
+
+
 BASE_FORBIDDEN_OPTION_TOKENS: Final[frozenset[str]] = frozenset(
     {
         "mcp",

@@ -12,6 +12,7 @@ from sourdough.company.outbound import execute_external_call
 from sourdough.company.runtime import (
     CompanyRuntime,
     assert_company_active,
+    destroy_work_sandbox,
     get_company_required,
     release_financial_window,
     row_to_changeset,
@@ -160,6 +161,7 @@ async def resolve_proposal(
         raise InvariantError("proposal_missing", f"Proposal {proposal_id!r} missing.")
     resolved = row_to_proposal(dict(resolved_row))
     if ext_work_completed and resolved.work_id is not None:
+        await destroy_work_sandbox(rt, resolved.work_id)
         rt.events.publish("work.completed", now, {"work_id": resolved.work_id})
 
     # Phase 2: Execute deterministic fulfillment FIRST (so company.git base_main_sha matches)

@@ -5,10 +5,12 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import pathlib
+import stat
 import tempfile
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from sourdough.domain.types import (
     CostBasis,
@@ -26,7 +28,56 @@ from sourdough.platform.harnesses.gemini import GeminiHarnessDriver
 from sourdough.platform.harnesses.registry import HarnessDriver, HarnessInvocation, HarnessRegistry
 from sourdough.platform.harnesses.scripted import ScriptedHarnessDriver, execute_scripted_run
 from sourdough.platform.harnesses.usage import UsageAccumulator, build_genai_span_attributes
-from sourdough.platform.host_files import atomic_write_text, rmtree_nofollow_force
+from sourdough.platform.host_files import (
+    _open_dir_writable_nofollow,
+    _rmtree_dir_fd_nofollow,
+    rmtree_nofollow_force,
+    write_relpath_nofollow,
+)
+from sourdough.platform.sandbox.env_policy import DIR_NOFOLLOW_FLAGS
+
+_EPHEMERAL_HARNESS_CONFIG_FILES: Final[tuple[str, ...]] = (
+    "config.toml",
+    "auth.json",
+    "mcp.json",
+    "settings.json",
+)
+
+
+def scrub_harness_home_ephemeral_files(
+    home_dir: pathlib.Path, extra_rel_names: tuple[str, ...] = ()
+) -> None:
+    """Restore `0700` on `home_dir` and purge ephemeral configs/auth without following links."""
+    if not home_dir.exists() or home_dir.is_symlink():
+        return
+    try:
+        parent_fd = os.open(str(home_dir.parent), DIR_NOFOLLOW_FLAGS)
+    except OSError:
+        return
+    try:
+        dir_fd = _open_dir_writable_nofollow(parent_fd, home_dir.name)
+    except OSError:
+        os.close(parent_fd)
+        return
+    os.close(parent_fd)
+    try:
+        targets = dict.fromkeys((*_EPHEMERAL_HARNESS_CONFIG_FILES, *extra_rel_names))
+        for rel in targets:
+            if not rel or "/" in rel or "\\" in rel or rel in {".", ".."}:
+                continue
+            try:
+                st_res = os.lstat(rel, dir_fd=dir_fd)
+            except OSError:
+                continue
+            if stat.S_ISDIR(st_res.st_mode):
+                with contextlib.suppress(OSError):
+                    _rmtree_dir_fd_nofollow(dir_fd, rel)
+            else:
+                with contextlib.suppress(OSError):
+                    os.unlink(rel, dir_fd=dir_fd)
+    finally:
+        os.close(dir_fd)
+
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -234,6 +285,9 @@ class HarnessWorker:
         return usage, cost_micros, basis
 
     def _create_stage_dir(self, spec: WorkerRunSpec) -> pathlib.Path:
+        if spec.harness_home_dir is not None:
+            spec.harness_home_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            return spec.harness_home_dir
         parent = spec.work_dir.parent
         if parent.name == spec.run_id and parent.is_dir() and not parent.is_symlink():
             stage_dir = parent / "harness-home"
@@ -242,10 +296,9 @@ class HarnessWorker:
         return pathlib.Path(tempfile.mkdtemp(prefix=f"sd-cfg-{spec.run_id[-8:]}-"))
 
     def _stage_invocation_files(self, stage_dir: pathlib.Path, inv: HarnessInvocation) -> None:
-        stage_dir.chmod(0o700)
+        scrub_harness_home_ephemeral_files(stage_dir, tuple(rel for rel, _ in inv.staged_files))
         for rel_name, content in inv.staged_files:
-            target = stage_dir / rel_name
-            atomic_write_text(target, content, mode=0o600)
+            write_relpath_nofollow(stage_dir, rel_name, content.encode("utf-8"), mode=0o600)
 
     async def _run_sandboxed(self, spec: WorkerRunSpec, driver: HarnessDriver) -> WorkerRunResult:
         stage_dir = self._create_stage_dir(spec)
@@ -254,6 +307,7 @@ class HarnessWorker:
         spec.log_path.parent.mkdir(parents=True, exist_ok=True)
         log_lines: list[str] = []
         ephemeral_ids: list[str] = []
+        staged_rel_names: tuple[str, ...] = ()
 
         def _append_log(line: str) -> None:
             log_lines.append(self._scrubber.scrub_text(line))
@@ -269,6 +323,7 @@ class HarnessWorker:
                 sec_key = f"ephemeral:{spec.run_id}:{idx}"
                 self._scrubber.register_secret(sec_key, secret_val)
                 ephemeral_ids.append(sec_key)
+            staged_rel_names = tuple(rel for rel, _ in inv.staged_files)
             self._stage_invocation_files(stage_dir, inv)
             mount_pair = ((stage_dir, guest.config_dir),) if guest.config_dir else ()
             extra_ro: tuple[tuple[pathlib.Path, str], ...] = (
@@ -280,6 +335,7 @@ class HarnessWorker:
             proc = await self._sandbox.spawn_worker(
                 SandboxLaunchSpec(
                     run_id=spec.run_id,
+                    work_id=spec.work_id,
                     work_dir=spec.work_dir,
                     command=inv.command,
                     env=inv.env,
@@ -331,6 +387,7 @@ class HarnessWorker:
                 cost_basis=basis,
                 summary=self._scrubber.scrub_text(acc.last_summary) if acc.last_summary else None,
                 sandbox_id=proc.sandbox_id,
+                session_id=acc.session_id,
                 killed=killed,
                 timed_out=timed_out,
             )
@@ -340,7 +397,10 @@ class HarnessWorker:
                     await proc.cleanup()
             for sec_key in ephemeral_ids:
                 self._scrubber.revoke_secret(sec_key)
-            rmtree_nofollow_force(stage_dir)
+            if spec.persistent_home:
+                scrub_harness_home_ephemeral_files(stage_dir, staged_rel_names)
+            else:
+                rmtree_nofollow_force(stage_dir)
 
     async def _execute_with_timeout(
         self,

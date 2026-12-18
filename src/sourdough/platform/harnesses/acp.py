@@ -9,7 +9,11 @@ import acp
 from acp import schema
 
 from sourdough.domain.errors import ForbiddenError, ValidationError
-from sourdough.platform.harnesses.registry import HarnessInvocation
+from sourdough.platform.harnesses.registry import (
+    HarnessInvocation,
+    try_parse_session_id,
+    validate_session_id,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -220,10 +224,13 @@ class AcpHarnessDriver:
         env_pairs: list[tuple[str, str]] = [
             ("SOURDOUGH_MCP_TOKEN", spec.mcp_token),
         ]
+        if guest_paths.config_dir:
+            env_pairs.append(("SOURDOUGH_HARNESS_HOME", guest_paths.config_dir))
         return HarnessInvocation(
             command=tuple(str(p) for p in raw_cmd),
             env=tuple(env_pairs),
             use_acp_stdio=True,
+            writable_config_dir=bool(guest_paths.config_dir),
         )
 
     def parse_output_line(self, line: str, acc: UsageAccumulator) -> None:
@@ -245,19 +252,46 @@ async def run_acp_session(
     client: acp.Client = _HeadlessAcpClient(acc, on_log)
     conn = acp.connect_to_agent(client, proc.stdin, proc.stdout)
     try:
-        await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+        init_resp = await conn.initialize(protocol_version=acp.PROTOCOL_VERSION)
+        caps = getattr(init_resp, "agent_capabilities", None)
+        supports_load = getattr(caps, "load_session", None) is not False
         mcp_url = f"{spec.worker_plane_url.rstrip('/')}/mcp"
         mcp_server = schema.HttpMcpServer(
             name="sourdough",
             url=mcp_url,
             headers=[schema.HttpHeader(name="Authorization", value=f"Bearer {spec.mcp_token}")],
         )
-        new_sess = await conn.new_session(
-            cwd=guest_paths.work_dir,
-            mcp_servers=[mcp_server],
-        )
+        active_session_id: str | None = None
+        load_fn = getattr(conn, "load_session", None)
+        if spec.resume_session_id:
+            if not callable(load_fn):
+                raise ValidationError(
+                    "acp_resume_unsupported",
+                    "ACP connection does not support load_session for session resume.",
+                )
+            clean_sid = validate_session_id(spec.resume_session_id)
+            await load_fn(
+                session_id=clean_sid,
+                cwd=guest_paths.work_dir,
+                mcp_servers=[mcp_server],
+            )
+            active_session_id = clean_sid
+        else:
+            new_sess = await conn.new_session(
+                cwd=guest_paths.work_dir,
+                mcp_servers=[mcp_server],
+            )
+            parsed_id = try_parse_session_id(new_sess.session_id)
+            if parsed_id is None:
+                raise ValidationError(
+                    "acp_invalid_session_id",
+                    "ACP agent returned an invalid session_id.",
+                )
+            active_session_id = parsed_id
+        if spec.resume_session_id or supports_load:
+            acc.session_id = active_session_id
         await conn.prompt(
-            session_id=new_sess.session_id,
+            session_id=active_session_id,
             prompt=[schema.TextContentBlock(text=spec.prompt)],
         )
     finally:

@@ -99,7 +99,6 @@ from sourdough.platform.harnesses.claude import ClaudeHarnessDriver
 from sourdough.platform.harnesses.codex import CodexHarnessDriver
 from sourdough.platform.harnesses.gemini import GeminiHarnessDriver
 from sourdough.platform.harnesses.runner import HarnessWorker
-from sourdough.platform.sandbox.apple_container import AppleContainerSandboxProvider
 from sourdough.platform.sandbox.host_os import HostOsSandboxProvider
 from sourdough.platform.sandbox.oci import OciSandboxProvider
 from sourdough.platform.secrets import SecretScrubber
@@ -886,12 +885,10 @@ async def test_amount_pointer_enforcement_budget_release_memory_and_signal_harde
         )
         assert sig_b.routed_work_id != w.work_id
 
-        # 7) AppleContainerSandboxProvider rejects production; SourdoughServer calls verify_network
-        with pytest.raises(ForbiddenError) as exc_apple:
-            AppleContainerSandboxProvider(
-                company_id="prod", container_bin="python3", is_production=True
-            )
-        assert exc_apple.value.code == "apple_sandbox_forbidden_in_production"
+        # 7) HostOsSandboxProvider rejects production; SourdoughServer calls verify_network
+        with pytest.raises(ForbiddenError) as exc_host_prod:
+            HostOsSandboxProvider(company_dir=tmp_path, is_production=True)
+        assert exc_host_prod.value.code == "host_sandbox_forbidden_in_production"
 
         srv_obj = SourdoughServer(
             ServerConfig(
@@ -4231,5 +4228,381 @@ async def test_graceful_post_settlement_drain_and_live_mcp_discovery_cache(
         finally:
             llm_srv.shutdown()
             llm_srv.server_close()
+    finally:
+        rt.db.close()
+
+
+@pytest.mark.asyncio
+async def test_work_scoped_persistent_sandbox_hibernate_resume_destroy_and_rw_audit(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify execute work hibernates/resumes with delta prompt, destroys on done, and RW audit."""
+    from unittest.mock import patch
+
+    from sourdough.company.scheduler import _claim_next_work_for_run, execute_claimed_run
+    from sourdough.company.work import cancel_work_cascade, steer_work
+
+    rt, _ = make_mbt_runtime(tmp_path / "work_sandbox_co", allow_loopback=True)
+    try:
+        await init_company(rt, name="Work Sandbox Co")
+        alice = create_agent(
+            rt,
+            slug="alice",
+            name="Alice",
+            mandate="Build",
+            harness="codex",
+            model="gpt-6.2-sol",
+            writable_paths=("company:work/**",),
+        )
+        bob = create_agent(
+            rt,
+            slug="bob",
+            name="Bob",
+            mandate="Review",
+            harness="codex",
+            model="gpt-6.2-sol",
+            writable_paths=(),
+        )
+        w = create_work(
+            rt,
+            title="Stateful feature",
+            instructions="Initial instructions for feature",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+
+        observed_specs: list[WorkerRunSpec] = []
+
+        async def _fake_worker_run(spec: WorkerRunSpec) -> WorkerRunResult:
+            observed_specs.append(spec)
+            turn = len(observed_specs)
+            if turn == 1:
+                # Turn 1: create scratch cache inside persistent work sandbox & transition waiting
+                (spec.work_dir / "scratch_cache.txt").write_text("turn-1-state", encoding="utf-8")
+                assert spec.harness_home_dir is not None
+                (spec.harness_home_dir / "thread.jsonl").write_text("t1\n", encoding="utf-8")
+                wait_work(
+                    rt,
+                    work_id=spec.work_id,
+                    run_id=spec.run_id,
+                    wake_at="2026-06-15T12:00:00.000000Z",
+                )
+                return WorkerRunResult(
+                    exit_code=0,
+                    usage=TokenUsage(input_tokens=100, output_tokens=20),
+                    cost_micros=50,
+                    cost_basis="exact_proxy",
+                    session_id="thread-abc-001",
+                )
+            if turn == 2:
+                # Turn 2 (resumed): scratch cache & session home survived $0 hibernate!
+                assert (spec.work_dir / "scratch_cache.txt").read_text(encoding="utf-8") == (
+                    "turn-1-state"
+                )
+                assert spec.harness_home_dir is not None
+                assert (spec.harness_home_dir / "thread.jsonl").exists()
+                with rt.db.write_tx() as tx:
+                    tx.execute(
+                        "UPDATE work SET status = 'done', completed_at = ?, updated_at = ? "
+                        "WHERE work_id = ?",
+                        (rt.now_iso(), rt.now_iso(), spec.work_id),
+                    )
+                return WorkerRunResult(
+                    exit_code=0,
+                    usage=TokenUsage(input_tokens=40, output_tokens=10),
+                    cost_micros=20,
+                    cost_basis="exact_proxy",
+                    session_id="thread-abc-001",
+                )
+            # Turn 3 (clean-room audit): fresh ephemeral RW clone isolated from author sandbox!
+            assert spec.mode == "audit"
+            assert spec.writable is True
+            assert spec.persistent_home is False
+            assert spec.resume_session_id is None
+            (spec.work_dir / ".pytest_cache_probe").write_text("ok", encoding="utf-8")
+            with rt.db.write_tx() as tx:
+                tx.execute(
+                    "UPDATE work SET status = 'done', completed_at = ?, updated_at = ? "
+                    "WHERE work_id = ?",
+                    (rt.now_iso(), rt.now_iso(), spec.work_id),
+                )
+            return WorkerRunResult(
+                exit_code=0,
+                usage=TokenUsage(input_tokens=20, output_tokens=5),
+                cost_micros=10,
+                cost_basis="exact_proxy",
+            )
+
+        with patch.object(rt.worker, "run", side_effect=_fake_worker_run):
+            # Turn 1: fresh provision -> hibernates at $0 while keeping sandboxes/<work_id>
+            c1 = _claim_next_work_for_run(rt)
+            assert c1 is not None
+            await execute_claimed_run(rt, work=c1[0], agent=c1[1], run_id=c1[2], trace_id=c1[3])
+            sb_dir = rt.sandboxes_dir / w.work_id
+            assert sb_dir.is_dir()
+            assert (sb_dir / "repo" / "scratch_cache.txt").exists()
+            assert observed_specs[0].resume_session_id is None
+            assert observed_specs[0].persistent_home is True
+
+            # Founder steers waiting work -> wakes queued with new update seq > 0
+            steer_work(rt, work_id=w.work_id, note="Human answered: use schema B")
+
+            # Turn 2: resumes same sandbox + thread-abc-001 with crisp delta prompt ONLY!
+            c2 = _claim_next_work_for_run(rt)
+            assert c2 is not None
+            await execute_claimed_run(rt, work=c2[0], agent=c2[1], run_id=c2[2], trace_id=c2[3])
+            assert observed_specs[1].resume_session_id == "thread-abc-001"
+            assert "Human answered: use schema B" in observed_specs[1].prompt
+            assert "Initial instructions for feature" not in observed_specs[1].prompt
+            # Terminal `done` immediately destroyed the persistent work sandbox!
+            assert not sb_dir.exists()
+
+            # Turn 3: independent `audit` gets a fresh RW clean-room clone destroyed on exit
+            w_aud = create_work(
+                rt,
+                title="Clean-room audit",
+                instructions="Run pytest on changeset",
+                origin="founder",
+                trust_level="founder",
+                agent_id=bob.agent_id,
+                mode="audit",
+            )
+            c3 = _claim_next_work_for_run(rt)
+            assert c3 is not None
+            assert c3[0].work_id == w_aud.work_id
+            await execute_claimed_run(rt, work=c3[0], agent=c3[1], run_id=c3[2], trace_id=c3[3])
+            assert not (rt.clones_dir / c3[2]).exists()
+            assert not (rt.sandboxes_dir / w_aud.work_id).exists()
+
+        # Cancel cascade and `start_recover` purge persistent sandboxes cleanly
+        w_cancel = create_work(
+            rt,
+            title="Will cancel",
+            instructions="Cancel me",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        cancel_sb = rt.sandboxes_dir / w_cancel.work_id
+        (cancel_sb / "repo").mkdir(parents=True)
+        await cancel_work_cascade(rt, work_id=w_cancel.work_id, reason="stop")
+        assert not cancel_sb.exists()
+
+        orphan_sb = rt.sandboxes_dir / "wrk_orphan_deleted"
+        (orphan_sb / "repo").mkdir(parents=True)
+        (rt.sandboxes_dir / ".DS_Store").write_text("mac", encoding="utf-8")
+        rec = await start_recover(rt)
+        assert rec["reaped_sandboxes"] >= 1
+        assert not orphan_sb.exists()
+        assert not (rt.sandboxes_dir / ".DS_Store").exists()
+    finally:
+        rt.db.close()
+
+
+@pytest.mark.asyncio
+async def test_persistent_sandbox_syncs_main_advances_and_self_heals_sessions(
+    tmp_path: pathlib.Path,
+) -> None:
+    """PR 2 audit regressions: P0-1 sync/rebase, P1-2 crash scrub, P1-3/P2-3 session hygiene."""
+    from unittest.mock import patch
+
+    from sourdough.company.company import create_agent, init_company, start_recover, update_agent
+    from sourdough.company.runtime import sweep_terminal_sandboxes
+    from sourdough.company.scheduler import _claim_next_work_for_run, execute_claimed_run
+    from sourdough.company.verification_gate import submit_work
+    from sourdough.company.work import create_work, steer_work, wait_work
+    from sourdough.company.workspaces import get_workspace_by_slug
+    from sourdough.domain.types import TokenUsage, WorkerRunResult
+    from sourdough.platform.git_cli import read_file_at_ref, resolve_ref_sha, run_git
+
+    rt, _ = make_mbt_runtime(tmp_path / "sync_co", allow_loopback=True)
+    try:
+        await init_company(rt, name="SyncCo")
+        alice = create_agent(
+            rt,
+            slug="alice",
+            name="Alice",
+            mandate="Build v1",
+            harness="codex",
+            model="gpt-6.2-sol",
+            writable_paths=("company:**",),
+        )
+        company_ws = get_workspace_by_slug(rt, "company")
+        repo_path = pathlib.Path(company_ws.root_path)
+        w = create_work(
+            rt,
+            title="Long feature",
+            instructions="Create feature.txt without clobbering concurrent commits",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+
+        observed: list[WorkerRunSpec] = []
+
+        async def _commit_concurrent_file(rel: str, content: str) -> str:
+            tmp_clone = tmp_path / f"concurrent_{rel.replace('/', '_')}_{len(observed)}"
+            await run_git(("clone", str(repo_path), str(tmp_clone)))
+            await run_git(("config", "user.name", "Concurrent"), cwd=tmp_clone)
+            await run_git(("config", "user.email", "c@sourdough.local"), cwd=tmp_clone)
+            (tmp_clone / rel).write_text(content, encoding="utf-8")
+            await run_git(("add", rel), cwd=tmp_clone)
+            await run_git(("commit", "-m", f"concurrent {rel}"), cwd=tmp_clone)
+            await run_git(("push", "origin", "main"), cwd=tmp_clone)
+            return await resolve_ref_sha(repo_path, "refs/heads/main")
+
+        async def _runner(spec: WorkerRunSpec) -> WorkerRunResult:
+            observed.append(spec)
+            turn = len(observed)
+            if turn == 1:
+                # Turn 1 fails with a session_id -> must NOT persist bad Turn 1 session!
+                return WorkerRunResult(
+                    exit_code=1,
+                    usage=TokenUsage(input_tokens=10, output_tokens=2),
+                    cost_micros=5,
+                    cost_basis="exact_proxy",
+                    session_id="bad-turn1-sid",
+                )
+            if turn == 2:
+                # Turn 2 succeeds (still fresh full prompt!), edits local file & waits
+                (spec.work_dir / "feature.txt").write_text("v1-local", encoding="utf-8")
+                assert spec.harness_home_dir is not None
+                (spec.harness_home_dir / "thread.jsonl").write_text("ok\n", encoding="utf-8")
+                (spec.harness_home_dir / "auth.json").write_text("stale-tok", encoding="utf-8")
+                wait_work(
+                    rt,
+                    work_id=spec.work_id,
+                    run_id=spec.run_id,
+                    wake_at="2026-06-15T12:00:00.000000Z",
+                )
+                return WorkerRunResult(
+                    exit_code=0,
+                    usage=TokenUsage(input_tokens=20, output_tokens=5),
+                    cost_micros=10,
+                    cost_basis="exact_proxy",
+                    session_id="good-sid-1",
+                )
+            if turn == 3:
+                # Turn 3 (after disjoint main advance + crash scrub): other.txt synced in-place,
+                # feature.txt preserved, auth.json scrubbed; plant symlink to verify P1-B fallback!
+                assert (spec.work_dir / "other.txt").read_text(encoding="utf-8") == "concurrent"
+                assert (spec.work_dir / "feature.txt").read_text(encoding="utf-8") == "v1-local"
+                assert spec.harness_home_dir is not None
+                assert not (spec.harness_home_dir / "auth.json").exists()
+                (spec.work_dir / ".venv_link").symlink_to(tmp_path)
+                return WorkerRunResult(
+                    exit_code=1,
+                    usage=TokenUsage(input_tokens=10, output_tokens=2),
+                    cost_micros=5,
+                    cost_basis="exact_proxy",
+                    session_id="good-sid-1",
+                )
+            if turn == 4:
+                # Turn 4 (failed resume cleared session + overlapping main edit on feature.txt):
+                # workspace reset cleanly to main, full prompt delivered, submit completes!
+                assert spec.resume_session_id is None
+                assert (spec.work_dir / "feature.txt").read_text(encoding="utf-8") == "upstream-v2"
+                (spec.work_dir / "feature.txt").write_text("merged-v3", encoding="utf-8")
+                ctx = rt.mcp_tokens.get_by_run(spec.run_id)
+                assert ctx is not None
+                row_w = rt.db.fetchone(
+                    "SELECT latest_update_seq FROM work WHERE work_id = ?", (spec.work_id,)
+                )
+                assert row_w is not None
+                await submit_work(
+                    rt,
+                    ctx=ctx,
+                    workspace_slug="company",
+                    expected_update_seq=int(row_w["latest_update_seq"]),
+                    action="complete",
+                    summary="Land merged-v3 without reverting other.txt",
+                )
+                # P1-A: sandbox stays alive during Tier-0 complete & sweep while run drains!
+                assert spec.work_dir.exists()
+                assert await sweep_terminal_sandboxes(rt) == 0
+                assert spec.work_dir.exists()
+                return WorkerRunResult(
+                    exit_code=0,
+                    usage=TokenUsage(input_tokens=20, output_tokens=5),
+                    cost_micros=10,
+                    cost_basis="exact_proxy",
+                    session_id="good-sid-2",
+                )
+            raise AssertionError(f"Unexpected turn {turn}")
+
+        with patch.object(rt.worker, "run", side_effect=_runner):
+            # Turn 1: fails -> session_id NOT persisted
+            c1 = _claim_next_work_for_run(rt)
+            assert c1 is not None
+            await execute_claimed_run(rt, work=c1[0], agent=c1[1], run_id=c1[2], trace_id=c1[3])
+            w_after_t1 = rt.db.fetchone(
+                "SELECT harness_session_id FROM work WHERE work_id = ?", (w.work_id,)
+            )
+            assert w_after_t1 is not None
+            assert w_after_t1["harness_session_id"] is None
+
+            # Turn 2: fresh full prompt -> waits & persists good-sid-1
+            c2 = _claim_next_work_for_run(rt)
+            assert c2 is not None
+            await execute_claimed_run(rt, work=c2[0], agent=c2[1], run_id=c2[2], trace_id=c2[3])
+            assert observed[1].resume_session_id is None
+
+            # Simulate crash recovery scrubbing lingering auth.json + disjoint main advance!
+            await start_recover(rt)
+            await _commit_concurrent_file("other.txt", "concurrent")
+            steer_work(rt, work_id=w.work_id, note="Proceed with turn 3")
+
+            # Turn 3: resumes good-sid-1 with synced other.txt, then crashes -> clears session!
+            c3 = _claim_next_work_for_run(rt)
+            assert c3 is not None
+            await execute_claimed_run(rt, work=c3[0], agent=c3[1], run_id=c3[2], trace_id=c3[3])
+            assert observed[2].resume_session_id == "good-sid-1"
+            w_after_t3 = rt.db.fetchone(
+                "SELECT harness_session_id FROM work WHERE work_id = ?", (w.work_id,)
+            )
+            assert w_after_t3 is not None
+            assert w_after_t3["harness_session_id"] is None
+
+            # Overlapping commit on feature.txt -> Turn 4 reclones cleanly at new main & lands!
+            await _commit_concurrent_file("feature.txt", "upstream-v2")
+            c4 = _claim_next_work_for_run(rt)
+            assert c4 is not None
+            await execute_claimed_run(rt, work=c4[0], agent=c4[1], run_id=c4[2], trace_id=c4[3])
+
+        # Both concurrent other.txt AND merged-v3 feature.txt are intact on main (zero revert!)
+        assert await read_file_at_ref(repo_path, "other.txt", ref="refs/heads/main") == "concurrent"
+        assert (
+            await read_file_at_ref(repo_path, "feature.txt", ref="refs/heads/main") == "merged-v3"
+        )
+        assert not (rt.sandboxes_dir / w.work_id).exists()
+
+        # P2-3: updating agent mandate clears harness_session_id on active works
+        w2 = create_work(
+            rt,
+            title="Mandate test",
+            instructions="Check mandate",
+            origin="founder",
+            trust_level="founder",
+            agent_id=alice.agent_id,
+        )
+        with rt.db.write_tx() as tx:
+            tx.execute(
+                """
+                UPDATE work
+                SET harness_session_id = 'sid_old', harness_session_harness = 'codex',
+                    harness_session_agent_id = ?
+                WHERE work_id = ?
+                """,
+                (alice.agent_id, w2.work_id),
+            )
+        update_agent(rt, alice.agent_id, mandate="Build v2 (changed mandate)")
+        w2_row = rt.db.fetchone(
+            "SELECT harness_session_id, harness_session_agent_id FROM work WHERE work_id = ?",
+            (w2.work_id,),
+        )
+        assert w2_row is not None
+        assert w2_row["harness_session_id"] is None
+        assert w2_row["harness_session_agent_id"] is None
     finally:
         rt.db.close()

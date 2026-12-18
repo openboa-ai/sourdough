@@ -501,6 +501,15 @@ class _CaptureMountSandbox:
     async def verify_network(self, internal_network: str) -> None:
         _ = internal_network
 
+    async def provision_sandbox(self, sandbox_key: str) -> None:
+        _ = sandbox_key
+
+    async def hibernate_sandbox(self, sandbox_key: str) -> None:
+        _ = sandbox_key
+
+    async def destroy_sandbox(self, sandbox_key: str) -> None:
+        _ = sandbox_key
+
     async def reap_orphans(self) -> int:
         return 0
 
@@ -548,13 +557,13 @@ async def test_harness_worker_stages_writable_codex_home_outside_tmp(
         ClaudeHarnessDriver()
         .prepare_invocation(dataclasses.replace(base_spec, harness="claude"), guest)
         .writable_config_dir
-        is False
+        is True
     )
     assert (
         GeminiHarnessDriver()
         .prepare_invocation(dataclasses.replace(base_spec, harness="gemini"), guest)
         .writable_config_dir
-        is False
+        is True
     )
 
     capture = _CaptureMountSandbox()
@@ -570,11 +579,13 @@ async def test_harness_worker_stages_writable_codex_home_outside_tmp(
     assert dict(codex_launch.env)["CODEX_HOME"] == str(expected_home)
     assert not expected_home.exists()
 
-    # Claude stays read-only on the exact same sibling harness-home directory
+    # Claude also receives its writable sibling harness-home while work_dir stays read-only
     await worker.run(dataclasses.replace(base_spec, harness="claude"))
     claude_launch = capture.captured[1]
-    assert claude_launch.extra_rw_mounts == ()
-    assert claude_launch.extra_ro_mounts == ((raw_home, str(expected_home)),)
+    assert claude_launch.writable is False
+    assert claude_launch.extra_ro_mounts == ()
+    assert claude_launch.extra_rw_mounts == ((raw_home, str(expected_home)),)
+    assert dict(claude_launch.env)["CLAUDE_CONFIG_DIR"] == str(expected_home)
     assert not expected_home.exists()
 
 
@@ -582,10 +593,9 @@ async def test_harness_worker_stages_writable_codex_home_outside_tmp(
 async def test_sandboxes_support_extra_rw_mounts_and_worker_home(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """All 4 SandboxProviders mount extra_rw_mounts writable while keeping secrets isolated."""
+    """All 3 SandboxProviders mount extra_rw_mounts writable while keeping secrets isolated."""
     import os
 
-    from sourdough.platform.sandbox.apple_container import AppleContainerSandboxProvider
     from sourdough.platform.sandbox.in_container import (
         ContainerSandboxProvider,
         _resolve_worker_identity,
@@ -626,9 +636,7 @@ async def test_sandboxes_support_extra_rw_mounts_and_worker_home(
     assert "EXEC_OK" in "\n".join(out_lines)
     assert not ro_probe.exists()
 
-    # OciSandboxProvider & AppleContainerSandboxProvider mount extra_rw_mounts without RO flag
-    from sourdough.domain.errors import ValidationError
-
+    # OciSandboxProvider mounts extra_rw_mounts without RO flag and tags work_id label
     ro_dir = tmp_path / "ro_cfg"
     ro_dir.mkdir()
     monkeypatch.setattr("shutil.which", lambda name: f"/usr/bin/{name}")
@@ -641,40 +649,12 @@ async def test_sandboxes_support_extra_rw_mounts_and_worker_home(
         network="sd-net",
         extra_ro_mounts=((ro_dir, "/run/ro"),),
         extra_rw_mounts=((rw_home, "/run/sourdough"),),
+        work_id="wrk_oci_1",
     )
     assert f"type=bind,source={ro_dir.resolve()},target=/run/ro,readonly" in oci_argv
     assert f"type=bind,source={rw_home.resolve()},target=/run/sourdough" in oci_argv
-
-    apple_sb = AppleContainerSandboxProvider(company_id="cmp_1", is_production=False)
-    apple_argv = apple_sb._build_argv(
-        name="sd-vm-1",
-        work_dir=work_dir,
-        command=("codex", "--version"),
-        writable=False,
-        network="none",
-        extra_ro_mounts=((ro_dir, "/run/ro"),),
-        extra_rw_mounts=((rw_home, "/run/sourdough"),),
-    )
-    assert f"{ro_dir.resolve()}:/run/ro:ro" in apple_argv
-    assert f"{rw_home.resolve()}:/run/sourdough" in apple_argv
-    with pytest.raises(ValidationError):
-        apple_sb._build_argv(
-            name="sd-vm-bad",
-            work_dir=work_dir,
-            command=("codex", "--version"),
-            writable=False,
-            network="none",
-            extra_rw_mounts=((rw_home, "/run/sourdough/../../etc"),),
-        )
-    with pytest.raises(ValidationError):
-        apple_sb._build_argv(
-            name="sd-vm-bad2",
-            work_dir=work_dir,
-            command=("codex", "--version"),
-            writable=False,
-            network="none",
-            extra_rw_mounts=((rw_home, "/run/sourdough:rw"),),
-        )
+    assert "sourdough.work=wrk_oci_1" in oci_argv
+    await oci_sb.provision_sandbox("wrk_oci_1")
 
     # ContainerSandboxProvider rejects unwritable/root/symlink HOME and falls back to /tmp
     from sourdough.platform.sandbox.in_container import _resolve_safe_worker_home
@@ -1142,7 +1122,7 @@ def test_harness_option_passthrough_security_denylist_and_oci_defaults(
         assert exc_cl.value.code == "forbidden_harness_option"
     with pytest.raises(ValidationError):
         ClaudeHarnessDriver().prepare_invocation(
-            _spec("claude", (("no_session_persistence", "--settings=/tmp/evil.json"),)), guest
+            _spec("claude", (("effort", "--settings=/tmp/evil.json"),)), guest
         )
 
     # Gemini: forwards safe CLI flags, blocks security overrides & flag injection
@@ -1188,3 +1168,337 @@ def test_harness_option_passthrough_security_denylist_and_oci_defaults(
     assert "noexec" not in tmpfs_val
     assert "--read-only" in argv
     assert "--cap-drop=ALL" in argv
+
+
+@pytest.mark.asyncio
+async def test_resumable_harness_sessions_and_persistent_home_config_scrubbing(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify Codex/Claude/Gemini session capture, resume argv, injection guard, and home scrub."""
+    import dataclasses
+
+    from sourdough.domain.errors import ValidationError
+    from sourdough.platform.harnesses.claude import ClaudeHarnessDriver
+    from sourdough.platform.harnesses.codex import CodexHarnessDriver
+    from sourdough.platform.harnesses.gemini import GeminiHarnessDriver
+    from sourdough.platform.harnesses.registry import HarnessInvocation, HarnessRegistry
+    from sourdough.platform.harnesses.runner import HarnessWorker
+    from sourdough.platform.harnesses.usage import UsageAccumulator
+    from sourdough.platform.secrets import SecretScrubber
+
+    guest = GuestPaths(work_dir="/workspace", config_dir="/run/sourdough", tmp_dir="/tmp")
+
+    def _mk(
+        harness: str, *, persistent_home: bool = False, resume_session_id: str | None = None
+    ) -> WorkerRunSpec:
+        return WorkerRunSpec(
+            run_id="run_sess_1",
+            work_id="wrk_sess_1",
+            agent_id="agt_1",
+            agent_slug="eng",
+            harness=harness,
+            harness_options=(),
+            model="gpt-6.2-sol",
+            mode="execute",
+            prompt="continue",
+            work_dir=tmp_path,
+            company_clone_dir=None,
+            worker_plane_url="http://127.0.0.1:4311",
+            mcp_token="mcp-tok",
+            llm_proxy_token="llm-tok",
+            llm_provider="openai",
+            log_path=tmp_path / "sess.jsonl",
+            timeout_seconds=60,
+            trace_id="0" * 32,
+            writable=True,
+            internal_network="none",
+            persistent_home=persistent_home,
+            resume_session_id=resume_session_id,
+        )
+
+    # 1) Codex fresh persistent omits `--ephemeral`, fresh ephemeral includes it, resume uses
+    #    `codex exec resume ... <session_id> -` without `--color never`
+    codex = CodexHarnessDriver()
+    inv_eph = codex.prepare_invocation(_mk("codex", persistent_home=False), guest)
+    assert "--ephemeral" in inv_eph.command
+    inv_pers = codex.prepare_invocation(_mk("codex", persistent_home=True), guest)
+    assert "--ephemeral" not in inv_pers.command
+    inv_res = codex.prepare_invocation(
+        _mk("codex", persistent_home=True, resume_session_id="019b-thread-uuid"), guest
+    )
+    assert inv_res.command[:3] == ("codex", "exec", "resume")
+    assert "019b-thread-uuid" in inv_res.command
+    assert "--color" not in inv_res.command
+    assert "--ephemeral" not in inv_res.command
+
+    acc_c = UsageAccumulator()
+    codex.parse_output_line('{"type":"thread.started","thread_id":"019b-thread-uuid"}', acc_c)
+    assert acc_c.session_id == "019b-thread-uuid"
+
+    # 2) Claude & Gemini capture session_id, pass `--resume=<id>`, and set CLAUDE_CONFIG_DIR
+    claude = ClaudeHarnessDriver()
+    inv_cl = claude.prepare_invocation(
+        _mk("claude", persistent_home=True, resume_session_id="sess_cl_1"), guest
+    )
+    assert "--resume=sess_cl_1" in inv_cl.command
+    assert dict(inv_cl.env).get("CLAUDE_CONFIG_DIR") == "/run/sourdough"
+    assert inv_cl.writable_config_dir is True
+    acc_cl = UsageAccumulator()
+    claude.parse_output_line('{"type":"system","session_id":"sess_cl_1"}', acc_cl)
+    assert acc_cl.session_id == "sess_cl_1"
+
+    gemini = GeminiHarnessDriver()
+    inv_gm = gemini.prepare_invocation(
+        _mk("gemini", persistent_home=True, resume_session_id="sess_gm_1"), guest
+    )
+    assert "--resume=sess_gm_1" in inv_gm.command
+    assert dict(inv_gm.env).get("GEMINI_CLI_HOME") == "/run/sourdough"
+    assert inv_gm.writable_config_dir is True
+    acc_gm = UsageAccumulator()
+    gemini.parse_output_line('{"type":"init","session_id":"sess_gm_1"}', acc_gm)
+    assert acc_gm.session_id == "sess_gm_1"
+
+    # Untrusted malformed session_ids from stdout are ignored, and resume/session options blocked
+    acc_bad = UsageAccumulator()
+    codex.parse_output_line('{"type":"thread.started","thread_id":"--inject"}', acc_bad)
+    claude.parse_output_line('{"type":"system","session_id":"../escape"}', acc_bad)
+    gemini.parse_output_line('{"type":"init","session_id":"-evil"}', acc_bad)
+    assert acc_bad.session_id is None
+    for drv_opt, name, opt_key in (
+        (claude, "claude", "resume"),
+        (claude, "claude", "no_session_persistence"),
+        (gemini, "gemini", "resume"),
+        (gemini, "gemini", "session_id"),
+    ):
+        with pytest.raises(ForbiddenError):
+            drv_opt.prepare_invocation(
+                dataclasses.replace(_mk(name), harness_options=((opt_key, "x"),)), guest
+            )
+
+    # 3) Flag injection via crafted resume_session_id is hard-rejected across all drivers
+    for drv, name in ((codex, "codex"), (claude, "claude"), (gemini, "gemini")):
+        with pytest.raises(ValidationError) as exc_sid:
+            drv.prepare_invocation(
+                _mk(name, persistent_home=True, resume_session_id="--evil-flag"), guest
+            )
+        assert exc_sid.value.code == "invalid_session_id"
+
+    # 4) Persistent `harness_home_dir` retains session files across runs while scrubbing staged
+    #    ephemeral config files (`config.toml`, `auth.json`) on hibernate!
+    company_dir = tmp_path / "co_home"
+    work_dir = company_dir / "sandboxes" / "wrk_p1" / "repo"
+    home_dir = company_dir / "sandboxes" / "wrk_p1" / "harness-home"
+    work_dir.mkdir(parents=True)
+    home_dir.mkdir(parents=True, mode=0o700)
+    session_file = home_dir / "session.jsonl"
+
+    class _EchoSessionDriver:
+        driver_id = "echo_sess"
+        default_provider = None
+
+        def prepare_invocation(
+            self, spec: WorkerRunSpec, guest_paths: GuestPaths
+        ) -> HarnessInvocation:
+            _ = spec
+            target = f"{guest_paths.config_dir}/session.jsonl"
+            return HarnessInvocation(
+                command=(
+                    "/bin/sh",
+                    "-c",
+                    f'echo kept-state >> {target!r}; echo \'{{"session_id":"sid_live_1"}}\'',
+                ),
+                staged_files=(("config.toml", "token = 'ephemeral'\n"), ("auth.json", "{}")),
+                writable_config_dir=True,
+            )
+
+        def parse_output_line(self, line: str, acc: UsageAccumulator) -> None:
+            if "sid_live_1" in line:
+                acc.session_id = "sid_live_1"
+
+    reg = HarnessRegistry({"echo_sess": _EchoSessionDriver()})
+    worker = HarnessWorker(
+        sandbox=HostOsSandboxProvider(company_dir=company_dir, is_production=False),
+        scrubber=SecretScrubber(),
+        registry=reg,
+    )
+    res = await worker.run(
+        WorkerRunSpec(
+            run_id="run_p1",
+            work_id="wrk_p1",
+            agent_id="agt_1",
+            agent_slug="eng",
+            harness="echo_sess",
+            harness_options=(),
+            model="test",
+            mode="execute",
+            prompt="go",
+            work_dir=work_dir,
+            company_clone_dir=None,
+            worker_plane_url="http://127.0.0.1:4311",
+            mcp_token="mcp-p1",
+            llm_proxy_token=None,
+            llm_provider=None,
+            log_path=company_dir / "logs" / "run_p1.jsonl",
+            timeout_seconds=30,
+            trace_id="0" * 32,
+            writable=True,
+            harness_home_dir=home_dir,
+            persistent_home=True,
+        )
+    )
+    assert res.exit_code == 0
+    assert res.session_id == "sid_live_1"
+    # Session transcript persists on hibernate, while staged ephemeral configs are scrubbed!
+    assert session_file.read_text(encoding="utf-8").strip() == "kept-state"
+    assert not (home_dir / "config.toml").exists()
+    assert not (home_dir / "auth.json").exists()
+
+
+@pytest.mark.asyncio
+async def test_hostile_harness_home_scrub_and_acp_resume_fail_closed(
+    tmp_path: pathlib.Path,
+) -> None:
+    """Verify hostile chmod/dir/symlink swaps are scrubbed safely and ACP resume fails closed."""
+    from unittest.mock import patch
+
+    from sourdough.platform.harnesses.acp import run_acp_session
+    from sourdough.platform.harnesses.runner import scrub_harness_home_ephemeral_files
+    from sourdough.platform.harnesses.usage import UsageAccumulator
+
+    home_dir = tmp_path / "harness-home"
+    home_dir.mkdir(mode=0o700)
+    session_file = home_dir / "session.jsonl"
+    session_file.write_text("kept-state\n", encoding="utf-8")
+
+    outside_victim = tmp_path / "outside_victim.txt"
+    outside_victim.write_text("KEEP", encoding="utf-8")
+    (home_dir / "auth.json").symlink_to(outside_victim)
+    (home_dir / "config.toml").mkdir()
+    (home_dir / "config.toml" / "nested").write_text("x", encoding="utf-8")
+    home_dir.chmod(0o000)
+    try:
+        scrub_harness_home_ephemeral_files(home_dir)
+        assert not (home_dir / "auth.json").exists()
+        assert not (home_dir / "auth.json").is_symlink()
+        assert not (home_dir / "config.toml").exists()
+        assert outside_victim.read_text(encoding="utf-8") == "KEEP"
+        assert session_file.read_text(encoding="utf-8").strip() == "kept-state"
+    finally:
+        home_dir.chmod(0o700)
+
+    class _FailLoadConn:
+        def __init__(self) -> None:
+            self.new_session_called = False
+
+        async def initialize(self, *, protocol_version: object) -> None:
+            _ = protocol_version
+
+        async def load_session(self, **kwargs: object) -> None:
+            _ = kwargs
+            raise RuntimeError("stale acp session")
+
+        async def new_session(self, **kwargs: object) -> object:
+            _ = kwargs
+            self.new_session_called = True
+            raise AssertionError("new_session must not run on failed load_session")
+
+        async def close(self) -> None:
+            return None
+
+    fake_conn = _FailLoadConn()
+
+    class _DummyProc:
+        sandbox_id = "sb_acp"
+        stdin = object()
+        stdout = object()
+
+    spec = WorkerRunSpec(
+        run_id="run_acp_1",
+        work_id="wrk_acp_1",
+        agent_id="agt_1",
+        agent_slug="eng",
+        harness="acp_custom",
+        harness_options=(),
+        model="gpt-6.2-sol",
+        mode="execute",
+        prompt="delta",
+        work_dir=tmp_path,
+        company_clone_dir=None,
+        worker_plane_url="http://127.0.0.1:4311",
+        mcp_token="mcp-tok",
+        llm_proxy_token=None,
+        llm_provider=None,
+        log_path=tmp_path / "run.jsonl",
+        timeout_seconds=30,
+        trace_id="0" * 32,
+        writable=True,
+        persistent_home=True,
+        resume_session_id="acp_sess_1",
+    )
+    guest = GuestPaths(work_dir="/workspace", config_dir="/run/sourdough", tmp_dir="/tmp")
+    with (
+        patch("sourdough.platform.harnesses.acp.acp.connect_to_agent", return_value=fake_conn),
+        pytest.raises(RuntimeError, match="stale acp session"),
+    ):
+        await run_acp_session(
+            proc=_DummyProc(),  # type: ignore[arg-type]
+            spec=spec,
+            guest_paths=guest,
+            acc=UsageAccumulator(),
+            on_log=lambda _: None,
+        )
+    assert fake_conn.new_session_called is False
+
+    # Non-resumable ACP agent (load_session=False) must NOT persist session_id across turns
+    import types
+
+    class _NoLoadConn:
+        async def initialize(self, *, protocol_version: object) -> object:
+            _ = protocol_version
+            return types.SimpleNamespace(
+                agent_capabilities=types.SimpleNamespace(load_session=False)
+            )
+
+        async def new_session(self, **kwargs: object) -> object:
+            _ = kwargs
+            return types.SimpleNamespace(session_id="acp_ephemeral_1")
+
+        async def prompt(self, **kwargs: object) -> None:
+            _ = kwargs
+
+        async def close(self) -> None:
+            return None
+
+    acc_noload = UsageAccumulator()
+    spec_fresh = WorkerRunSpec(
+        run_id="run_acp_2",
+        work_id="wrk_acp_2",
+        agent_id="agt_1",
+        agent_slug="eng",
+        harness="acp_custom",
+        harness_options=(),
+        model="gpt-6.2-sol",
+        mode="execute",
+        prompt="full",
+        work_dir=tmp_path,
+        company_clone_dir=None,
+        worker_plane_url="http://127.0.0.1:4311",
+        mcp_token="mcp-tok",
+        llm_proxy_token=None,
+        llm_provider=None,
+        log_path=tmp_path / "run2.jsonl",
+        timeout_seconds=30,
+        trace_id="0" * 32,
+        writable=True,
+        persistent_home=True,
+        resume_session_id=None,
+    )
+    with patch("sourdough.platform.harnesses.acp.acp.connect_to_agent", return_value=_NoLoadConn()):
+        await run_acp_session(
+            proc=_DummyProc(),  # type: ignore[arg-type]
+            spec=spec_fresh,
+            guest_paths=guest,
+            acc=acc_noload,
+            on_log=lambda _: None,
+        )
+    assert acc_noload.session_id is None

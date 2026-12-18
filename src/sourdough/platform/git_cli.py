@@ -404,6 +404,83 @@ async def sync_clone_non_overlapping_files(
         write_relpath_nofollow(clone_dir, rel_path, blob, mode=file_mode)
 
 
+async def _list_untrusted_dirty_paths(
+    repo_path: pathlib.Path,
+    untrusted_clone: pathlib.Path,
+    staging_root: pathlib.Path,
+    *,
+    base_sha: str,
+) -> frozenset[str]:
+    staging_root.mkdir(parents=True, exist_ok=True)
+    stage_dir = pathlib.Path(tempfile.mkdtemp(prefix="sd-sync-", dir=str(staging_root)))
+    try:
+        await run_git(("clone", str(repo_path), str(stage_dir)), safe_dirs=(repo_path,))
+        await _ensure_commit_present(
+            stage_dir, repo_path=repo_path, ref_or_sha=base_sha, required=True
+        )
+        await run_git(("checkout", "--detach", base_sha), cwd=stage_dir)
+        mirror_untrusted_tree(untrusted_clone, stage_dir)
+        await run_git(("add", "-A"), cwd=stage_dir)
+        raw_names = await _run_git_stdout_bytes(
+            ("-C", str(stage_dir), "diff", "--cached", "--name-only", "--no-renames", "-z")
+        )
+        if raw_names is None:
+            raise InvariantError("git_sync_dirty_failed", "Failed to compute dirty clone paths.")
+        return frozenset(p.decode("utf-8", errors="strict") for p in raw_names.split(b"\x00") if p)
+    finally:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+
+
+async def sync_or_detect_overlap(
+    repo_path: pathlib.Path,
+    clone_dir: pathlib.Path,
+    staging_root: pathlib.Path,
+    *,
+    old_base_sha: str,
+    new_base_sha: str,
+) -> tuple[bool, tuple[str, ...]]:
+    """Sync `old_base_sha..new_base_sha` into `clone_dir` if disjoint from local edits.
+
+    Returns `(True, synced_paths)` when cleanly synced in place, or `(False, overlapping_paths)`
+    when local edits overlap upstream changes and a clean rebase/reclone is required.
+    """
+    old_sha = _validate_sha(old_base_sha)
+    new_sha = _validate_sha(new_base_sha)
+    if old_sha == new_sha:
+        return True, ()
+    raw_diff = await _run_git_stdout_bytes(
+        [*_repo_flag(repo_path), "diff", "-z", "--raw", "--no-renames", old_sha, new_sha],
+        safe_dirs=(repo_path,),
+    )
+    if raw_diff is None:
+        raise InvariantError(
+            "git_sync_diff_failed",
+            f"Failed to compute git diff {old_sha[:8]}..{new_sha[:8]} during clone sync.",
+        )
+    if not raw_diff:
+        return True, ()
+    deletes, writes = _parse_raw_z_diff(raw_diff)
+    upstream_paths = frozenset(
+        p for p in (*deletes, *(rel for rel, _ in writes)) if not _is_git_metadata_path(p)
+    )
+    if not upstream_paths:
+        return True, ()
+    local_dirty = await _list_untrusted_dirty_paths(
+        repo_path, clone_dir, staging_root, base_sha=old_sha
+    )
+    overlap = local_dirty & upstream_paths
+    if overlap:
+        return False, tuple(sorted(overlap))
+    await sync_clone_non_overlapping_files(
+        repo_path,
+        clone_dir,
+        old_base_sha=old_sha,
+        new_base_sha=new_sha,
+        skip_paths=local_dirty,
+    )
+    return True, tuple(sorted(upstream_paths))
+
+
 async def stage_mirror_commit(
     repo_path: pathlib.Path,
     untrusted_clone: pathlib.Path,

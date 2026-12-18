@@ -11,7 +11,12 @@ import stat
 from typing import TYPE_CHECKING, Final
 
 from sourdough.domain.errors import ForbiddenError, ValidationError
-from sourdough.platform.harnesses.registry import BASE_FORBIDDEN_OPTION_TOKENS, HarnessInvocation
+from sourdough.platform.harnesses.registry import (
+    BASE_FORBIDDEN_OPTION_TOKENS,
+    HarnessInvocation,
+    try_parse_session_id,
+    validate_session_id,
+)
 
 if TYPE_CHECKING:
     from sourdough.domain.types import GuestPaths, WorkerRunSpec
@@ -258,19 +263,35 @@ class CodexHarnessDriver:
                 ephemeral_secrets = _extract_auth_secrets(host_auth)
 
         # Sourdough enforces outer OCI/OS/container containment; nested inner sandbox fails EPERM.
-        argv = (
-            "codex",
-            "exec",
-            "--ephemeral",
-            "--dangerously-bypass-approvals-and-sandbox",
-            "--skip-git-repo-check",
-            "--color",
-            "never",
-            "--json",
-            "--model",
-            spec.model,
-            "-",
-        )
+        if spec.resume_session_id:
+            session_id = validate_session_id(spec.resume_session_id)
+            argv: tuple[str, ...] = (
+                "codex",
+                "exec",
+                "resume",
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--skip-git-repo-check",
+                "--json",
+                "--model",
+                spec.model,
+                session_id,
+                "-",
+            )
+        else:
+            ephemeral_flag = () if spec.persistent_home else ("--ephemeral",)
+            argv = (
+                "codex",
+                "exec",
+                *ephemeral_flag,
+                "--dangerously-bypass-approvals-and-sandbox",
+                "--skip-git-repo-check",
+                "--color",
+                "never",
+                "--json",
+                "--model",
+                spec.model,
+                "-",
+            )
         return HarnessInvocation(
             command=argv,
             env=tuple(env_pairs),
@@ -281,7 +302,7 @@ class CodexHarnessDriver:
         )
 
     def parse_output_line(self, line: str, acc: UsageAccumulator) -> None:
-        """Extract lossless usage and final agent message from Codex JSONL output."""
+        """Extract lossless usage, thread_id, and final agent message from Codex JSONL output."""
         if not line.startswith("{"):
             return
         try:
@@ -290,6 +311,10 @@ class CodexHarnessDriver:
             return
         if not isinstance(event, dict):
             return
+        if acc.session_id is None or event.get("type") == "thread.started":
+            parsed_tid = try_parse_session_id(event.get("thread_id"))
+            if parsed_tid is not None:
+                acc.session_id = parsed_tid
         usage = event.get("usage")
         if isinstance(usage, dict):
             acc.add(
