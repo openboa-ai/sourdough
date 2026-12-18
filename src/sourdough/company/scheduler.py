@@ -301,6 +301,7 @@ def _select_dispatchable_from_db(
             w
             for w in queued
             if w.agent_id in agents
+            and not rt.is_work_active(w.work_id)
             and _has_budget_headroom(rt, tx, company=company, agent=agents[w.agent_id], work=w)
         ]
         picked = select_next_dispatchable(
@@ -943,7 +944,6 @@ async def execute_claimed_run(
         rt.mcp_tokens.revoke_run(run_id)
         rt.llm_proxy.revoke_run(run_id)
         rt.llm_proxy.mark_run_settled(run_id)
-        rt.unmark_work_active(work.work_id)
         try:
             await _settle_run_sandbox(
                 rt,
@@ -953,7 +953,9 @@ async def execute_claimed_run(
             )
         except Exception:
             logger.exception("Failed to settle sandbox for work_id=%s", work.work_id)
-        rt.signal_wakeup()
+        finally:
+            rt.unmark_work_active(work.work_id)
+            rt.signal_wakeup()
 
 
 def _update_work_session_tx(
@@ -976,6 +978,9 @@ def _update_work_session_tx(
         )
         return
     if persisted_status != "completed":
+        return
+    ag_row = tx.fetchone("SELECT mandate FROM agents WHERE agent_id = ?", (agent.agent_id,))
+    if ag_row is None or str(ag_row["mandate"]) != agent.mandate:
         return
     if (parsed_sid := try_parse_session_id(res.session_id)) is not None:
         tx.execute(

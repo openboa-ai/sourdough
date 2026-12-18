@@ -4411,7 +4411,7 @@ async def test_persistent_sandbox_syncs_main_advances_and_self_heals_sessions(
     from sourdough.company.runtime import sweep_terminal_sandboxes
     from sourdough.company.scheduler import _claim_next_work_for_run, execute_claimed_run
     from sourdough.company.verification_gate import submit_work
-    from sourdough.company.work import create_work, steer_work, wait_work
+    from sourdough.company.work import cancel_work_cascade, create_work, steer_work, wait_work
     from sourdough.company.workspaces import get_workspace_by_slug
     from sourdough.domain.types import TokenUsage, WorkerRunResult
     from sourdough.platform.git_cli import read_file_at_ref, resolve_ref_sha, run_git
@@ -4604,5 +4604,96 @@ async def test_persistent_sandbox_syncs_main_advances_and_self_heals_sessions(
         assert w2_row is not None
         assert w2_row["harness_session_id"] is None
         assert w2_row["harness_session_agent_id"] is None
+
+        # Codex Review regressions:
+        # 1) Active run blocks redispatch while draining; 2) mid-run mandate change blocks save;
+        # 3) Tier-0 checkpoint overlap refuses base advancement and cleanly re-queues for rebase!
+        async def _review_runner(spec: WorkerRunSpec) -> WorkerRunResult:
+            if spec.work_id == w2.work_id:
+                # 1) While draining after wait_work + steer, _claim_next_work_for_run skips w2!
+                wait_work(
+                    rt,
+                    work_id=spec.work_id,
+                    run_id=spec.run_id,
+                    wake_at="2026-06-15T12:00:00.000000Z",
+                )
+                steer_work(rt, work_id=spec.work_id, note="Early wake during drain")
+                assert _claim_next_work_for_run(rt) is None
+                # 2) Founder updates mandate mid-run -> session_id MUST NOT be saved on finalize!
+                update_agent(rt, alice.agent_id, mandate="Build v3 (mid-run mandate change)")
+                return WorkerRunResult(
+                    exit_code=0,
+                    usage=TokenUsage(input_tokens=10, output_tokens=2),
+                    cost_micros=5,
+                    cost_basis="exact_proxy",
+                    session_id="stale-mandate-sid",
+                )
+            # 3) Tier-0 checkpoint with post-snapshot overlapping edit on upstream-changed file
+            (spec.work_dir / "cp.txt").write_text("cp-v1", encoding="utf-8")
+            await _commit_concurrent_file("upstream_overlap.txt", "main-v1")
+            await _commit_concurrent_file("unrelated_main.txt", "keep-me")
+            ctx = rt.mcp_tokens.get_by_run(spec.run_id)
+            assert ctx is not None
+            orig_land = __import__(
+                "sourdough.company.verification_gate", fromlist=["land_changeset_three_step"]
+            ).land_changeset_three_step
+
+            async def _land_with_concurrent_edit(*args: object, **kwargs: object) -> object:
+                (spec.work_dir / "upstream_overlap.txt").write_text("local-race", encoding="utf-8")
+                return await orig_land(*args, **kwargs)
+
+            with patch(
+                "sourdough.company.verification_gate.land_changeset_three_step",
+                side_effect=_land_with_concurrent_edit,
+            ):
+                res_cp = await submit_work(
+                    rt,
+                    ctx=ctx,
+                    workspace_slug="company",
+                    expected_update_seq=0,
+                    action="checkpoint",
+                    summary="Checkpoint with concurrent overlap",
+                )
+            assert res_cp["work_status"] == "queued"
+            assert rt.mcp_tokens.get_by_run(spec.run_id) is None
+            return WorkerRunResult(
+                exit_code=0,
+                usage=TokenUsage(input_tokens=10, output_tokens=2),
+                cost_micros=5,
+                cost_basis="exact_proxy",
+            )
+
+        with patch.object(rt.worker, "run", side_effect=_review_runner):
+            c_m = _claim_next_work_for_run(rt)
+            assert c_m is not None
+            assert c_m[0].work_id == w2.work_id
+            await execute_claimed_run(rt, work=c_m[0], agent=c_m[1], run_id=c_m[2], trace_id=c_m[3])
+            w2_post = rt.db.fetchone(
+                "SELECT harness_session_id FROM work WHERE work_id = ?", (w2.work_id,)
+            )
+            assert w2_post is not None
+            assert w2_post["harness_session_id"] is None
+
+            # Now drain w2 by marking it cancelled so w3 can be claimed cleanly
+            await cancel_work_cascade(rt, work_id=w2.work_id, reason="done testing")
+            w3 = create_work(
+                rt,
+                title="Checkpoint overlap test",
+                instructions="Checkpoint then continue",
+                origin="founder",
+                trust_level="founder",
+                agent_id=alice.agent_id,
+            )
+            c_cp = _claim_next_work_for_run(rt)
+            assert c_cp is not None
+            assert c_cp[0].work_id == w3.work_id
+            await execute_claimed_run(
+                rt, work=c_cp[0], agent=c_cp[1], run_id=c_cp[2], trace_id=c_cp[3]
+            )
+            assert (
+                await read_file_at_ref(repo_path, "unrelated_main.txt", ref="refs/heads/main")
+                == "keep-me"
+            )
+            assert await read_file_at_ref(repo_path, "cp.txt", ref="refs/heads/main") == "cp-v1"
     finally:
         rt.db.close()

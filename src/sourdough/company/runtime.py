@@ -237,21 +237,20 @@ class CompanyRuntime:
         self._active_work_counts: dict[str, int] = {}
 
     def mark_work_active(self, work_id: str) -> None:
-        """Increment live execution refcount for `work_id` to shield draining sandboxes."""
+        """Increment live execution refcount for `work_id`."""
         with self._mcp_cache_lock:
             self._active_work_counts[work_id] = self._active_work_counts.get(work_id, 0) + 1
 
     def unmark_work_active(self, work_id: str) -> None:
-        """Decrement live execution refcount for `work_id` prior to sandbox settlement."""
+        """Decrement live execution refcount for `work_id`."""
         with self._mcp_cache_lock:
             nxt = self._active_work_counts.get(work_id, 0) - 1
-            if nxt <= 0:
-                self._active_work_counts.pop(work_id, None)
-            else:
-                self._active_work_counts[work_id] = nxt
+            self._active_work_counts.pop(
+                work_id, None
+            ) if nxt <= 0 else self._active_work_counts.__setitem__(work_id, nxt)
 
     def is_work_active(self, work_id: str) -> bool:
-        """Return whether an active `execute_claimed_run` still owns `work_id`'s sandbox."""
+        """Return whether an active run still owns `work_id`'s sandbox."""
         with self._mcp_cache_lock:
             return self._active_work_counts.get(work_id, 0) > 0
 

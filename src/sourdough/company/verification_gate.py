@@ -58,7 +58,6 @@ from sourdough.platform.git_cli import (
     resolve_ref_sha,
     revert_changeset_cas,
     stage_mirror_commit,
-    sync_clone_non_overlapping_files,
     sync_or_detect_overlap,
 )
 
@@ -231,10 +230,7 @@ async def _sync_persistent_sandbox_after_checkpoint(
             new_base_sha=merge_sha,
         )
     except ForbiddenError, ValidationError, InvariantError, OSError:
-        logging.getLogger(__name__).warning(
-            "Skipping best-effort checkpoint sandbox sync for %s; next turn will reclone.",
-            work_id,
-        )
+        logging.getLogger(__name__).warning("Skipping checkpoint sandbox sync for %s.", work_id)
         return False
     if synced:
         with rt.db.write_tx() as tx:
@@ -1177,6 +1173,58 @@ def _classify_changeset_submission(
     )
 
 
+async def _post_tier0_checkpoint_sync(
+    rt: CompanyRuntime,
+    ctx: ActiveRunContext,
+    target_ws: WorkspaceRecord,
+    clone_dir: pathlib.Path,
+    checked_sha: str,
+    merge_sha: str,
+) -> bool:
+    is_co = target_ws.slug == "company" and ctx.company_clone_dir is not None
+    sandbox_clone = rt.sandboxes_dir / ctx.work_id / ("company" if is_co else "repo")
+    base_col = "sandbox_company_base_sha" if is_co else "sandbox_base_sha"
+    if clone_dir.resolve() != sandbox_clone.resolve():
+        try:
+            synced, _ = await sync_or_detect_overlap(
+                pathlib.Path(target_ws.root_path),
+                clone_dir,
+                rt.staging_dir,
+                old_base_sha=checked_sha,
+                new_base_sha=merge_sha,
+            )
+        except ForbiddenError, ValidationError, InvariantError, OSError:
+            synced = False
+    else:
+        w_row = rt.db.fetchone(f"SELECT {base_col} FROM work WHERE work_id = ?", (ctx.work_id,))
+        synced = w_row is not None and w_row[base_col] == merge_sha
+    if synced:
+        rt.mcp_tokens.update_base_sha(
+            ctx.run_id, workspace_slug=target_ws.slug, new_base_sha=merge_sha
+        )
+        return True
+    now = rt.now_iso()
+    with rt.db.write_tx() as tx:
+        tx.execute(
+            "UPDATE work SET status = 'queued', lease_until = NULL, updated_at = ? "
+            "WHERE work_id = ? AND status = 'running'",
+            (now, ctx.work_id),
+        )
+        _mark_run_completed_tx(tx, ctx.run_id, now)
+        append_work_update_tx(
+            rt,
+            tx,
+            work_id=ctx.work_id,
+            actor_type="system",
+            actor_id="verification_gate",
+            kind="checkpoint_rebase_required",
+            note=f"Checkpoint merged at {merge_sha[:8]}; re-queued for clean rebase.",
+        )
+    rt.schedule_run_termination(ctx.run_id)
+    rt.signal_wakeup()
+    return False
+
+
 async def submit_work(
     rt: CompanyRuntime,
     *,
@@ -1308,26 +1356,16 @@ async def submit_work(
             expected_branch_sha=pinned_main_sha,
             close_work_done=(action == "complete"),
         )
+        work_status = "done" if action == "complete" else "running"
         if action == "complete":
             rt.schedule_run_termination(ctx.run_id)
-        elif landed.merge_sha is not None:
-            is_company_secondary = target_ws.slug == "company" and ctx.company_clone_dir is not None
-            sandbox_clone = (
-                rt.sandboxes_dir / ctx.work_id / ("company" if is_company_secondary else "repo")
-            )
-            if clone_dir.resolve() != sandbox_clone.resolve():
-                await sync_clone_non_overlapping_files(
-                    repo_path,
-                    clone_dir,
-                    old_base_sha=checked_sha,
-                    new_base_sha=landed.merge_sha,
-                )
-            rt.mcp_tokens.update_base_sha(
-                ctx.run_id, workspace_slug=target_ws.slug, new_base_sha=landed.merge_sha
-            )
+        elif landed.merge_sha is not None and not await _post_tier0_checkpoint_sync(
+            rt, ctx, target_ws, clone_dir, checked_sha, landed.merge_sha
+        ):
+            work_status = "queued"
         return {
             "status": "merged",
-            "work_status": "done" if action == "complete" else "running",
+            "work_status": work_status,
             "changeset_id": landed.changeset_id,
             "merge_sha": landed.merge_sha,
         }

@@ -439,13 +439,8 @@ async def sync_or_detect_overlap(
     old_base_sha: str,
     new_base_sha: str,
 ) -> tuple[bool, tuple[str, ...]]:
-    """Sync `old_base_sha..new_base_sha` into `clone_dir` if disjoint from local edits.
-
-    Returns `(True, synced_paths)` when cleanly synced in place, or `(False, overlapping_paths)`
-    when local edits overlap upstream changes and a clean rebase/reclone is required.
-    """
-    old_sha = _validate_sha(old_base_sha)
-    new_sha = _validate_sha(new_base_sha)
+    """Sync `old_base_sha..new_base_sha` into `clone_dir` if disjoint from local edits."""
+    old_sha, new_sha = _validate_sha(old_base_sha), _validate_sha(new_base_sha)
     if old_sha == new_sha:
         return True, ()
     raw_diff = await _run_git_stdout_bytes(
@@ -454,8 +449,7 @@ async def sync_or_detect_overlap(
     )
     if raw_diff is None:
         raise InvariantError(
-            "git_sync_diff_failed",
-            f"Failed to compute git diff {old_sha[:8]}..{new_sha[:8]} during clone sync.",
+            "git_sync_diff_failed", f"Failed git diff {old_sha[:8]}..{new_sha[:8]} during sync."
         )
     if not raw_diff:
         return True, ()
@@ -468,15 +462,10 @@ async def sync_or_detect_overlap(
     local_dirty = await _list_untrusted_dirty_paths(
         repo_path, clone_dir, staging_root, base_sha=old_sha
     )
-    overlap = local_dirty & upstream_paths
-    if overlap:
+    if overlap := (local_dirty & upstream_paths):
         return False, tuple(sorted(overlap))
     await sync_clone_non_overlapping_files(
-        repo_path,
-        clone_dir,
-        old_base_sha=old_sha,
-        new_base_sha=new_sha,
-        skip_paths=local_dirty,
+        repo_path, clone_dir, old_base_sha=old_sha, new_base_sha=new_sha, skip_paths=local_dirty
     )
     return True, tuple(sorted(upstream_paths))
 
