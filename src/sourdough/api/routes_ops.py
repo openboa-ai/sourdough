@@ -62,8 +62,17 @@ def to_json_dict(obj: object) -> object:
 
 def _register_work_routes(router: APIRouter, rt: CompanyRuntime) -> None:
     @router.get("/work")
-    def _list_work(status: str | None = None, limit: int = 200) -> dict[str, object]:
-        return {"items": to_json_dict(list_work(rt, status=status, limit=limit))}
+    def _list_work(
+        *,
+        status: str | None = None,
+        unclaimed_only: bool = False,
+        limit: int = 200,
+    ) -> dict[str, object]:
+        return {
+            "items": to_json_dict(
+                list_work(rt, status=status, unclaimed_only=unclaimed_only, limit=limit)
+            )
+        }
 
     @router.post("/work", status_code=201)
     def _create_work(body: CreateWorkRequest) -> object:

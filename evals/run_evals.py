@@ -166,7 +166,7 @@ def _poll_work_terminal(
         )
         if (
             isinstance(work, dict)
-            and work.get("status") in {"done", "no_op", "failed", "cancelled"}
+            and work.get("status") in {"done", "failed", "cancelled"}
             and all_settled
         ):
             return detail

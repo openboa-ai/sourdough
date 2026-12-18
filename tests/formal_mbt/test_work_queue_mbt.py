@@ -53,13 +53,11 @@ if TYPE_CHECKING:
 TARGET = get_target("work_queue")
 
 _QUINT_TO_DB_STATUS: dict[str, str] = {
-    "WOpen": "open",
     "WQueued": "queued",
     "WRunning": "running",
     "WWaiting": "waiting",
     "WBlocked": "blocked",
     "WDone": "done",
-    "WNoOp": "no_op",
     "WFailed": "failed",
     "WCancelled": "cancelled",
 }
@@ -205,7 +203,7 @@ class _WorkQueueHarness:
             with self.rt.db.write_tx() as tx:
                 sibs = tx.fetchall(
                     "SELECT work_id, available_at FROM work "
-                    "WHERE status = 'queued' AND work_id != ?",
+                    "WHERE status = 'queued' AND agent_id IS NOT NULL AND work_id != ?",
                     (wid,),
                 )
                 for row in sibs:
@@ -423,11 +421,16 @@ class _WorkQueueHarness:
     def assert_parity(self, st: dict[str, object]) -> None:
         assert get_company(self.rt).status == str(st["companyStatus"])
         exp_status = as_str_map(st["workStatus"])
+        exp_owner = as_str_map(st["owner"])
         for w_key, wid in self.work_ids.items():
             row = self.rt.db.fetchone("SELECT * FROM work WHERE work_id = ?", (wid,))
             assert row is not None
             actual = row_to_work(dict(row))
             assert actual.status == _QUINT_TO_DB_STATUS[exp_status[w_key]]
+            expected_agent_id = (
+                None if exp_owner[w_key] == "none" else self.agents[exp_owner[w_key]].agent_id
+            )
+            assert actual.agent_id == expected_agent_id
         sig_rows = self.rt.db.fetchall("SELECT external_event_id FROM external_signals")
         db_sigs = {str(r["external_event_id"]) for r in sig_rows}
         assert db_sigs == as_str_set(st["seenExternalEventIds"])

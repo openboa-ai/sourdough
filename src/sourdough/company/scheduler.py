@@ -247,6 +247,7 @@ def _select_dispatchable_from_db(
             SELECT w.* FROM work w
             JOIN agents a ON a.agent_id = w.agent_id AND a.status = 'active'
             WHERE w.status = 'queued'
+              AND w.agent_id IS NOT NULL
               AND w.available_at <= ?
               AND NOT EXISTS (
                 SELECT 1 FROM work r
@@ -300,8 +301,7 @@ def _claim_next_work_for_run(
             for r in tx.fetchall("SELECT * FROM work WHERE status = 'running' LIMIT 200")
         ]
         done_ids = frozenset(
-            str(r["work_id"])
-            for r in tx.fetchall("SELECT work_id FROM work WHERE status IN ('done', 'no_op')")
+            str(r["work_id"]) for r in tx.fetchall("SELECT work_id FROM work WHERE status = 'done'")
         )
         agents = {
             str(r["agent_id"]): row_to_agent(dict(r))
@@ -330,7 +330,7 @@ def _claim_next_work_for_run(
         tx.execute(
             """
             UPDATE work SET status = 'running', lease_until = ?, updated_at = ?
-            WHERE work_id = ? AND status = 'queued'
+            WHERE work_id = ? AND status = 'queued' AND agent_id IS NOT NULL
             """,
             (lease_until, now_iso, picked.work_id),
         )

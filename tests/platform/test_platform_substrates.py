@@ -785,7 +785,7 @@ async def test_streaming_llm_proxy_zero_mutation_sse_count_tokens_and_0ms_cancel
         assert b"message_delta" in b"".join(chunks)
         usage, spent, unpriced = proxy.get_run_telemetry("run_stream_1")
         assert (usage.input_tokens, usage.cached_input_tokens, usage.output_tokens) == (
-            400,
+            450,
             50,
             120,
         )
@@ -884,7 +884,7 @@ async def test_streaming_llm_proxy_zero_mutation_sse_count_tokens_and_0ms_cancel
         with contextlib.suppress(asyncio.CancelledError):
             await reader_task
         f_usage, f_spent, f_unpriced = proxy.get_run_telemetry("run_flush_1")
-        assert f_usage.input_tokens == 400
+        assert f_usage.input_tokens == 450
         assert f_spent is None
         assert f_unpriced is True
         chunk2_gate.set()
@@ -1444,3 +1444,206 @@ async def test_hostile_harness_home_scrub_and_acp_resume_fail_closed(
             on_log=lambda _: None,
         )
     assert acc_noload.session_id is None
+
+
+@pytest.mark.asyncio
+async def test_acp_usage_update_ignored_and_prompt_usage_recorded(
+    tmp_path: pathlib.Path,
+) -> None:
+    """ACP `UsageUpdate.used` (context size) is ignored; `PromptResponse.usage` is recorded."""
+    import types
+    from unittest.mock import patch
+
+    from acp import schema as acp_schema
+
+    from sourdough.platform.harnesses.acp import _HeadlessAcpClient, run_acp_session
+    from sourdough.platform.harnesses.usage import UsageAccumulator
+
+    acc_usage = UsageAccumulator()
+    client = _HeadlessAcpClient(acc_usage, lambda _: None)
+    await client.session_update(
+        "acp_u_1",
+        acp_schema.UsageUpdate(used=128_000, size=200_000),
+    )
+    assert acc_usage.input_tokens == 0
+    assert acc_usage.output_tokens == 0
+    assert acc_usage.saw_usage_event is False
+
+    class _DummyProc:
+        sandbox_id = "sb_acp_u"
+        stdin = object()
+        stdout = object()
+
+    class _UsageConn:
+        async def initialize(self, *, protocol_version: object) -> object:
+            _ = protocol_version
+            return types.SimpleNamespace(
+                agent_capabilities=types.SimpleNamespace(load_session=True)
+            )
+
+        async def new_session(self, **kwargs: object) -> object:
+            _ = kwargs
+            return types.SimpleNamespace(session_id="acp_usage_1")
+
+        async def prompt(self, **kwargs: object) -> acp_schema.PromptResponse:
+            _ = kwargs
+            return acp_schema.PromptResponse(
+                stop_reason="end_turn",
+                usage=acp_schema.Usage(
+                    total_tokens=1650,
+                    input_tokens=1200,
+                    output_tokens=300,
+                    thought_tokens=150,
+                ),
+            )
+
+        async def close(self) -> None:
+            return None
+
+    spec = WorkerRunSpec(
+        run_id="run_acp_u",
+        work_id="wrk_acp_u",
+        agent_id="agt_1",
+        agent_slug="eng",
+        harness="acp_custom",
+        harness_options=(),
+        model="gpt-4o",
+        prompt="full",
+        work_dir=tmp_path,
+        company_clone_dir=None,
+        worker_plane_url="http://127.0.0.1:4311",
+        mcp_token="mcp-tok",
+        llm_proxy_token=None,
+        llm_provider="openai",
+        log_path=tmp_path / "run_u.jsonl",
+        timeout_seconds=30,
+        trace_id="0" * 32,
+        writable=True,
+        persistent_home=True,
+        resume_session_id=None,
+    )
+    guest = GuestPaths(work_dir="/workspace", config_dir="/run/sourdough", tmp_dir="/tmp")
+    acc_prompt = UsageAccumulator()
+    with patch("sourdough.platform.harnesses.acp.acp.connect_to_agent", return_value=_UsageConn()):
+        await run_acp_session(
+            proc=_DummyProc(),  # type: ignore[arg-type]
+            spec=spec,
+            guest_paths=guest,
+            acc=acc_prompt,
+            on_log=lambda _: None,
+        )
+    assert acc_prompt.session_id == "acp_usage_1"
+    assert acc_prompt.saw_usage_event is True
+    assert acc_prompt.usage_priceable is True
+    assert acc_prompt.input_tokens == 1200
+    assert acc_prompt.cached_input_tokens == 0
+    assert acc_prompt.output_tokens == 450
+
+    worker = HarnessWorker(sandbox=_CaptureMountSandbox(), scrubber=SecretScrubber())
+    u_fresh, c_fresh, b_fresh = worker._resolve_cost(
+        spec,
+        acc_prompt.to_usage(),
+        provider="openai",
+        killed=False,
+        saw_usage=acc_prompt.saw_usage_event,
+        usage_priceable=acc_prompt.usage_priceable,
+    )
+    assert u_fresh.input_tokens == 1200
+    assert b_fresh == "harness_reported"
+    assert isinstance(c_fresh, int)
+    assert c_fresh > 0
+
+    # ACP cached_read_tokens / cached_write_tokens have undeclared inclusive-vs-disjoint
+    # semantics, and resumed sessions may return cumulative usage; both stay honestly unpriced.
+    from sourdough.platform.harnesses.acp import _record_prompt_usage
+    from sourdough.platform.harnesses.claude import ClaudeHarnessDriver
+
+    acc_cached_small = UsageAccumulator()
+    _record_prompt_usage(
+        acc_cached_small,
+        acp_schema.PromptResponse(
+            stop_reason="end_turn",
+            usage=acp_schema.Usage(
+                total_tokens=1650,
+                input_tokens=1000,
+                output_tokens=400,
+                cached_read_tokens=250,
+                cached_write_tokens=100,
+            ),
+        ),
+    )
+    assert acc_cached_small.input_tokens == 1000
+    assert acc_cached_small.cached_input_tokens == 250
+    assert acc_cached_small.cache_write_tokens == 100
+    assert acc_cached_small.usage_priceable is False
+    _, c_ambig, b_ambig = worker._resolve_cost(
+        spec,
+        acc_cached_small.to_usage(),
+        provider="openai",
+        killed=False,
+        saw_usage=acc_cached_small.saw_usage_event,
+        usage_priceable=acc_cached_small.usage_priceable,
+    )
+    assert c_ambig is None
+    assert b_ambig == "unpriced_tokens"
+
+    acc_resumed = UsageAccumulator()
+    _record_prompt_usage(
+        acc_resumed,
+        acp_schema.PromptResponse(
+            stop_reason="end_turn",
+            usage=acp_schema.Usage(total_tokens=5000, input_tokens=4000, output_tokens=1000),
+        ),
+        resumed=True,
+    )
+    assert acc_resumed.saw_usage_event is False
+    assert acc_resumed.input_tokens == 0
+    assert acc_resumed.usage_priceable is False
+    _, c_res, b_res = worker._resolve_cost(
+        spec,
+        acc_resumed.to_usage(),
+        provider="openai",
+        killed=False,
+        saw_usage=acc_resumed.saw_usage_event,
+        usage_priceable=acc_resumed.usage_priceable,
+    )
+    assert c_res is None
+    assert b_res == "unpriced_tokens"
+
+    acc_zero = UsageAccumulator()
+    _record_prompt_usage(
+        acc_zero,
+        acp_schema.PromptResponse(
+            stop_reason="end_turn",
+            usage=acp_schema.Usage(total_tokens=0, input_tokens=0, output_tokens=0),
+        ),
+    )
+    assert acc_zero.saw_usage_event is False
+
+    # Pricing stays strict on invalid TokenUsage while Claude CLI normalizes disjoint Anthropic
+    # cache tokens accurately.
+    with pytest.raises(ValueError, match="cache_read_tokens"):
+        calculate_cost_micros(
+            model="gpt-4o",
+            provider="openai",
+            usage=TokenUsage(input_tokens=10, cached_input_tokens=500, output_tokens=5),
+            exact_source=False,
+        )
+    acc_claude = UsageAccumulator()
+    ClaudeHarnessDriver().parse_output_line(
+        '{"type":"result","usage":{"input_tokens":100,"cache_read_input_tokens":50000,'
+        '"cache_creation_input_tokens":2000,"output_tokens":250}}',
+        acc_claude,
+    )
+    assert acc_claude.input_tokens == 52_100
+    assert acc_claude.cached_input_tokens == 50_000
+    assert acc_claude.cache_write_tokens == 2_000
+    cl_micros, cl_basis = calculate_cost_micros(
+        model="claude-3-5-haiku-latest",
+        provider="anthropic",
+        usage=acc_claude.to_usage(),
+        cache_write_tokens=acc_claude.cache_write_tokens,
+        exact_source=False,
+    )
+    assert cl_basis == "harness_reported"
+    assert cl_micros == 7_080

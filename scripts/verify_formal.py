@@ -66,7 +66,6 @@ QUINT_TARGETS: Final[tuple[QuintTarget, ...]] = (
             "reachedDependencyFailureImmediateWake",
             "reachedCascadingCancel",
             "reachedCrashLeaseRecovery",
-            "reachedSilentNoOpTerminal",
             "reachedSignalDuplicateDropped",
             "reachedForgedSignalRejected",
             "reachedTriggerCircuitBreaker",

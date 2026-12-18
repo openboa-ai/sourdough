@@ -32,7 +32,7 @@ flowchart TD
     subgraph CompanyOS["Sourdough Company OS (company/ · L2 Unique 0->1 Layer)"]
         Signals["Inbound Ledger: external_signals\nIdempotent Dedup · 4-Step Router · Signal-Before-Wait"]
         Triggers["Trigger Engine: triggers (cron / timer / signal)\n$0 Precheck · claim_key Dedup"]
-        WorkQueue["Unified Work Board & Partitioned Priority Queue: work\nopen / queued / running / waiting ($0) / blocked / done / no_op\npartition_key=1 · priority · available_at · lease_until"]
+        WorkQueue["Unified Work Board & Partitioned Priority Queue: work\nqueued (unclaimed/assigned) / running / waiting ($0) / blocked / done\npartition_key=1 · priority · available_at · lease_until"]
         Governance["Governance & Custody\n4 Human Stops Proposals (payload_sha256 CAS)\nFounder Taste Anchors (charter/) · 0ms Pause"]
         Outbound["Outbound Gateway: external_actions\nSSRF DNS-Pin · Zero-Secret · Integer Budgets\nRead Retry vs Write/Financial Query-First Reconcile"]
     end

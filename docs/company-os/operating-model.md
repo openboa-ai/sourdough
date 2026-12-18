@@ -16,11 +16,11 @@ Sourdough treats the **organization—not a single chat or ticket—as the unit 
 ### 2.1 Single Unified `Work` Surface (No Artificial Event-vs-Work Split)
 Founder goals, agent-created initiatives, unclaimed open board items, peer requests, `Trigger` checks, and routed external `Signals` all enter **one unified durable queue and shared Work Board (`work`)**:
 
-- **Agent Decides Outcome:** Whether an arriving stimulus deserves silence (`no_op`), a quick reply, `$0`-idle asynchronous `waiting`, or multi-day execution inside an attached `git` or `directory` workspace is judged by the `Agent`, not pre-classified into rigid OS inbox tables.
+- **Agent Decides Outcome:** Whether an arriving stimulus deserves a quick close (`done`), a reply, `$0`-idle asynchronous `waiting`, or multi-day execution inside an attached `git` or `directory` workspace is judged by the `Agent`, not pre-classified into rigid OS inbox tables.
 - **Zero-Trust Provenance (`CHECK`-Enforced):** `origin` (`founder | agent | peer | trigger | signal`) and `trust_level` (`founder | system | internal_peer | untrusted_external`) guarantee `origin = 'signal'` iff `trust_level = 'untrusted_external'`. Untrusted signal payloads are wrapped in data delimiters and never steer server policy.
-- **Nine Clean States:**
-  - Active / Suspended (`5`): **`open`** (`agent_id IS NULL`, unclaimed on shared Work Board), **`queued`** (`agent_id IS NOT NULL`), **`running`** (exactly 1 active `Run`), **`waiting`** (unified `$0`-idle sleep on external `Signal`, deadline `available_at`, and/or `depends_on`), **`blocked`** (halted on a pending `Proposal`).
-  - Terminal (`4`): **`done`**, **`no_op`** *(honest silence—audited, hidden from Briefing and active Work Board)*, **`failed`**, **`cancelled`** *(cascades cleanly to non-terminal dependent child work)*.
+- **Seven Clean States:**
+  - Active / Suspended (`4`): **`queued`** (unclaimed on shared Work Board when `agent_id IS NULL`, or assigned when `agent_id IS NOT NULL`), **`running`** (exactly 1 active `Run`), **`waiting`** (unified `$0`-idle sleep on external `Signal`, deadline `available_at`, and/or `depends_on`), **`blocked`** (halted on a pending `Proposal`).
+  - Terminal (`3`): **`done`**, **`failed`**, **`cancelled`** *(cascades cleanly to non-terminal dependent child work)*.
 
 ### 2.2 Lane-Free Partitioned Priority Queue (`domain/scheduling.py`)
 Sourdough uses four standard distributed queuing primitives directly on `work` rather than hardcoded workload lanes:
@@ -32,7 +32,7 @@ Sourdough uses four standard distributed queuing primitives directly on `work` r
 
 ### 2.3 Ownership, Freshness & Anti-Bureaucracy Peer Commons
 - **Claim Dedup & Acyclic `depends_on`:** Active `claim_key` deduplicates concurrent work via partial `UNIQUE` index. `depends_on_json` is validated acyclic at post time; if a dependency terminates as `failed` or `cancelled`, any `waiting` caller wakes **immediately** with diagnostic context instead of stalling until `wake_at`.
-- **Shared Work Board & Transactive Roster:** Any active `Agent` may post `open` work (`agent_id = NULL`) or targeted peer requests (bounded by `max_tree_cost_micros`), inspect peers' mandates via `sourdough_company_state`'s **Transactive Roster**, and atomically claim `open` work (`WHERE status = 'open' AND agent_id IS NULL`). **Zero peer-permission requests exist:** authority is 100% decided by OS policy, eliminating multi-agent permission bureaucracy.
+- **Shared Work Board & Transactive Roster:** Any active `Agent` may post unclaimed board work (`status = 'queued', agent_id = NULL`) or targeted peer requests (bounded by `max_tree_cost_micros`), inspect peers' mandates via `sourdough_company_state`'s **Transactive Roster**, and atomically claim unclaimed board work (`WHERE status = 'queued' AND agent_id IS NULL`). **Zero peer-permission requests exist:** authority is 100% decided by OS policy, eliminating multi-agent permission bureaucracy.
 - **Zero-Lost-Update Freshness (`updates_json` + `observed_update_seq`):** Mid-work founder steers or arriving signals increment `latest_update_seq`. Calling `sourdough_company_state` refreshes the active run's `observed_update_seq`; if an unseen steer arrived before clean `exit 0`, Sourdough automatically requeues `work -> queued` instead of silently closing `done`.
 
 ---
@@ -71,4 +71,4 @@ Agents organize shared and personal Markdown knowledge (`company/memory/`, `comp
 
 - **Unified `start == recover`:** On every startup, `sourdough-server` (1) reaps orphaned sandboxes and `clones/` directories, (2) settles pending approved proposals safely, (3) marks interrupted `running` `Runs` `interrupted`/`unknown_killed` and reclaims expired `work.lease_until` leases to `queued`, (4) drains leftover retired-agent work idempotently, (5) transitions interrupted `executing` `Actions` (`read -> failed`, writes `-> unknown` + Query-First reconciliation probe), and (6) resumes scheduling if `company.status = 'active'`.
 - **Natural `exit 0` & Honest Failure Semantics:** Clean `exit 0` settles `work -> done` directly without requiring a separate submit RPC; non-zero exits increment `failure_retries` (retrying up to `3` attempts before failing) and killed runs requeue cleanly without faking `done`.
-- **Calm 99%-Absence `Briefing` (`GET /api/v1/briefing`):** Strict `Presence` priority (`waiting_on_you > working > quiet`), surfacing pending `Proposals` (`payload_sha256`), active work counts, and exact integer spend—while cleanly omitting `no_op` silence from operator noise.
+- **Calm 99%-Absence `Briefing` (`GET /api/v1/briefing`):** Strict `Presence` priority (`waiting_on_you > working > quiet`), surfacing pending `Proposals` (`payload_sha256`), recent completed work, active work counts, and exact integer spend.

@@ -268,6 +268,8 @@ class HarnessWorker:
         provider: str | None,
         killed: bool,
         saw_usage: bool,
+        usage_priceable: bool = True,
+        cache_write_tokens: int = 0,
     ) -> tuple[TokenUsage, int | None, CostBasis]:
         if self._llm_proxy is not None:
             p_usage, p_micros, p_unpriced = self._llm_proxy.get_run_telemetry(spec.run_id)
@@ -277,11 +279,18 @@ class HarnessWorker:
                 return p_usage, p_micros, ("partial_proxy" if killed else "exact_proxy")
         if killed and not saw_usage:
             return TokenUsage(), None, "unknown_killed"
-        if not saw_usage and usage == TokenUsage():
+        if not usage_priceable or (not saw_usage and usage == TokenUsage()):
             return usage, None, ("unknown_killed" if killed else "unpriced_tokens")
-        cost_micros, basis = calculate_cost_micros(
-            model=spec.model, provider=provider, usage=usage, exact_source=False
-        )
+        try:
+            cost_micros, basis = calculate_cost_micros(
+                model=spec.model,
+                provider=provider,
+                usage=usage,
+                cache_write_tokens=cache_write_tokens,
+                exact_source=False,
+            )
+        except ValueError:
+            return usage, None, ("unknown_killed" if killed else "unpriced_tokens")
         return usage, cost_micros, basis
 
     def _create_stage_dir(self, spec: WorkerRunSpec) -> pathlib.Path:
@@ -368,6 +377,8 @@ class HarnessWorker:
                 provider=provider,
                 killed=killed,
                 saw_usage=acc.saw_usage_event,
+                usage_priceable=acc.usage_priceable,
+                cache_write_tokens=acc.cache_write_tokens,
             )
             span_attrs = build_genai_span_attributes(
                 trace_id=spec.trace_id,

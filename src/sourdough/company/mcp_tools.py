@@ -231,7 +231,9 @@ def _company_state_snapshot(
         cur_work_rec = row_to_work(dict(w_row)) if w_row is not None else None
         out["current_work"] = asdict(cur_work_rec) if cur_work_rec is not None else None
     if "open_board" in want:
-        out["open_board"] = [asdict(w) for w in list_work(rt, status="open", limit=50)]
+        out["open_board"] = [
+            asdict(w) for w in list_work(rt, status="queued", unclaimed_only=True, limit=50)
+        ]
     if "transactive_roster" in want:
         out["transactive_roster"] = list(list_active_agents_roster(rt))
     if "recent_signals" in want:

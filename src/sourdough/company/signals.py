@@ -234,7 +234,7 @@ def _route_signal_tx(
             actor_id="signal_ingress",
             tx=tx,
         )
-        return created.work_id, True
+        return created.work_id, created.agent_id is not None
     return None, False
 
 
