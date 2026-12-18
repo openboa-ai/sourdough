@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 
 import pytest
-from hypothesis import given, settings
+from hypothesis import settings
 from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, RuleBasedStateMachine, invariant, rule
 
@@ -20,7 +20,6 @@ from sourdough.domain.ids import (
     new_trace_id,
 )
 from sourdough.domain.policy import (
-    check_agent_memory_access,
     check_origin_trust_invariant,
     check_writable_paths,
     classify_changeset_tier,
@@ -31,23 +30,20 @@ from sourdough.domain.policy import (
     is_connector_allowed_for_agent,
     is_protected_path,
     normalize_repo_path,
-    paths_overlap,
+    resolve_run_capabilities,
     sanitize_tool_description,
+    validate_capability_overrides,
     validate_harness_slug,
     validate_slug,
 )
 from sourdough.domain.scheduling import (
     can_dispatch_work,
-    check_commons_quota,
-    compute_audit_daily_cap_micros,
-    effective_priority,
     has_dependency_cycle,
     select_next_dispatchable,
 )
 from sourdough.domain.types import (
     CompanyPolicy,
     OperationRule,
-    RateLimitPolicy,
     WorkPriority,
     WorkRecord,
     WorkStatus,
@@ -82,7 +78,6 @@ def _make_work(
         available_at=available_at,
         lease_until=None,
         claim_key=None,
-        owned_paths=(),
         depends_on=depends_on,
         wait_connector_id=None,
         wait_correlation_key=None,
@@ -152,17 +147,42 @@ def test_policy_invariants_and_mcp_security() -> None:
     )
     assert is_protected_path("company", "COMPANY.md", policy)
     assert is_protected_path("company", ".Sourdough/checks.json", policy)
-    assert is_protected_path("company", "skills/learning/SKILL.md", policy)
-    assert not check_agent_memory_access("alice", "company", "memory/agents/bob/notes.md")
-    assert check_agent_memory_access("alice", "company", "memory/agents/alice/notes.md")
+    assert is_protected_path("company", "memory/company/founder-decisions.md", policy)
+    assert not is_protected_path("company", "skills/learning/SKILL.md", policy)
+    # Empty writable_paths stays fail-closed deny-all; explicit `*:**` opts into all workspaces
+    assert check_writable_paths("company", ["memory/agents/bob/notes.md", "docs/a.md"], ()) == (
+        "memory/agents/bob/notes.md",
+        "docs/a.md",
+    )
+    assert (
+        check_writable_paths("company", ["memory/agents/bob/notes.md", "docs/a.md"], ("*:**",))
+        == ()
+    )
+    assert check_writable_paths("repo", ["src/app.py"], ("*:**",)) == ()
     assert check_writable_paths(
-        "alice",
         "company",
-        ["memory/agents/alice/notes.md", "memory/agents/bob/notes.md"],
-        [],
-    ) == ("memory/agents/bob/notes.md",)
-    assert paths_overlap(["engine:src/**"], ["engine:src/core/app.py"])
-    assert not paths_overlap(["engine:src/a/**"], ["engine:src/b/**"])
+        ["docs/a.md", "src/secret.py"],
+        ("company:docs/**",),
+    ) == ("src/secret.py",)
+    # Composable RunCapabilities strictly narrow presets and never elevate
+    exec_narrow = resolve_run_capabilities(
+        "execute",
+        agent_allowed_connectors=("github", "slack"),
+        overrides={"can_push_main": False, "allowed_connectors": ["github", "stripe"]},
+    )
+    assert not exec_narrow.can_push_main
+    assert exec_narrow.can_write_external
+    assert exec_narrow.allowed_connectors == ("github",)
+    audit_caps = resolve_run_capabilities(
+        "audit",
+        agent_allowed_connectors=("github",),
+        overrides={"can_push_main": True, "can_write_external": True},
+    )
+    assert not audit_caps.can_push_main
+    assert not audit_caps.can_write_external
+    assert audit_caps.can_record_verdict
+    with pytest.raises(ValidationError):
+        validate_capability_overrides({"can_record_verdict": True})
     assert (
         classify_changeset_tier(
             "engine", ["src/risk/limits.py"], policy, has_distinct_peer=True, audit_rounds=0
@@ -222,86 +242,33 @@ def test_policy_invariants_and_mcp_security() -> None:
     assert compute_presence(company_status="active", pending_proposals=0, running_work=0) == "quiet"
 
 
-@given(
-    daily=st.integers(min_value=0, max_value=10_000_000_000),
-    bps=st.integers(min_value=0, max_value=10_000),
-)
-def test_audit_daily_cap_monotonic_and_exact_int(daily: int, bps: int) -> None:
-    cap = compute_audit_daily_cap_micros(daily, bps)
-    assert isinstance(cap, int)
-    assert 0 <= cap <= daily
-
-
-@given(
-    max_calls=st.integers(min_value=1, max_value=50),
-    p1_res=st.integers(min_value=0, max_value=20),
-    per_agent=st.integers(min_value=1, max_value=50),
-    conn_used=st.integers(min_value=0, max_value=60),
-    agent_used=st.integers(min_value=0, max_value=60),
-    priority=st.sampled_from((1, 2, 3)),
-)
-def test_commons_quota_properties(
-    max_calls: int,
-    p1_res: int,
-    per_agent: int,
-    conn_used: int,
-    agent_used: int,
-    priority: WorkPriority,
-) -> None:
-    p1_bounded = min(p1_res, max_calls)
-    pol = RateLimitPolicy(
-        window_seconds=3600,
-        max_calls=max_calls,
-        per_agent_max_calls=per_agent,
-        p1_reserved_calls=p1_bounded,
-    )
-    ok, _ = check_commons_quota(
-        connector_calls=conn_used,
-        agent_calls=agent_used,
-        priority=priority,
-        policy=pol,
-    )
-    if ok:
-        assert conn_used < max_calls
-        assert agent_used < per_agent
-        if priority != 1:
-            assert conn_used < max_calls - p1_bounded
-
-
-def test_scheduling_aging_p1_reserve_and_cycles() -> None:
+def test_scheduling_priority_concurrency_and_cycles() -> None:
     now = dt.datetime(2026, 1, 1, 1, 0, 0, tzinfo=dt.UTC)
-    w_p3_old = _make_work("wrk_3", priority=3, partition_key="p3")
-    assert effective_priority(w_p3_old, now=now, aging_seconds=1800) == 2
-
     running = [_make_work("wrk_r1", status="running", partition_key="p1", priority=2)]
     w_p2 = _make_work("wrk_2", priority=2, partition_key="p2")
     w_p1 = _make_work("wrk_1", priority=1, partition_key="p4")
-    # max=2, p1_reserved=1 => non-P1 cap is 1 (already full); P1 gets the reserved slot!
-    assert (
-        select_next_dispatchable(
-            [w_p2],
-            running_works=running,
-            agent_caps={"agt_1": 2},
-            max_concurrent_total=2,
-            p1_reserved_slots=1,
-            aging_seconds=1800,
-            completed_ids=frozenset(),
-            now=now,
-        )
-        is None
-    )
+    # Priority 1 beats Priority 2 when both eligible; total cap blocks when full
     picked = select_next_dispatchable(
         [w_p2, w_p1],
         running_works=running,
         agent_caps={"agt_1": 2},
         max_concurrent_total=2,
-        p1_reserved_slots=1,
-        aging_seconds=1800,
         completed_ids=frozenset(),
         now=now,
     )
     assert picked is not None
     assert picked.work_id == "wrk_1"
+    assert (
+        select_next_dispatchable(
+            [w_p2],
+            running_works=running,
+            agent_caps={"agt_1": 2},
+            max_concurrent_total=1,
+            completed_ids=frozenset(),
+            now=now,
+        )
+        is None
+    )
     assert has_dependency_cycle("w1", ("w2",), {"w2": ("w3",), "w3": ("w1",)})
     assert not has_dependency_cycle("w1", ("w2",), {"w2": ("w3",)})
 
@@ -317,7 +284,6 @@ class QueueSchedulerMachine(RuleBasedStateMachine):
         self._seq = 0
         self._now = dt.datetime(2026, 1, 1, 0, 0, 0, tzinfo=dt.UTC)
         self._max_total = 3
-        self._p1_reserved = 1
         self._agent_cap = 2
 
     @rule(
@@ -342,8 +308,6 @@ class QueueSchedulerMachine(RuleBasedStateMachine):
             running_works=running,
             agent_caps={"agt_a": self._agent_cap, "agt_b": self._agent_cap},
             max_concurrent_total=self._max_total,
-            p1_reserved_slots=self._p1_reserved,
-            aging_seconds=1800,
             completed_ids=completed,
             now=self._now,
         )
@@ -352,7 +316,6 @@ class QueueSchedulerMachine(RuleBasedStateMachine):
                 picked,
                 running_works=running,
                 max_concurrent_total=self._max_total,
-                p1_reserved_slots=self._p1_reserved,
                 agent_max_concurrent=self._agent_cap,
                 completed_ids=completed,
                 now=self._now,

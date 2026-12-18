@@ -124,7 +124,7 @@ class CreateWorkRequest(StrictModel):
     priority: WorkPriority = 2
     available_at: str | None = None
     claim_key: str | None = None
-    owned_paths: list[str] = Field(default_factory=list)
+    capabilities: dict[str, object] | None = None
     depends_on: list[str] = Field(default_factory=list)
     max_tree_cost_micros: int | None = None
 

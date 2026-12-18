@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import uuid
-from dataclasses import asdict
-from typing import TYPE_CHECKING, cast
+from dataclasses import asdict, replace
+from typing import TYPE_CHECKING, Final, cast
 
 from sourdough.company.outbound import discover_visible_mcp_tools, execute_external_call
 from sourdough.company.runtime import (
@@ -35,6 +35,7 @@ from sourdough.domain.policy import (
     canonical_json_sha256,
     classify_external_operation,
     match_external_operation_rule,
+    narrow_child_capability_overrides,
 )
 
 if TYPE_CHECKING:
@@ -45,9 +46,21 @@ if TYPE_CHECKING:
         FindingOutcome,
         FindingSeverity,
         TriggerKind,
-        WorkMode,
         WorkPriority,
     )
+
+_COMPANY_STATE_SECTIONS: Final[frozenset[str]] = frozenset(
+    {
+        "current_work",
+        "open_board",
+        "transactive_roster",
+        "open_findings",
+        "recent_signals",
+        "unknown_actions",
+        "work_external_actions",
+    }
+)
+MAX_LEDGER_RESPONSE_SUMMARY_CHARS: Final[int] = 4_000
 
 
 def _company_tool_specs() -> tuple[dict[str, object], ...]:
@@ -57,7 +70,6 @@ def _company_tool_specs() -> tuple[dict[str, object], ...]:
             "description": (
                 "Sleep at $0 idle until wake_at deadline, external Signal, or work dependencies."
             ),
-            "modes": ("execute",),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -73,7 +85,6 @@ def _company_tool_specs() -> tuple[dict[str, object], ...]:
         {
             "name": "sourdough_work",
             "description": "Post open/peer Work or atomically claim an open board Work item.",
-            "modes": ("execute",),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -85,8 +96,8 @@ def _company_tool_specs() -> tuple[dict[str, object], ...]:
                     "workspace_slug": {"type": "string"},
                     "partition_key": {"type": "string"},
                     "priority": {"type": "integer", "enum": [1, 2, 3]},
-                    "owned_paths": {"type": "array", "items": {"type": "string"}},
                     "depends_on": {"type": "array", "items": {"type": "string"}},
+                    "capabilities": {"type": "object"},
                 },
                 "required": ["action"],
             },
@@ -94,7 +105,6 @@ def _company_tool_specs() -> tuple[dict[str, object], ...]:
         {
             "name": "sourdough_external_call",
             "description": "Execute a server-mediated outbound external connector call.",
-            "modes": ("execute", "audit", "isolated_research"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -111,7 +121,6 @@ def _company_tool_specs() -> tuple[dict[str, object], ...]:
         {
             "name": "sourdough_record_finding",
             "description": "Record a verbatim-evidence Finding or clean-room audit verdict.",
-            "modes": ("execute", "audit", "isolated_research"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -130,7 +139,6 @@ def _company_tool_specs() -> tuple[dict[str, object], ...]:
         {
             "name": "sourdough_request_decision",
             "description": "Escalate an unresolvable deadlock Proposal to the founder.",
-            "modes": ("execute",),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -145,7 +153,6 @@ def _company_tool_specs() -> tuple[dict[str, object], ...]:
         {
             "name": "sourdough_trigger",
             "description": "Register a $0-idle cron, timer, or signal Trigger.",
-            "modes": ("execute",),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -162,12 +169,15 @@ def _company_tool_specs() -> tuple[dict[str, object], ...]:
             "name": "sourdough_company_state",
             "description": (
                 "Read-only snapshot of current Work updates, board, roster, findings, signals, "
-                "and paginated external_actions ledger."
+                "and lossless scrubbed external_actions ledger (filterable via `sections`)."
             ),
-            "modes": ("execute", "audit", "isolated_research"),
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "sections": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": sorted(_COMPANY_STATE_SECTIONS)},
+                    },
                     "external_actions_offset": {"type": "integer", "minimum": 0},
                     "external_actions_limit": {"type": "integer", "minimum": 1, "maximum": 100},
                 },
@@ -176,11 +186,106 @@ def _company_tool_specs() -> tuple[dict[str, object], ...]:
     )
 
 
-def _allowed_tool_names_for_mode(mode: WorkMode) -> set[str]:
+def _allowed_tool_names(ctx: ActiveRunContext) -> set[str]:
+    allowed = {"sourdough_company_state", "sourdough_record_finding"}
+    if ctx.capabilities.can_read_external or ctx.capabilities.can_write_external:
+        allowed.add("sourdough_external_call")
+    if ctx.capabilities.can_post_work:
+        allowed.add("sourdough_work")
+    if ctx.capabilities.can_manage_triggers:
+        allowed.add("sourdough_trigger")
+    if ctx.mode == "execute":
+        allowed.update({"sourdough_wait", "sourdough_request_decision"})
+    return allowed
+
+
+def _fence_untrusted_external_data(rt: CompanyRuntime, raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    cleaned = rt.scrubber.scrub_text(raw)
+    if len(cleaned) > MAX_LEDGER_RESPONSE_SUMMARY_CHARS:
+        cleaned = f"{cleaned[:MAX_LEDGER_RESPONSE_SUMMARY_CHARS]}\n... [truncated]"
+    cleaned = cleaned.replace("<<<END_UNTRUSTED_EXTERNAL_DATA>>>", "[/END_UNTRUSTED_EXTERNAL_DATA]")
+    return f"<<<UNTRUSTED_EXTERNAL_DATA>>>\n{cleaned}\n<<<END_UNTRUSTED_EXTERNAL_DATA>>>"
+
+
+def _query_work_external_actions(
+    rt: CompanyRuntime,
+    *,
+    ledger_work_id: str,
+    offset: int,
+    limit: int,
+) -> dict[str, object]:
+    safe_offset, safe_limit = max(0, offset), max(1, min(limit, 100))
+    cnt_row = rt.db.fetchone(
+        "SELECT COUNT(*) AS cnt FROM external_actions WHERE work_id = ?", (ledger_work_id,)
+    )
+    total_actions = int(cnt_row["cnt"]) if cnt_row is not None else 0
+    ea_rows = rt.db.fetchall(
+        "SELECT ea.external_action_id, c.slug AS connector_slug, ea.method, ea.path, "
+        "ea.action_risk, ea.status, ea.request_json, ea.response_status, "
+        "ea.response_summary_json, ea.created_at FROM external_actions ea "
+        "JOIN connectors c ON c.connector_id = ea.connector_id WHERE ea.work_id = ? "
+        "ORDER BY ea.created_at ASC, ea.rowid ASC LIMIT ? OFFSET ?",
+        (ledger_work_id, safe_limit, safe_offset),
+    )
+    items: list[dict[str, object]] = [
+        {
+            "external_action_id": str(r["external_action_id"]),
+            "connector_slug": str(r["connector_slug"]),
+            "method": str(r["method"]),
+            "path": str(r["path"]),
+            "action_risk": str(r["action_risk"]),
+            "status": str(r["status"]),
+            "created_at": str(r["created_at"]),
+            "request_json": rt.scrubber.scrub_text(str(r["request_json"] or "{}")),
+            "response_status": (
+                int(r["response_status"]) if r["response_status"] is not None else None
+            ),
+            "untrusted_response_summary": _fence_untrusted_external_data(
+                rt,
+                str(r["response_summary_json"]) if r["response_summary_json"] is not None else None,
+            ),
+        }
+        for r in ea_rows
+    ]
     return {
-        str(spec["name"])
-        for spec in _company_tool_specs()
-        if mode in cast("tuple[str, ...]", spec["modes"])
+        "work_id": ledger_work_id,
+        "total": total_actions,
+        "offset": safe_offset,
+        "limit": safe_limit,
+        "truncated": (safe_offset + len(items)) < total_actions,
+        "items": items,
+    }
+
+
+def _serialize_parent_work_for_audit(
+    rt: CompanyRuntime, parent_work_id: str
+) -> dict[str, object] | None:
+    p_row = rt.db.fetchone("SELECT * FROM work WHERE work_id = ?", (parent_work_id,))
+    if p_row is None:
+        return None
+    parent = row_to_work(dict(p_row))
+    return {
+        "work_id": parent.work_id,
+        "title": rt.scrubber.scrub_text(parent.title),
+        "instructions": rt.scrubber.scrub_text(parent.instructions),
+        "latest_update_seq": parent.latest_update_seq,
+        "updates": [
+            {
+                "seq": u.seq,
+                "occurred_at": u.occurred_at,
+                "actor_type": u.actor_type,
+                "actor_id": u.actor_id,
+                "kind": u.kind,
+                "note": (
+                    _fence_untrusted_external_data(rt, u.note)
+                    if u.kind == "external_signal"
+                    else rt.scrubber.scrub_text(u.note)
+                ),
+            }
+            for u in parent.updates
+        ],
     }
 
 
@@ -188,72 +293,69 @@ def _company_state_snapshot(
     rt: CompanyRuntime,
     ctx: ActiveRunContext,
     *,
+    sections: frozenset[str] | None = None,
     external_actions_offset: int = 0,
     external_actions_limit: int = 50,
 ) -> dict[str, object]:
+    want = sections if sections is not None else _COMPANY_STATE_SECTIONS
     company = get_company_required(rt)
-    w_row = rt.db.fetchone("SELECT * FROM work WHERE work_id = ?", (ctx.work_id,))
-    cur_work_rec = row_to_work(dict(w_row)) if w_row is not None else None
-    cur_work = asdict(cur_work_rec) if cur_work_rec is not None else None
-    open_board = [asdict(w) for w in list_work(rt, status="open", limit=50)]
-    open_findings = [
-        asdict(row_to_finding(dict(r)))
-        for r in rt.db.fetchall(
-            "SELECT * FROM findings WHERE status = 'open' ORDER BY created_at DESC LIMIT 30"
+    out: dict[str, object] = {"company_status": company.status}
+    cur_work_rec = None
+    if "current_work" in want or "work_external_actions" in want:
+        w_row = rt.db.fetchone("SELECT * FROM work WHERE work_id = ?", (ctx.work_id,))
+        cur_work_rec = row_to_work(dict(w_row)) if w_row is not None else None
+    if "current_work" in want:
+        cur_dict = asdict(cur_work_rec) if cur_work_rec is not None else None
+        if (
+            cur_dict is not None
+            and cur_work_rec is not None
+            and ctx.capabilities.can_record_verdict
+            and cur_work_rec.parent_work_id
+        ):
+            cur_dict["parent_work"] = _serialize_parent_work_for_audit(
+                rt, cur_work_rec.parent_work_id
+            )
+        out["current_work"] = cur_dict
+    if "open_board" in want:
+        out["open_board"] = [asdict(w) for w in list_work(rt, status="open", limit=50)]
+    if "transactive_roster" in want:
+        out["transactive_roster"] = list(list_active_agents_roster(rt))
+    if "open_findings" in want:
+        out["open_findings"] = [
+            asdict(row_to_finding(dict(r)))
+            for r in rt.db.fetchall(
+                "SELECT * FROM findings WHERE status = 'open' ORDER BY created_at DESC LIMIT 30"
+            )
+        ]
+    if "recent_signals" in want:
+        out["recent_signals"] = [
+            asdict(row_to_external_signal(dict(r)))
+            for r in rt.db.fetchall(
+                "SELECT * FROM external_signals ORDER BY received_at DESC LIMIT 20"
+            )
+        ]
+    if "unknown_actions" in want:
+        out["unknown_actions"] = [
+            asdict(row_to_external_action(dict(r)))
+            for r in rt.db.fetchall(
+                "SELECT * FROM external_actions WHERE status = 'unknown' LIMIT 20"
+            )
+        ]
+    if "work_external_actions" in want:
+        ledger_wid = (
+            cur_work_rec.parent_work_id
+            if cur_work_rec is not None
+            and ctx.capabilities.can_record_verdict
+            and cur_work_rec.parent_work_id
+            else ctx.work_id
         )
-    ]
-    recent_signals = [
-        asdict(row_to_external_signal(dict(r)))
-        for r in rt.db.fetchall("SELECT * FROM external_signals ORDER BY received_at DESC LIMIT 20")
-    ]
-    unknown_actions = [
-        asdict(row_to_external_action(dict(r)))
-        for r in rt.db.fetchall("SELECT * FROM external_actions WHERE status = 'unknown' LIMIT 20")
-    ]
-    ledger_work_id = (
-        cur_work_rec.parent_work_id
-        if cur_work_rec is not None and ctx.mode == "audit" and cur_work_rec.parent_work_id
-        else ctx.work_id
-    )
-    safe_offset, safe_limit = (
-        max(0, external_actions_offset),
-        max(1, min(external_actions_limit, 100)),
-    )
-    cnt_row = rt.db.fetchone(
-        "SELECT COUNT(*) AS cnt FROM external_actions WHERE work_id = ?", (ledger_work_id,)
-    )
-    total_actions = int(cnt_row["cnt"]) if cnt_row is not None else 0
-    ea_rows = rt.db.fetchall(
-        "SELECT ea.external_action_id, c.slug AS connector_slug, ea.method, ea.path, "
-        "ea.action_risk, ea.status, ea.request_json, ea.created_at FROM external_actions ea "
-        "JOIN connectors c ON c.connector_id = ea.connector_id WHERE ea.work_id = ? "
-        "ORDER BY ea.created_at ASC, ea.rowid ASC LIMIT ? OFFSET ?",
-        (ledger_work_id, safe_limit, safe_offset),
-    )
-    ledger_items = [
-        {
-            **{k: str(v) for k, v in dict(r).items() if k != "request_json"},
-            "request_json": rt.scrubber.scrub_text(str(r["request_json"] or "{}")),
-        }
-        for r in ea_rows
-    ]
-    return {
-        "company_status": company.status,
-        "current_work": cur_work,
-        "open_board": open_board,
-        "transactive_roster": list(list_active_agents_roster(rt)),
-        "open_findings": open_findings,
-        "recent_signals": recent_signals,
-        "unknown_actions": unknown_actions,
-        "work_external_actions": {
-            "work_id": ledger_work_id,
-            "total": total_actions,
-            "offset": safe_offset,
-            "limit": safe_limit,
-            "truncated": (safe_offset + len(ledger_items)) < total_actions,
-            "items": ledger_items,
-        },
-    }
+        out["work_external_actions"] = _query_work_external_actions(
+            rt,
+            ledger_work_id=ledger_wid,
+            offset=external_actions_offset,
+            limit=external_actions_limit,
+        )
+    return out
 
 
 def _parse_optional_amount_micros(raw_amt: object) -> int | None:
@@ -332,6 +434,7 @@ async def _handle_ext_tool(
         amount_micros=amt,
         is_mcp_tool=True,
         mcp_arguments=ext_args,
+        capabilities=ctx.capabilities,
     )
     return asdict(act)
 
@@ -371,6 +474,7 @@ async def _handle_external_call_tool(
         path=str(args.get("path", "/")),
         body=args.get("body"),
         amount_micros=amt,
+        capabilities=ctx.capabilities,
     )
     return asdict(action)
 
@@ -393,14 +497,46 @@ async def _handle_decision_tool(
     return asdict(prop)
 
 
+def _load_parent_work_overrides(
+    rt: CompanyRuntime, ctx: ActiveRunContext
+) -> tuple[str, tuple[tuple[str, object], ...]]:
+    row = rt.db.fetchone("SELECT * FROM work WHERE work_id = ?", (ctx.work_id,))
+    if row is None:
+        return "untrusted_external", ()
+    parent = row_to_work(dict(row))
+    return parent.trust_level, parent.capabilities
+
+
 def _handle_trigger_tool(
     rt: CompanyRuntime, ctx: ActiveRunContext, args: Mapping[str, object]
 ) -> dict[str, object]:
     kind_str = str(args.get("kind", ""))
     if kind_str not in {"cron", "timer", "signal"}:
         raise ValidationError("invalid_trigger_kind", f"Invalid trigger kind: {kind_str!r}")
+    parent_trust, parent_overrides = _load_parent_work_overrides(rt, ctx)
+    if parent_trust == "untrusted_external":
+        raise ForbiddenError(
+            "untrusted_trigger_creation_forbidden",
+            "Untrusted external signal runs cannot register recurring triggers.",
+        )
     sig_filter = args.get("signal_filter")
-    tpl = args.get("work_template")
+    raw_tpl = args.get("work_template")
+    if raw_tpl is not None and not isinstance(raw_tpl, dict):
+        raise ValidationError("invalid_work_template", "work_template must be an object.")
+    merged_tpl: dict[str, object] = dict(raw_tpl) if isinstance(raw_tpl, dict) else {}
+    raw_tpl_caps = merged_tpl.get("capabilities")
+    if raw_tpl_caps is not None and not isinstance(raw_tpl_caps, dict):
+        raise ValidationError(
+            "invalid_work_template", "work_template.capabilities must be an object."
+        )
+    child_caps = narrow_child_capability_overrides(
+        ctx.capabilities,
+        parent_work_overrides=parent_overrides,
+        requested=raw_tpl_caps if isinstance(raw_tpl_caps, dict) else None,
+        same_agent_or_open=True,
+    )
+    if child_caps is not None:
+        merged_tpl["capabilities"] = child_caps
     trg = create_trigger(
         rt,
         kind=cast("TriggerKind", kind_str),
@@ -408,11 +544,25 @@ def _handle_trigger_tool(
         schedule_expr=str(args["schedule_expr"]) if args.get("schedule_expr") else None,
         connector_slug=str(args["connector_slug"]) if args.get("connector_slug") else None,
         signal_filter=sig_filter if isinstance(sig_filter, dict) else None,
-        work_template=tpl if isinstance(tpl, dict) else None,
+        work_template=merged_tpl or None,
         actor_type="agent",
         actor_id=ctx.agent_id,
     )
     return asdict(trg)
+
+
+def _parse_state_sections(raw: object) -> frozenset[str] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, list) or not all(isinstance(s, str) for s in raw):
+        raise ValidationError("invalid_sections", "sections must be a list of section names.")
+    unknown = [s for s in raw if s not in _COMPANY_STATE_SECTIONS]
+    if unknown:
+        raise ValidationError(
+            "invalid_sections",
+            f"Unsupported sourdough_company_state sections: {unknown!r}.",
+        )
+    return frozenset(raw)
 
 
 def _handle_company_state_tool(
@@ -431,7 +581,14 @@ def _handle_company_state_tool(
             "invalid_pagination",
             "external_actions_offset (>=0) and external_actions_limit (1..100) must be integers.",
         )
-    snap = _company_state_snapshot(rt, ctx, external_actions_offset=off, external_actions_limit=lim)
+    sections = _parse_state_sections(args.get("sections"))
+    snap = _company_state_snapshot(
+        rt,
+        ctx,
+        sections=sections,
+        external_actions_offset=off,
+        external_actions_limit=lim,
+    )
     work_obj = snap.get("current_work")
     if isinstance(work_obj, dict) and isinstance(work_obj.get("latest_update_seq"), int):
         rt.mcp_tokens.update_observed_seq(ctx.run_id, int(work_obj["latest_update_seq"]))
@@ -446,10 +603,10 @@ async def _dispatch_tool_call(
 ) -> dict[str, object]:
     if tool_name.startswith("ext__"):
         return await _handle_ext_tool(rt, ctx, tool_name, args)
-    if tool_name not in _allowed_tool_names_for_mode(ctx.mode):
+    if tool_name not in _allowed_tool_names(ctx):
         raise ForbiddenError(
             "tool_not_allowed_in_mode",
-            f"Tool {tool_name!r} is forbidden in work mode {ctx.mode!r}.",
+            f"Tool {tool_name!r} is forbidden for this run's capabilities.",
         )
     sync_handlers = {
         "sourdough_company_state": lambda: _handle_company_state_tool(rt, ctx, args),
@@ -479,26 +636,40 @@ def _handle_sourdough_work(
     if sub == "post":
         raw_prio = args.get("priority", 2)
         prio: WorkPriority = 1 if raw_prio == 1 else (3 if raw_prio == 3 else 2)
-        raw_owned = args.get("owned_paths", [])
         raw_deps = args.get("depends_on", [])
+        raw_caps = args.get("capabilities")
+        if raw_caps is not None and not isinstance(raw_caps, dict):
+            raise ValidationError("invalid_capabilities", "capabilities must be an object.")
+        target_slug = str(args["agent_slug"]) if args.get("agent_slug") else None
+        parent_trust, parent_overrides = _load_parent_work_overrides(rt, ctx)
+        effective_parent_caps = (
+            replace(ctx.capabilities, can_manage_triggers=False)
+            if parent_trust == "untrusted_external"
+            else ctx.capabilities
+        )
+        child_caps = narrow_child_capability_overrides(
+            effective_parent_caps,
+            parent_work_overrides=parent_overrides,
+            requested=raw_caps if isinstance(raw_caps, dict) else None,
+            same_agent_or_open=(target_slug is None or target_slug == ctx.agent_slug),
+        )
         created = create_work(
             rt,
             title=str(args.get("title", "")),
             instructions=str(args.get("instructions", "")),
             origin="peer",
             trust_level="internal_peer",
-            agent_slug=str(args["agent_slug"]) if args.get("agent_slug") else None,
+            agent_slug=target_slug,
             workspace_slug=str(args["workspace_slug"])
             if args.get("workspace_slug")
             else ctx.workspace_slug,
             partition_key=str(args["partition_key"]) if args.get("partition_key") else None,
             priority=prio,
-            owned_paths=[str(x) for x in raw_owned] if isinstance(raw_owned, list) else (),
             depends_on=[str(x) for x in raw_deps] if isinstance(raw_deps, list) else (),
+            capabilities=child_caps,
             parent_work_id=ctx.work_id,
             actor_type="agent",
             actor_id=ctx.agent_id,
-            sender_agent_id=ctx.agent_id,
         )
         return asdict(created)
     raise ValidationError("invalid_work_action", f"Unsupported sourdough_work action: {sub!r}")
@@ -509,7 +680,7 @@ async def _handle_record_finding(
 ) -> dict[str, object]:
     raw_ev = args.get("evidence", {})
     evidence = raw_ev if isinstance(raw_ev, dict) else {}
-    if ctx.mode == "audit":
+    if ctx.capabilities.can_record_verdict:
         raw_chg = args.get("audited_changeset_id")
         chg_id = str(raw_chg).strip() if isinstance(raw_chg, str) and raw_chg.strip() else None
         out_str = str(args.get("outcome", ""))
@@ -531,6 +702,10 @@ async def _handle_record_finding(
             "finding": asdict(finding),
             "landed_changeset": asdict(landed) if landed is not None else None,
         }
+    if args.get("audited_changeset_id") or args.get("outcome"):
+        raise ForbiddenError(
+            "audit_verdict_forbidden", "This run is not authorized to record audit verdicts."
+        )
     sev_raw = str(args.get("severity", "info"))
     sev: FindingSeverity = (
         cast("FindingSeverity", sev_raw) if sev_raw in {"info", "warning", "critical"} else "info"
@@ -635,7 +810,7 @@ async def handle_mcp_jsonrpc(
             },
         }
     if method == "tools/list":
-        allowed = _allowed_tool_names_for_mode(ctx.mode)
+        allowed = _allowed_tool_names(ctx)
         tools: list[dict[str, object]] = [
             {
                 "name": spec["name"],
@@ -645,7 +820,9 @@ async def handle_mcp_jsonrpc(
             for spec in _company_tool_specs()
             if str(spec["name"]) in allowed
         ]
-        ext_tools = await discover_visible_mcp_tools(rt, agent_id=ctx.agent_id, mode=ctx.mode)
+        ext_tools = await discover_visible_mcp_tools(
+            rt, agent_id=ctx.agent_id, mode=ctx.mode, capabilities=ctx.capabilities
+        )
         tools.extend(ext_tools)
         return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": tools}}
     if method == "tools/call":

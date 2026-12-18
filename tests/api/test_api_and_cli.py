@@ -522,17 +522,14 @@ async def test_live_server_and_cli_roundtrip(
 
 
 @pytest.mark.asyncio
-async def test_run_prompt_modes_and_verification_skill_frontmatter(tmp_path: pathlib.Path) -> None:
-    """Prompt dispatches all 3 WorkModes cleanly and `verification` skill passes frontmatter."""
+async def test_run_prompt_modes_and_pinned_http_timeouts(tmp_path: pathlib.Path) -> None:
+    """Prompt dispatches all 3 WorkModes cleanly and pinned HTTP client respects timeouts."""
     import dataclasses
 
-    from sourdough.company.company import DEFAULT_VERIFICATION_SKILL
-    from sourdough.company.memory import validate_skill_frontmatter
     from sourdough.company.runtime import row_to_agent, row_to_work
     from sourdough.company.scheduler import _build_run_prompt
     from sourdough.platform.egress.ssrf import SsrfPolicy, build_pinned_async_client
 
-    validate_skill_frontmatter("skills/verification/SKILL.md", DEFAULT_VERIFICATION_SKILL)
     async with build_pinned_async_client(
         allowed_hosts=("mcp.example.com",),
         policy=SsrfPolicy(is_production=False),
@@ -579,24 +576,24 @@ async def test_run_prompt_modes_and_verification_skill_frontmatter(tmp_path: pat
         ag_rec = row_to_agent(dict(ag_row))
         wk_rec = row_to_work(dict(wk_row))
 
-        exec_prompt = await _build_run_prompt(rt, work=wk_rec, agent=ag_rec)
-        assert "# Operating Discipline" in exec_prompt
+        exec_prompt = _build_run_prompt(work=wk_rec, agent=ag_rec)
+        assert "# Runtime Environment" in exec_prompt
 
-        audit_prompt = await _build_run_prompt(
-            rt, work=dataclasses.replace(wk_rec, mode="audit"), agent=ag_rec
+        audit_prompt = _build_run_prompt(
+            work=dataclasses.replace(wk_rec, mode="audit"), agent=ag_rec
         )
         assert "# Clean-Room Audit Mode" in audit_prompt
-        assert "# Operating Discipline" not in audit_prompt
+        assert "# Runtime Environment" not in audit_prompt
 
-        iso_prompt = await _build_run_prompt(
-            rt, work=dataclasses.replace(wk_rec, mode="isolated_research"), agent=ag_rec
+        iso_prompt = _build_run_prompt(
+            work=dataclasses.replace(wk_rec, mode="isolated_research"), agent=ag_rec
         )
         assert "# Isolated Research Mode" in iso_prompt
         assert "sourdough_record_finding" in iso_prompt
-        assert "# Operating Discipline" not in iso_prompt
+        assert "# Runtime Environment" not in iso_prompt
 
-        scripted_prompt = await _build_run_prompt(
-            rt, work=wk_rec, agent=dataclasses.replace(ag_rec, harness="scripted")
+        scripted_prompt = _build_run_prompt(
+            work=wk_rec, agent=dataclasses.replace(ag_rec, harness="scripted")
         )
         assert scripted_prompt == "Inspect records"
     finally:

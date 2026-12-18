@@ -129,6 +129,7 @@ class CompanyDatabase:
             str(r[1]) for r in self._writer.execute("PRAGMA table_info(work)").fetchall()
         }
         for col_name, col_def in (
+            ("capabilities_json", "TEXT"),
             ("harness_session_id", "TEXT"),
             ("harness_session_harness", "TEXT"),
             ("harness_session_agent_id", "TEXT"),

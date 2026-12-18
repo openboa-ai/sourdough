@@ -7,7 +7,10 @@ import json
 import re
 import urllib.parse
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr, field_validator
+from pydantic import ValidationError as PydanticValidationError
 
 from sourdough.company.runtime import (
     CompanyRuntime,
@@ -43,9 +46,9 @@ from sourdough.domain.policy import (
     is_connector_allowed_for_agent,
     match_external_operation_rule,
     normalize_http_connector_path,
+    resolve_run_capabilities,
     validate_slug,
 )
-from sourdough.domain.scheduling import check_commons_quota
 from sourdough.platform.egress.http_client import build_auth_headers, dispatch_connector_http
 from sourdough.platform.egress.mcp_client import (
     McpRugPullError,
@@ -63,10 +66,10 @@ if TYPE_CHECKING:
         ExternalActionRecord,
         OperationRule,
         ReconcileProbeStatus,
+        RunCapabilities,
         SecretRecord,
         SecretScope,
         WorkMode,
-        WorkPriority,
         WorkRecord,
     )
     from sourdough.platform.db import WriteTransaction
@@ -190,7 +193,116 @@ def _validate_connector_secret_scope(
     return sec.secret_id
 
 
-_VALID_ACTION_RISKS: frozenset[str] = frozenset({"read", "external_write", "financial"})
+_RFC7230_HEADER_RE: Final[re.Pattern[str]] = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+
+def _non_empty_str(val: str, *, strip: bool = False) -> str:
+    if not val.strip():
+        raise ValueError("value must be a non-empty string")
+    return val.strip() if strip else val
+
+
+class _OperationRuleConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action_risk: Literal["read", "external_write", "financial"]
+    requires_approval: StrictBool = False
+    methods: list[StrictStr] = Field(default_factory=list)
+    path_prefix: StrictStr | None = None
+    tool_name: StrictStr | None = None
+    amount_json_pointer: StrictStr | None = None
+
+    @field_validator("methods")
+    @classmethod
+    def _val_methods(cls, v: list[str]) -> list[str]:
+        return [_non_empty_str(m, strip=True) for m in v]
+
+    @field_validator("path_prefix", "tool_name")
+    @classmethod
+    def _val_opt_str(cls, v: str | None) -> str | None:
+        return _non_empty_str(v) if v is not None else None
+
+    @field_validator("amount_json_pointer")
+    @classmethod
+    def _val_ptr(cls, v: str | None) -> str | None:
+        if v is not None and not v.startswith("/"):
+            raise ValueError("amount_json_pointer must start with '/'")
+        return v
+
+
+class _ReconcileRuleConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    method: StrictStr = "GET"
+    path_template: StrictStr = ""
+    tool_name: StrictStr | None = None
+    committed_field: StrictStr = "status"
+    committed_values: list[StrictStr] = Field(default_factory=lambda: ["committed"])
+    failed_values: list[StrictStr] = Field(default_factory=lambda: ["failed", "not_found"])
+
+    @field_validator("method")
+    @classmethod
+    def _val_method(cls, v: str) -> str:
+        return _non_empty_str(v, strip=True)
+
+    @field_validator("committed_field")
+    @classmethod
+    def _val_committed_field(cls, v: str) -> str:
+        return _non_empty_str(v)
+
+    @field_validator("tool_name")
+    @classmethod
+    def _val_tool(cls, v: str | None) -> str | None:
+        return _non_empty_str(v) if v is not None else None
+
+    @field_validator("committed_values", "failed_values")
+    @classmethod
+    def _val_str_list(cls, v: list[str]) -> list[str]:
+        return [_non_empty_str(x) for x in v]
+
+
+class _RateLimitPolicyConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    window_seconds: StrictInt = Field(default=3600, ge=1)
+    max_calls: StrictInt = Field(default=100, ge=1)
+
+
+class _AuthInjectionConfig(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    kind: StrictStr = "bearer"
+    header: StrictStr = "X-API-Key"
+    prefix: StrictStr = ""
+    username: StrictStr = ""
+
+    @field_validator("kind")
+    @classmethod
+    def _val_kind(cls, v: str) -> str:
+        if v.lower() not in {"bearer", "header", "basic"}:
+            raise ValueError(f"unsupported auth injection kind: {v!r}")
+        return v
+
+    @field_validator("header")
+    @classmethod
+    def _val_header(cls, v: str) -> str:
+        if not _RFC7230_HEADER_RE.fullmatch(v.strip()):
+            raise ValueError("header must be a valid ASCII HTTP header token")
+        return v
+
+    @field_validator("prefix")
+    @classmethod
+    def _val_prefix(cls, v: str) -> str:
+        if not v.isascii() or any(ch in v for ch in "\r\n\x00"):
+            raise ValueError("prefix must be ASCII without control characters")
+        return v
+
+    @field_validator("username")
+    @classmethod
+    def _val_username(cls, v: str) -> str:
+        if any(ch in v for ch in ":\r\n\x00"):
+            raise ValueError("username cannot contain ':', CR, LF, or NUL")
+        return v
 
 
 def _validate_str_seq(raw: object, *, label: str, strip: bool = False) -> list[str]:
@@ -214,130 +326,44 @@ def _validate_optional_str(raw: object, *, label: str, strip: bool = False) -> s
     return raw.strip() if strip else raw
 
 
-def _validate_amount_pointer(raw: object, *, label: str) -> str | None:
-    if raw is None:
-        return None
-    if not isinstance(raw, str) or not raw.startswith("/"):
-        raise ValidationError(
-            "invalid_connector_config", f"{label} must be a string starting with '/'."
-        )
-    return raw
-
-
 def _validate_operation_rules(raw: object) -> list[dict[str, object]]:
     if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
         raise ValidationError("invalid_connector_config", "operation_rules must be a list.")
-    validated: list[dict[str, object]] = []
-    for idx, rule in enumerate(raw):
-        if not isinstance(rule, Mapping):
-            raise ValidationError(
-                "invalid_connector_config", f"operation_rules[{idx}] must be an object."
-            )
-        risk = rule.get("action_risk")
-        if not isinstance(risk, str) or risk not in _VALID_ACTION_RISKS:
-            raise ValidationError(
-                "invalid_connector_config",
-                f"operation_rules[{idx}].action_risk must be one of "
-                f"{sorted(_VALID_ACTION_RISKS)!r}.",
-            )
-        req_app = rule.get("requires_approval", False)
-        if not isinstance(req_app, bool):
-            raise ValidationError(
-                "invalid_connector_config",
-                f"operation_rules[{idx}].requires_approval must be a boolean.",
-            )
-        methods = _validate_str_seq(
-            rule.get("methods", ()), label=f"operation_rules[{idx}].methods", strip=True
-        )
-        path_prefix = _validate_optional_str(
-            rule.get("path_prefix"), label=f"operation_rules[{idx}].path_prefix"
-        )
-        tool_name = _validate_optional_str(
-            rule.get("tool_name"), label=f"operation_rules[{idx}].tool_name"
-        )
-        amt_ptr = _validate_amount_pointer(
-            rule.get("amount_json_pointer"), label=f"operation_rules[{idx}].amount_json_pointer"
-        )
-        entry: dict[str, object] = {
-            "action_risk": risk,
-            "requires_approval": req_app,
-            "methods": methods,
-        }
-        if path_prefix is not None:
-            entry["path_prefix"] = path_prefix
-        if tool_name is not None:
-            entry["tool_name"] = tool_name
-        if amt_ptr is not None:
-            entry["amount_json_pointer"] = amt_ptr
-        validated.append(entry)
-    return validated
-
-
-_RFC7230_HEADER_RE: Final[re.Pattern[str]] = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+    try:
+        return [
+            _OperationRuleConfig.model_validate(rule).model_dump(exclude_none=True) for rule in raw
+        ]
+    except PydanticValidationError as exc:
+        raise ValidationError(
+            "invalid_connector_config", f"Invalid operation_rules: {exc}"
+        ) from exc
 
 
 def _validate_reconcile_rules(raw: object, *, kind: ConnectorKind) -> list[dict[str, object]]:
     if isinstance(raw, (str, bytes)) or not isinstance(raw, Sequence):
         raise ValidationError("invalid_connector_config", "reconcile_rules must be a list.")
-    validated: list[dict[str, object]] = []
+    out: list[dict[str, object]] = []
     for idx, rule in enumerate(raw):
-        if not isinstance(rule, Mapping):
+        try:
+            cfg = _ReconcileRuleConfig.model_validate(rule)
+        except PydanticValidationError as exc:
             raise ValidationError(
-                "invalid_connector_config", f"reconcile_rules[{idx}] must be an object."
-            )
-        method = _validate_optional_str(
-            rule.get("method", "GET"), label=f"reconcile_rules[{idx}].method", strip=True
-        )
-        path_tpl = rule.get("path_template", "")
-        if not isinstance(path_tpl, str):
-            raise ValidationError(
-                "invalid_connector_config",
-                f"reconcile_rules[{idx}].path_template must be a string.",
-            )
-        tool_name = _validate_optional_str(
-            rule.get("tool_name"), label=f"reconcile_rules[{idx}].tool_name"
-        )
+                "invalid_connector_config", f"Invalid reconcile_rules[{idx}]: {exc}"
+            ) from exc
         if kind == "http":
-            if not path_tpl.strip():
+            if not cfg.path_template.strip():
                 raise ValidationError(
                     "invalid_connector_config",
                     f"reconcile_rules[{idx}].path_template must be non-empty for HTTP connectors.",
                 )
-            try:
-                normalize_http_connector_path(path_tpl.replace("{idempotency_key}", "probe"))
-            except ValidationError as exc:
-                raise ValidationError(
-                    "invalid_connector_config",
-                    f"reconcile_rules[{idx}].path_template is invalid: {exc.message}",
-                ) from exc
-        elif tool_name is None and not path_tpl.strip():
+            normalize_http_connector_path(cfg.path_template.replace("{idempotency_key}", "probe"))
+        elif cfg.tool_name is None and not cfg.path_template.strip():
             raise ValidationError(
                 "invalid_connector_config",
                 f"reconcile_rules[{idx}] requires tool_name or path_template.",
             )
-        c_field = _validate_optional_str(
-            rule.get("committed_field", "status"),
-            label=f"reconcile_rules[{idx}].committed_field",
-        )
-        c_vals = _validate_str_seq(
-            rule.get("committed_values", ("committed",)),
-            label=f"reconcile_rules[{idx}].committed_values",
-        )
-        f_vals = _validate_str_seq(
-            rule.get("failed_values", ("failed", "not_found")),
-            label=f"reconcile_rules[{idx}].failed_values",
-        )
-        entry: dict[str, object] = {
-            "method": method or "GET",
-            "path_template": path_tpl,
-            "committed_field": c_field or "status",
-            "committed_values": c_vals,
-            "failed_values": f_vals,
-        }
-        if tool_name is not None:
-            entry["tool_name"] = tool_name
-        validated.append(entry)
-    return validated
+        out.append(cfg.model_dump(exclude_none=True))
+    return out
 
 
 def _validate_rate_limit_policy(raw: object) -> dict[str, int] | None:
@@ -345,47 +371,13 @@ def _validate_rate_limit_policy(raw: object) -> dict[str, int] | None:
         return None
     if not isinstance(raw, Mapping):
         raise ValidationError("invalid_connector_config", "rate_limit_policy must be an object.")
-    defaults: dict[str, int] = {
-        "window_seconds": 3600,
-        "max_calls": 100,
-        "per_agent_max_calls": 50,
-        "p1_reserved_calls": 10,
-    }
-    parsed: dict[str, int] = {}
-    for key, default in defaults.items():
-        val = raw.get(key, default)
-        min_val = 0 if key == "p1_reserved_calls" else 1
-        if not isinstance(val, int) or isinstance(val, bool) or val < min_val:
-            raise ValidationError(
-                "invalid_connector_config",
-                f"rate_limit_policy.{key} must be an integer >= {min_val}.",
-            )
-        parsed[key] = val
-    if parsed["p1_reserved_calls"] > parsed["max_calls"]:
+    try:
+        cfg = _RateLimitPolicyConfig.model_validate(raw)
+    except PydanticValidationError as exc:
         raise ValidationError(
-            "invalid_connector_config",
-            "rate_limit_policy.p1_reserved_calls cannot exceed max_calls.",
-        )
-    return parsed
-
-
-def _validate_header_auth(cfg: Mapping[str, object]) -> None:
-    header = cfg.get("header", "X-API-Key")
-    prefix = cfg.get("prefix", "")
-    if not isinstance(header, str) or not _RFC7230_HEADER_RE.fullmatch(header.strip()):
-        raise ValidationError(
-            "invalid_auth_injection",
-            "auth_injection.header must be a valid ASCII HTTP header token.",
-        )
-    if (
-        not isinstance(prefix, str)
-        or not prefix.isascii()
-        or any(ch in prefix for ch in "\r\n\x00")
-    ):
-        raise ValidationError(
-            "invalid_auth_injection",
-            "auth_injection.prefix must be an ASCII string without control characters.",
-        )
+            "invalid_connector_config", f"Invalid rate_limit_policy: {exc}"
+        ) from exc
+    return {"window_seconds": cfg.window_seconds, "max_calls": cfg.max_calls}
 
 
 def _validate_auth_injection(raw: object) -> dict[str, object] | None:
@@ -393,26 +385,12 @@ def _validate_auth_injection(raw: object) -> dict[str, object] | None:
         return None
     if not isinstance(raw, Mapping):
         raise ValidationError("invalid_connector_config", "auth_injection must be an object.")
-    cfg = dict(raw)
-    kind = cfg.get("kind", "bearer")
-    if not isinstance(kind, str) or kind.lower() not in {"bearer", "header", "basic"}:
-        raise ValidationError(
-            "invalid_auth_injection", f"Unsupported auth injection kind: {kind!r}"
-        )
-    low = kind.lower()
-    if low == "header":
-        _validate_header_auth(cfg)
-    elif low == "basic":
-        username = cfg.get("username", "")
-        if not isinstance(username, str) or any(ch in username for ch in ":\r\n\x00"):
-            raise ValidationError(
-                "invalid_auth_injection",
-                "auth_injection.username must be a string without ':', CR, LF, or NUL.",
-            )
     try:
+        _AuthInjectionConfig.model_validate(raw)
+        cfg = dict(raw)
         dumped = json.dumps(cfg)
-    except TypeError as exc:
-        raise ValidationError("invalid_auth_injection", f"auth_injection not JSON: {exc}") from exc
+    except (PydanticValidationError, TypeError) as exc:
+        raise ValidationError("invalid_auth_injection", f"Invalid auth_injection: {exc}") from exc
     build_auth_headers(dumped, "validation-probe")
     return cfg
 
@@ -684,32 +662,38 @@ async def discover_visible_mcp_tools(
     *,
     agent_id: str,
     mode: WorkMode = "execute",
+    capabilities: RunCapabilities | None = None,
 ) -> list[dict[str, object]]:
     """Discover allowlisted `ext__<connector>__<tool>` descriptors with 60s per-connector cache."""
     ag_row = rt.db.fetchone("SELECT * FROM agents WHERE agent_id = ?", (agent_id,))
     if ag_row is None:
         return []
     agent = row_to_agent(dict(ag_row))
-    company = get_company_required(rt)
+    caps = (
+        capabilities
+        if capabilities is not None
+        else resolve_run_capabilities(mode, agent_allowed_connectors=agent.allowed_connectors)
+    )
+    if not caps.can_read_external and not caps.can_write_external:
+        return []
     rows = rt.db.fetchall("SELECT * FROM connectors WHERE kind = 'mcp' AND enabled = 1")
     now_ts = rt.clock.now().timestamp()
     tools_out: list[dict[str, object]] = []
     for row in rows:
         conn = row_to_connector(dict(row))
-        if not is_connector_allowed_for_agent(conn.slug, agent.allowed_connectors):
-            continue
-        if mode == "audit" and conn.slug not in company.policy.audit_allowed_read_connectors:
+        if not is_connector_allowed_for_agent(
+            conn.slug, agent.allowed_connectors
+        ) or not is_connector_allowed_for_agent(conn.slug, caps.allowed_connectors):
             continue
         discovered_tools = await _discover_connector_tools_cached(rt, conn=conn, now_ts=now_ts)
         if discovered_tools is None:
             continue
         for t in discovered_tools:
-            if mode in {"audit", "isolated_research"}:
-                risk, _ = classify_external_operation(
-                    "MCP", t.name, conn.operation_rules, is_mcp=True
-                )
-                if risk != "read":
-                    continue
+            risk, _ = classify_external_operation("MCP", t.name, conn.operation_rules, is_mcp=True)
+            if (risk == "read" and not caps.can_read_external) or (
+                risk != "read" and not caps.can_write_external
+            ):
+                continue
             tools_out.append(
                 {
                     "name": f"ext__{conn.slug}__{t.name}",
@@ -761,6 +745,7 @@ def _load_call_context_tx(
     method: str,
     path: str,
     is_mcp_tool: bool,
+    capabilities: RunCapabilities | None = None,
 ) -> tuple[
     CompanyRecord,
     WorkRecord,
@@ -790,27 +775,37 @@ def _load_call_context_tx(
             "connector_not_permitted_for_agent",
             f"Agent {agent.slug!r} is not allowed to call connector {connector.slug!r}.",
         )
+    work_caps = resolve_run_capabilities(
+        work.mode,
+        agent_allowed_connectors=agent.allowed_connectors,
+        overrides=work.capabilities,
+    )
+    can_read = work_caps.can_read_external and (
+        capabilities.can_read_external if capabilities is not None else True
+    )
+    can_write = work_caps.can_write_external and (
+        capabilities.can_write_external if capabilities is not None else True
+    )
+    if not is_connector_allowed_for_agent(connector.slug, work_caps.allowed_connectors) or (
+        capabilities is not None
+        and not is_connector_allowed_for_agent(connector.slug, capabilities.allowed_connectors)
+    ):
+        raise ForbiddenError(
+            "connector_not_permitted_for_run",
+            f"Connector {connector.slug!r} is outside this run's capability grant.",
+        )
     matched_rule = match_external_operation_rule(
         method, path, connector.operation_rules, is_mcp=is_mcp_tool
     )
     action_risk, req_approval = classify_external_operation(
         method, path, connector.operation_rules, is_mcp=is_mcp_tool
     )
-    if work.mode == "audit":
-        if action_risk != "read":
-            raise ForbiddenError(
-                "audit_external_write_forbidden",
-                "Clean-room audit mode permits policy-allowlisted read calls only.",
-            )
-        if connector.slug not in company.policy.audit_allowed_read_connectors:
-            raise ForbiddenError(
-                "audit_connector_not_allowlisted",
-                f"Connector {connector.slug!r} is not allowlisted for audit reads.",
-            )
-    elif work.mode == "isolated_research" and action_risk != "read":
+    if action_risk == "read" and not can_read:
+        raise ForbiddenError("external_read_forbidden", "External reads forbidden for this run.")
+    if action_risk != "read" and not can_write:
         raise ForbiddenError(
-            "isolated_research_write_forbidden",
-            "Isolated research mode permits read-only external calls only.",
+            "external_write_forbidden",
+            f"External writes forbidden for this run (mode={work.mode!r}).",
         )
     return company, work, agent, connector, action_risk, req_approval, matched_rule
 
@@ -906,53 +901,35 @@ def _hold_external_action_tx(
     return held_action
 
 
-def _charge_commons_quota_tx(
+def _charge_connector_rate_limit_tx(
     rt: CompanyRuntime,
     tx: WriteTransaction,
     *,
     connector: ConnectorRecord,
-    agent_id: str,
-    priority: WorkPriority,
     founder_override: bool,
 ) -> None:
     if connector.rate_limit_policy is None:
         return
     rl = connector.rate_limit_policy
     w_key = utc_window_key(rt.clock.now(), rl.window_seconds)
-    _, _, conn_calls = read_budget_window(
-        tx,
-        window_kind="connector_window",
-        scope_ref=connector.connector_id,
-        window_key=w_key,
-    )
-    _, _, ag_calls = read_budget_window(
-        tx,
-        window_kind="connector_agent_window",
-        scope_ref=f"{connector.connector_id}:{agent_id}",
-        window_key=w_key,
-    )
-    ok_rl, rl_reason = check_commons_quota(
-        connector_calls=conn_calls,
-        agent_calls=ag_calls,
-        priority=priority,
-        policy=rl,
-        founder_override=founder_override,
-    )
-    if not ok_rl:
-        raise RateLimitError(rl_reason, f"Connector quota denied: {rl_reason}")
+    if not founder_override:
+        _, _, conn_calls = read_budget_window(
+            tx,
+            window_kind="connector_window",
+            scope_ref=connector.connector_id,
+            window_key=w_key,
+        )
+        if conn_calls >= rl.max_calls:
+            raise RateLimitError(
+                "connector_rate_limit_exceeded",
+                f"Connector {connector.slug!r} rate limit "
+                f"({rl.max_calls}/{rl.window_seconds}s) hit.",
+            )
     add_budget_window(
         rt,
         tx,
         window_kind="connector_window",
         scope_ref=connector.connector_id,
-        window_key=w_key,
-        call_delta=1,
-    )
-    add_budget_window(
-        rt,
-        tx,
-        window_kind="connector_agent_window",
-        scope_ref=f"{connector.connector_id}:{agent_id}",
         window_key=w_key,
         call_delta=1,
     )
@@ -1031,12 +1008,10 @@ def _admit_new_action_tx(
         )
         return held, False
 
-    _charge_commons_quota_tx(
+    _charge_connector_rate_limit_tx(
         rt,
         tx,
         connector=connector,
-        agent_id=agent_id,
-        priority=work.priority,
         founder_override=founder_override,
     )
     budget_win = month_key if action_risk == "financial" else None
@@ -1096,15 +1071,16 @@ async def execute_external_call(
     is_mcp_tool: bool = False,
     mcp_arguments: Mapping[str, object] | None = None,
     founder_override: bool = False,
+    capabilities: RunCapabilities | None = None,
 ) -> ExternalActionRecord:
-    """Single-chokepoint `OutboundGateway` enforcing scope, risk, quotas, and Query-First."""
+    """Single-chokepoint `OutboundGateway` enforcing scope, risk, rate limits, and Query-First."""
     now = rt.now_iso()
     if amount_micros is not None and (
         not isinstance(amount_micros, int) or isinstance(amount_micros, bool)
     ):
         raise ValidationError("invalid_amount_micros", "amount_micros must be an integer.")
 
-    # Step 1: Atomic SQLite admission, server-side amount extraction, idempotency, quota, or hold
+    # Step 1: Atomic SQLite admission, server-side amount extraction, idempotency, rate limit/hold
     with rt.db.write_tx() as tx:
         company, work, _, connector, action_risk, req_approval, matched_rule = (
             _load_call_context_tx(
@@ -1116,6 +1092,7 @@ async def execute_external_call(
                 method=method,
                 path=path,
                 is_mcp_tool=is_mcp_tool,
+                capabilities=capabilities,
             )
         )
         effective_amount = amount_micros
@@ -1154,12 +1131,10 @@ async def execute_external_call(
                 )
             if not (existing.action_risk == "read" and existing.status == "failed"):
                 return existing
-            _charge_commons_quota_tx(
+            _charge_connector_rate_limit_tx(
                 rt,
                 tx,
                 connector=connector,
-                agent_id=agent_id,
-                priority=work.priority,
                 founder_override=founder_override,
             )
             tx.execute(

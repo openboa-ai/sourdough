@@ -1,7 +1,7 @@
 // Single-source Quint formal protocol model for Sourdough's Unified Work Queue:
 // Partitioned Priority Scheduler, 4-Step Signal Routing, Signal-Before-Wait,
-// Open Board Claiming, Dynamic Owned-Path Disjointness, Dependencies, Lease Recovery,
-// and 0ms Company Pause.
+// Open Board Claiming, Dependencies, Lease Recovery, Trigger Circuit Breaker,
+// Tree Cost Cap, and 0ms Company Pause.
 module work_queue {
   type WorkStatus =
     | WNone | WOpen | WQueued | WRunning | WWaiting
@@ -11,8 +11,6 @@ module work_queue {
     companyStatus: str,
     workStatus: str -> WorkStatus,
     owner: str -> str,
-    workPath: str -> str,
-    agedToP2: str -> bool,
     depOfW2: str,
     w1ActionSent: bool,
     w1WaitingSignal: bool,
@@ -32,13 +30,10 @@ module work_queue {
 
   val WORKS: Set[str] = Set("w1", "w2", "w3")
   val AGENTS: Set[str] = Set("a1", "a2")
-  val PATHS: Set[str] = Set("f1", "f2", "f3")
   val AUTHENTIC_EVENTS: Set[str] = Set("ev1", "ev2")
   val MAX_CONCURRENT: int = 2
-  val P1_RESERVED: int = 1
   val MAX_PER_AGENT: int = 2
 
-  pure def priorityOf(w: str): int = if (w == "w1") 1 else if (w == "w2") 2 else 3
   pure def partitionOf(w: str): str = if (w == "w2") "p2" else "p1"
   pure def isActive(s: WorkStatus): bool =
     s == WOpen or s == WQueued or s == WRunning or s == WWaiting or s == WBlocked
@@ -52,9 +47,6 @@ module work_queue {
   pure def partitionBusy(ws: str -> WorkStatus, p: str): bool =
     WORKS.exists(w => ws.get(w) == WRunning and partitionOf(w) == p)
 
-  pure def pathTaken(ws: str -> WorkStatus, wp: str -> str, w: str, path: str): bool =
-    WORKS.exists(other => other != w and isActive(ws.get(other)) and wp.get(other) == path)
-
   pure def depSatisfied(ws: str -> WorkStatus, dep: str, w: str): bool =
     if (w != "w2" or dep == "none") true else (ws.get(dep) == WDone or ws.get(dep) == WNoOp)
 
@@ -65,8 +57,6 @@ module work_queue {
       companyStatus: "active",
       workStatus: Map("w1" -> WNone, "w2" -> WNone, "w3" -> WNone),
       owner: Map("w1" -> "none", "w2" -> "none", "w3" -> "none"),
-      workPath: Map("w1" -> "none", "w2" -> "none", "w3" -> "none"),
-      agedToP2: Map("w1" -> false, "w2" -> false, "w3" -> false),
       depOfW2: "none",
       w1ActionSent: false,
       w1WaitingSignal: false,
@@ -85,28 +75,24 @@ module work_queue {
     }
   }
 
-  action postOpenWork(w: str, path: str): bool = all {
+  action postOpenWork(w: str): bool = all {
     st.companyStatus == "active",
     st.workStatus.get(w) == WNone,
-    not(pathTaken(st.workStatus, st.workPath, w, path)),
     st' = {
       ...st,
       workStatus: st.workStatus.set(w, WOpen),
       owner: st.owner.set(w, "none"),
-      workPath: st.workPath.set(w, path),
       lastOp: { kind: "post_open", target: w, actor: "system" },
     },
   }
 
-  action enqueueAssignedWork(w: str, a: str, path: str): bool = all {
+  action enqueueAssignedWork(w: str, a: str): bool = all {
     st.companyStatus == "active",
     st.workStatus.get(w) == WNone,
-    not(pathTaken(st.workStatus, st.workPath, w, path)),
     st' = {
       ...st,
       workStatus: st.workStatus.set(w, WQueued),
       owner: st.owner.set(w, a),
-      workPath: st.workPath.set(w, path),
       lastOp: { kind: "enqueue_assigned", target: w, actor: a },
     },
   }
@@ -124,28 +110,20 @@ module work_queue {
     },
   }
 
-  action ageLowPriorityWork: bool = all {
-    st.workStatus.get("w3") == WQueued,
-    not(st.agedToP2.get("w3")),
-    st' = { ...st, agedToP2: st.agedToP2.set("w3", true), lastOp: { kind: "age_work", target: "w3", actor: "system" } },
-  }
-
   action dispatchWork(w: str): bool = {
     val a = st.owner.get(w)
     val rTotal = runningCount(st.workStatus)
-    val isP1 = priorityOf(w) == 1
-    val allowedSlots = if (isP1) MAX_CONCURRENT else (MAX_CONCURRENT - P1_RESERVED)
     val nextWs = st.workStatus.set(w, WRunning)
     val addObs =
-      (if (runningByAgent(nextWs, st.owner, a) >= 2) Set("same_agent_parallel") else Set())
-      .union(if (isP1 and rTotal >= (MAX_CONCURRENT - P1_RESERVED)) Set("p1_used_reserve") else Set())
+      if (runningByAgent(nextWs, st.owner, a) >= 2) Set("same_agent_parallel") else Set()
     all {
       st.companyStatus == "active",
       st.workStatus.get(w) == WQueued,
       a != "none",
       depSatisfied(st.workStatus, st.depOfW2, w),
+      not((w == "w2" or (w == "w3" and st.depOfW2 == "w3")) and st.treeSpend >= 2),
       not(partitionBusy(st.workStatus, partitionOf(w))),
-      rTotal < allowedSlots,
+      rTotal < MAX_CONCURRENT,
       runningByAgent(st.workStatus, st.owner, a) < MAX_PER_AGENT,
       st' = {
         ...st,
@@ -155,16 +133,6 @@ module work_queue {
         lastOp: { kind: "dispatch", target: w, actor: a },
       },
     }
-  }
-
-  action observeP1ReserveBlock(w: str): bool = all {
-    st.companyStatus == "active",
-    st.workStatus.get(w) == WQueued,
-    priorityOf(w) > 1,
-    runningCount(st.workStatus) >= (MAX_CONCURRENT - P1_RESERVED),
-    runningCount(st.workStatus) < MAX_CONCURRENT,
-    not(partitionBusy(st.workStatus, partitionOf(w))),
-    st' = { ...st, obs: st.obs.union(Set("p1_blocked_low")), lastOp: { kind: "p1_reserve_block", target: w, actor: "system" } },
   }
 
   action w1SendOutboundAction: bool = all {
@@ -279,18 +247,17 @@ module work_queue {
     },
   }
 
-  action w2SpawnDepAndWait(path: str): bool = all {
+  action w2SpawnDepAndWait: bool = all {
     st.companyStatus == "active",
     st.workStatus.get("w2") == WRunning,
     st.workStatus.get("w3") == WNone,
-    not(pathTaken(st.workStatus, st.workPath, "w3", path)),
     st.depOfW2 == "none",
+    st.treeSpend < 2,
     st' = {
       ...st,
       depOfW2: "w3",
       workStatus: st.workStatus.set("w3", WOpen).set("w2", WWaiting),
       owner: st.owner.set("w3", "none"),
-      workPath: st.workPath.set("w3", path),
       activeRuns: st.activeRuns.exclude(Set("w2")),
       lastOp: { kind: "post_dep_and_wait", target: "w2", actor: st.owner.get("w2") },
     },
@@ -357,12 +324,10 @@ module work_queue {
   }
 
   action step = any {
-    { nondet w = oneOf(WORKS); nondet path = oneOf(PATHS); postOpenWork(w, path) },
-    { nondet w = oneOf(WORKS); nondet a = oneOf(AGENTS); nondet path = oneOf(PATHS); enqueueAssignedWork(w, a, path) },
+    { nondet w = oneOf(WORKS); postOpenWork(w) },
+    { nondet w = oneOf(WORKS); nondet a = oneOf(AGENTS); enqueueAssignedWork(w, a) },
     { nondet w = oneOf(WORKS); nondet a = oneOf(AGENTS); claimOpenWork(w, a) },
-    ageLowPriorityWork,
     { nondet w = oneOf(WORKS); dispatchWork(w) },
-    { nondet w = oneOf(WORKS); observeP1ReserveBlock(w) },
     w1SendOutboundAction,
     arriveExternalSignal,
     dropDuplicateExternalSignal,
@@ -372,7 +337,7 @@ module work_queue {
     denySpawnOverTreeBudget,
     w1CallWaitForSignal,
     w1WaitDeadlineExpires,
-    { nondet path = oneOf(PATHS); w2SpawnDepAndWait(path) },
+    w2SpawnDepAndWait,
     { nondet w = oneOf(WORKS); finishRunningWork(w) },
     cancelW2Cascade,
     pauseCompany,
@@ -382,7 +347,7 @@ module work_queue {
 
   // ---- Deliberate Negative Mutant Steps (Anti-Gaming Gate) ----
   action mutantDoublePartitionRunStep = any {
-    { nondet w = oneOf(Set("w1", "w3")); nondet a = oneOf(AGENTS); nondet path = oneOf(PATHS); enqueueAssignedWork(w, a, path) },
+    { nondet w = oneOf(Set("w1", "w3")); nondet a = oneOf(AGENTS); enqueueAssignedWork(w, a) },
     dispatchWork("w1"),
     all {
       st.companyStatus == "active", st.workStatus.get("w1") == WRunning, st.workStatus.get("w3") == WQueued,
@@ -392,7 +357,7 @@ module work_queue {
   }
 
   action mutantLostSignalBeforeWaitStep = any {
-    enqueueAssignedWork("w1", "a1", "f1"),
+    enqueueAssignedWork("w1", "a1"),
     dispatchWork("w1"),
     w1SendOutboundAction,
     arriveExternalSignal,
@@ -403,23 +368,8 @@ module work_queue {
     },
   }
 
-  action mutantStarveP1ReserveStep = any {
-    { nondet w = oneOf(Set("w2", "w3")); nondet a = oneOf(AGENTS); nondet path = oneOf(PATHS); enqueueAssignedWork(w, a, path) },
-    { nondet w = oneOf(Set("w2", "w3")); dispatchWork(w) },
-    {
-      nondet w = oneOf(Set("w2", "w3"))
-      all {
-        st.companyStatus == "active", st.workStatus.get(w) == WQueued, st.owner.get(w) != "none",
-        not(partitionBusy(st.workStatus, partitionOf(w))),
-        runningCount(st.workStatus) >= (MAX_CONCURRENT - P1_RESERVED), runningCount(st.workStatus) < MAX_CONCURRENT,
-        st' = { ...st, workStatus: st.workStatus.set(w, WRunning), activeRuns: st.activeRuns.union(Set(w)),
-                tripped: st.tripped.union(Set("p1_reserve")) },
-      }
-    },
-  }
-
   action mutantDoubleOpenClaimStep = any {
-    postOpenWork("w2", "f2"),
+    postOpenWork("w2"),
     { nondet a = oneOf(AGENTS); claimOpenWork("w2", a) },
     {
       nondet a = oneOf(AGENTS)
@@ -431,20 +381,8 @@ module work_queue {
     },
   }
 
-  action mutantOverlappingPathsStep = any {
-    { nondet w = oneOf(Set("w1", "w2")); nondet a = oneOf(AGENTS); enqueueAssignedWork(w, a, "f1") },
-    {
-      nondet w = oneOf(Set("w1", "w2"))
-      nondet a = oneOf(AGENTS)
-      all {
-        st.companyStatus == "active", st.workStatus.get(w) == WNone, pathTaken(st.workStatus, st.workPath, w, "f1"),
-        st' = { ...st, workStatus: st.workStatus.set(w, WQueued), owner: st.owner.set(w, a), workPath: st.workPath.set(w, "f1") },
-      }
-    },
-  }
-
   action mutantDuplicateSignalCreatesDuplicateWorkStep = any {
-    enqueueAssignedWork("w1", "a1", "f1"),
+    enqueueAssignedWork("w1", "a1"),
     dispatchWork("w1"),
     w1SendOutboundAction,
     arriveExternalSignal,
@@ -455,7 +393,7 @@ module work_queue {
   }
 
   action mutantAcceptForgedWebhookSignalStep = any {
-    enqueueAssignedWork("w1", "a1", "f1"),
+    enqueueAssignedWork("w1", "a1"),
     dispatchWork("w1"),
     w1SendOutboundAction,
     all {
@@ -483,10 +421,6 @@ module work_queue {
     )),
     runningCount(st.workStatus) <= MAX_CONCURRENT,
     AGENTS.forall(a => runningByAgent(st.workStatus, st.owner, a) <= MAX_PER_AGENT),
-    WORKS.forall(w1 => WORKS.forall(w2 =>
-      (w1 != w2 and isActive(st.workStatus.get(w1)) and isActive(st.workStatus.get(w2)))
-        implies st.workPath.get(w1) != st.workPath.get(w2)
-    )),
     st.tripped.size() == 0,
     st.companyStatus == "paused" implies runningCount(st.workStatus) == 0,
     WORKS.forall(w => (st.workStatus.get(w) == WRunning) == st.activeRuns.contains(w)),
@@ -495,8 +429,6 @@ module work_queue {
   // ---- Milestone Reachability Observations ----
   val reachedOpenBoardClaimed: bool = st.obs.contains("open_claimed")
   val reachedSameAgentMultiPartitionParallel: bool = st.obs.contains("same_agent_parallel")
-  val reachedP1ReservedSlotBlockedLowPriority: bool = st.obs.contains("p1_blocked_low")
-  val reachedP1UsedReservedSlot: bool = st.obs.contains("p1_used_reserve")
   val reachedSignalBeforeWaitImmediateReturn: bool = st.obs.contains("signal_before_wait")
   val reachedAsyncSignalWokeWaitingWork: bool = st.obs.contains("async_signal_wake")
   val reachedWaitDeadlineExpiredWake: bool = st.obs.contains("wait_deadline_wake")

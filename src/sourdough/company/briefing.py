@@ -63,13 +63,6 @@ def get_briefing(rt: CompanyRuntime) -> dict[str, object]:
         """,
         (company.company_id, month_key),
     )
-    audit_row = rt.db.fetchone(
-        """
-        SELECT spent_micros FROM budget_windows
-        WHERE window_kind = 'audit_daily' AND scope_ref = ? AND window_key = ?
-        """,
-        (company.company_id, day_key),
-    )
 
     presence = compute_presence(
         company_status=company.status,
@@ -103,6 +96,5 @@ def get_briefing(rt: CompanyRuntime) -> dict[str, object]:
             "financial_committed_micros": (
                 int(monthly_row["financial_committed_micros"]) if monthly_row else 0
             ),
-            "audit_daily_spent_micros": int(audit_row["spent_micros"]) if audit_row else 0,
         },
     }

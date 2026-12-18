@@ -100,6 +100,7 @@ CREATE TABLE IF NOT EXISTS work (
     max_tree_cost_micros INTEGER CHECK (max_tree_cost_micros IS NULL OR max_tree_cost_micros >= 0),
     wip_ref TEXT,
     company_wip_ref TEXT,
+    capabilities_json TEXT,
     harness_session_id TEXT,
     harness_session_harness TEXT,
     harness_session_agent_id TEXT,

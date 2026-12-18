@@ -40,34 +40,6 @@ if TYPE_CHECKING:
 
     from sourdough.platform.db import WriteTransaction
 
-DEFAULT_LEARNING_SKILL: Final[str] = (
-    "---\n"
-    "name: learning\n"
-    "description: Capture Agent Memory lessons and propose Company Memory promotions.\n"
-    "---\n\n"
-    "# Learning Meta-Skill\n"
-    "Record private scratch notes under `company:memory/agents/<your-slug>/`. "
-    "Propose verified institutional rules to `company:memory/company/` with evidence.\n"
-)
-DEFAULT_VERIFICATION_SKILL: Final[str] = (
-    "---\n"
-    "name: verification\n"
-    "description: Verify reality with clean-room observations before certifying completion.\n"
-    "---\n\n"
-    "# Verification Meta-Skill\n"
-    "1. **Verify primary reality first:** Before any mutation or external write, inspect all "
-    "authoritative primary records—workspace files, ledger state, and connected read-only "
-    "sources—rather than acting on partial summaries or assumptions.\n"
-    "2. **Strict change minimality:** Mutate only records, fields, files, or external state "
-    "directly warranted by verified requirements. Before every irreversible submission or external "
-    "write, read back and diff live changes and revert any out-of-scope or speculative edits.\n"
-    "3. **Respect human attention:** Exhaust local documentation and accessible read-only sources "
-    "before escalating or messaging externally; keep each external request specific, "
-    "non-overlapping, and never duplicate an already-resolved inquiry.\n"
-    "4. **Reality-grounded self-check:** Never certify completion without directly observed "
-    "command, test, or ledger evidence covering edge cases, boundary inputs, and negative paths.\n"
-)
-
 
 async def init_company(
     rt: CompanyRuntime,
@@ -91,8 +63,6 @@ async def init_company(
         "COMPANY.md": charter_md,
         ".sourdough/checks.json": checks_str,
         "memory/company/founder-decisions.md": "# Founder Taste Anchors & Sovereign Decisions\n\n",
-        "skills/learning/SKILL.md": DEFAULT_LEARNING_SKILL,
-        "skills/verification/SKILL.md": DEFAULT_VERIFICATION_SKILL,
     }
     await init_bare_company_repo(company_git, initial_files=initial_files, default_branch="main")
 
@@ -152,12 +122,18 @@ def update_company_policy(rt: CompanyRuntime, policy_patch: Mapping[str, object]
         merged = company.policy.to_dict()
         merged.update(dict(policy_patch))
         parsed = parse_policy_json(json.dumps(merged))
-        if parsed.max_concurrent_runs < 1 or parsed.p1_reserved_slots < 0:
-            raise ValidationError("invalid_policy", "Concurrency limits must be non-negative.")
-        if parsed.p1_reserved_slots > parsed.max_concurrent_runs:
-            raise ValidationError(
-                "invalid_policy", "p1_reserved_slots cannot exceed max_concurrent_runs."
-            )
+        if (
+            parsed.max_concurrent_runs < 1
+            or parsed.default_lease_seconds < 1
+            or parsed.company_daily_limit_micros < 0
+            or parsed.company_monthly_limit_micros < 0
+            or parsed.financial_auto_approve_micros < 0
+            or parsed.financial_monthly_limit_micros < 0
+            or parsed.max_tree_cost_micros < 0
+        ):
+            raise ValidationError("invalid_policy", "Policy ceilings and limits must be valid.")
+        for glob_spec in (*parsed.require_owner_approval_paths, *parsed.audit_required_paths):
+            normalize_scoped_glob(glob_spec)
         tx.execute(
             "UPDATE company SET policy_json = ?, updated_at = ? WHERE singleton_slot = 1",
             (json.dumps(parsed.to_dict(), sort_keys=True), now),

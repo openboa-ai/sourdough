@@ -26,10 +26,11 @@ if TYPE_CHECKING:
 MAX_CONCURRENT_GIT_RPCS_GLOBAL: Final[int] = 8
 MAX_CONCURRENT_GIT_RPCS_PER_RUN: Final[int] = 2
 MAX_GIT_READS_PER_RUN: Final[int] = 120
+MAX_GIT_WRITES_PER_RUN: Final[int] = 50
 
 
 class _GitRpcLimiter:
-    """Per-app concurrency and per-run read limiter for Worker Plane Git Smart-HTTP routes."""
+    """Per-app concurrency and per-run read/write limiter for Worker Plane Git Smart-HTTP."""
 
     def __init__(
         self,
@@ -37,13 +38,27 @@ class _GitRpcLimiter:
         max_global: int = MAX_CONCURRENT_GIT_RPCS_GLOBAL,
         max_per_run: int = MAX_CONCURRENT_GIT_RPCS_PER_RUN,
         max_reads_per_run: int = MAX_GIT_READS_PER_RUN,
+        max_writes_per_run: int = MAX_GIT_WRITES_PER_RUN,
     ) -> None:
         self._max_global = max_global
         self._max_per_run = max_per_run
         self._max_reads_per_run = max_reads_per_run
+        self._max_writes_per_run = max_writes_per_run
         self._active_global = 0
         self._active_by_run: dict[str, int] = {}
         self._reads_by_run: dict[str, int] = {}
+        self._writes_by_run: dict[str, int] = {}
+
+    def _charge_counter(
+        self, counter: dict[str, int], run_id: str, *, limit: int, code: str, message: str
+    ) -> None:
+        used = counter.get(run_id, 0)
+        if used >= limit:
+            raise RateLimitError(code, message)
+        if len(counter) > 512 and run_id not in counter:
+            for stale_id in [rid for rid in counter if rid not in self._active_by_run]:
+                del counter[stale_id]
+        counter[run_id] = used + 1
 
     @contextlib.contextmanager
     def slot(self, run_id: str, *, is_write: bool) -> Iterator[None]:
@@ -56,15 +71,22 @@ class _GitRpcLimiter:
             raise RateLimitError(
                 "git_run_concurrency_limit", "Too many concurrent Git requests for this run."
             )
-        if not is_write:
-            reads = self._reads_by_run.get(run_id, 0)
-            if reads >= self._max_reads_per_run:
-                raise RateLimitError(
-                    "git_read_limit_exceeded", "Per-run Git Smart-HTTP read limit exceeded."
-                )
-            if len(self._reads_by_run) > 512 and run_id not in self._reads_by_run:
-                self._reads_by_run.clear()
-            self._reads_by_run[run_id] = reads + 1
+        if is_write:
+            self._charge_counter(
+                self._writes_by_run,
+                run_id,
+                limit=self._max_writes_per_run,
+                code="git_write_limit_exceeded",
+                message="Per-run Git Smart-HTTP write limit exceeded.",
+            )
+        else:
+            self._charge_counter(
+                self._reads_by_run,
+                run_id,
+                limit=self._max_reads_per_run,
+                code="git_read_limit_exceeded",
+                message="Per-run Git Smart-HTTP read limit exceeded.",
+            )
         self._active_global += 1
         self._active_by_run[run_id] = run_active + 1
         try:
@@ -106,6 +128,7 @@ def create_worker_app(
     max_git_global: int = MAX_CONCURRENT_GIT_RPCS_GLOBAL,
     max_git_per_run: int = MAX_CONCURRENT_GIT_RPCS_PER_RUN,
     max_git_reads_per_run: int = MAX_GIT_READS_PER_RUN,
+    max_git_writes_per_run: int = MAX_GIT_WRITES_PER_RUN,
 ) -> FastAPI:
     """Construct isolated Worker Plane app serving `/mcp`, `/llm-proxy`, and `/git`."""
     app = FastAPI(title="Sourdough Worker Plane", docs_url=None, redoc_url=None, openapi_url=None)
@@ -113,6 +136,7 @@ def create_worker_app(
         max_global=max_git_global,
         max_per_run=max_git_per_run,
         max_reads_per_run=max_git_reads_per_run,
+        max_writes_per_run=max_git_writes_per_run,
     )
 
     @app.exception_handler(SourdoughError)
@@ -179,7 +203,6 @@ def create_worker_app(
             bearer_token=token,
             workspace_slug=workspace_slug,
             service=service,
-            charge_write_attempt=is_write,
         )
         with git_limiter.slot(ctx.run_id, is_write=is_write):
             payload, media = await handle_git_http_request(
@@ -190,7 +213,6 @@ def create_worker_app(
                 advertise=False,
                 raw_body=await _read_bounded_body(request),
                 content_encoding=request.headers.get("content-encoding"),
-                attempt_already_charged=is_write,
             )
         return Response(content=payload, media_type=media, headers={"Cache-Control": "no-cache"})
 
