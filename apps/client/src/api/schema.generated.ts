@@ -30,6 +30,12 @@ export type ProposalStatus = (typeof PROPOSAL_STATUSES)[number];
 export const FULFILLMENT_STATUSES = ["none", "pending", "completed", "failed"] as const;
 export type FulfillmentStatus = (typeof FULFILLMENT_STATUSES)[number];
 
+export const RESOLUTION_ACTIONS = ["approve", "steer", "reject", "reconcile"] as const;
+export type ResolutionAction = (typeof RESOLUTION_ACTIONS)[number];
+
+export const RECONCILE_OUTCOMES = ["succeeded", "failed"] as const;
+export type ReconcileOutcome = (typeof RECONCILE_OUTCOMES)[number];
+
 export interface BriefingCountsResponse {
   readonly running: number;
   readonly waiting: number;
@@ -80,4 +86,11 @@ export interface BriefingResponse {
   readonly completed_work: readonly CompletedWorkSummaryResponse[];
   readonly counts: BriefingCountsResponse;
   readonly spend: BriefingSpendResponse;
+}
+
+export interface ResolveProposalRequest {
+  readonly action: ResolutionAction;
+  readonly expected_payload_sha256: string;
+  readonly resolution_note?: string;
+  readonly reconcile_outcome?: ReconcileOutcome | null;
 }

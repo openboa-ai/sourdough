@@ -9,8 +9,14 @@ import {
 } from "@openboa/yogurt";
 import { HonestRealityTray } from "@openboa/yogurt/agent-kit";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { ControlPlaneError, fetchBriefing, pauseCompany, resumeCompany } from "../api/client";
-import type { BriefingSnapshot } from "../api/types";
+import {
+  ControlPlaneError,
+  fetchBriefing,
+  pauseCompany,
+  resolveProposal,
+  resumeCompany,
+} from "../api/client";
+import type { BriefingSnapshot, ProposalRecord, ResolveProposalInput } from "../api/types";
 import { ConnectPanel } from "../features/auth/connect-panel";
 import { BriefingScreen } from "../features/briefing/briefing-screen";
 import { AppErrorBoundary } from "../shared/error-boundary";
@@ -157,6 +163,35 @@ export function App() {
     await runCompanyMutation((t) => resumeCompany(t), "Failed to resume company.");
   }
 
+  async function handleResolveProposal(
+    proposalId: string,
+    input: ResolveProposalInput,
+  ): Promise<ProposalRecord> {
+    const activeToken = tokenRef.current;
+    if (activeToken === null) {
+      throw new Error("Not connected to Control Plane.");
+    }
+    const sessionSeq = sessionSeqRef.current;
+    abortActiveRead();
+    try {
+      const updated = await resolveProposal(activeToken, proposalId, input);
+      if (sessionSeq === sessionSeqRef.current && tokenRef.current === activeToken) {
+        await syncAll(activeToken);
+      }
+      return updated;
+    } catch (err: unknown) {
+      if (
+        sessionSeq === sessionSeqRef.current &&
+        tokenRef.current === activeToken &&
+        isAuthError(err)
+      ) {
+        abortActiveRead();
+        reportError(err, "Authentication required.");
+      }
+      throw err;
+    }
+  }
+
   return (
     <Yogurt
       appearance={appearance}
@@ -221,6 +256,7 @@ export function App() {
               }}
               onPause={handlePause}
               onResume={handleResume}
+              onResolveProposal={handleResolveProposal}
             />
           )}
         </main>

@@ -43,6 +43,36 @@ body,
   gap: 14px;
 }
 
+.sd-proposal-extras {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.sd-proposal-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: break-word;
+  word-break: keep-all;
+}
+
+.sd-payload-pre {
+  margin: 0;
+  padding: 12px;
+  border-radius: var(--yg-radius-small);
+  background: var(--yg-z-recessed);
+  overflow-x: auto;
+  max-width: 100%;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
 .sd-dialog-actions {
   display: flex;
   justify-content: flex-end;

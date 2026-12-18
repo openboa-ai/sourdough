@@ -6,9 +6,14 @@ import argparse
 import json
 import pathlib
 import sys
-from typing import get_args
+from typing import TYPE_CHECKING, get_args
 
-from sourdough.api.schemas import BriefingResponse
+from sourdough.api.schemas import (
+    BriefingResponse,
+    ReconcileOutcome,
+    ResolutionAction,
+    ResolveProposalRequest,
+)
 from sourdough.domain.types import (
     CompanyStatus,
     FulfillmentStatus,
@@ -17,6 +22,9 @@ from sourdough.domain.types import (
     ProposalStatus,
     StopKind,
 )
+
+if TYPE_CHECKING:
+    from pydantic import BaseModel
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 OUTPUT_PATH = REPO_ROOT / "apps" / "client" / "src" / "api" / "schema.generated.ts"
@@ -31,7 +39,10 @@ _LITERALS: tuple[tuple[str, str, object], ...] = (
     ("PROPOSAL_ACTION_KINDS", "ProposalActionKind", ProposalActionKind),
     ("PROPOSAL_STATUSES", "ProposalStatus", ProposalStatus),
     ("FULFILLMENT_STATUSES", "FulfillmentStatus", FulfillmentStatus),
+    ("RESOLUTION_ACTIONS", "ResolutionAction", ResolutionAction),
+    ("RECONCILE_OUTCOMES", "ReconcileOutcome", ReconcileOutcome),
 )
+_MODELS: tuple[type[BaseModel], ...] = (BriefingResponse, ResolveProposalRequest)
 _PRIM = {
     "string": "string",
     "integer": "number",
@@ -47,20 +58,20 @@ def _as_dict(value: object) -> dict[str, object]:
     return {str(k): v for k, v in value.items()}
 
 
-def _ts_type(prop: dict[str, object], enums: dict[tuple[str, ...], str]) -> str:
+def _ts_type(prop: dict[str, object], enums: dict[tuple[object, ...], str]) -> str:
     if "$ref" in prop:
         return str(prop["$ref"]).rsplit("/", 1)[-1]
     if isinstance(any_of := prop.get("anyOf"), list):
         return " | ".join(_ts_type(_as_dict(b), enums) for b in any_of)
     if isinstance(vals := prop.get("enum"), list):
-        return enums.get(tuple(str(v) for v in vals), " | ".join(json.dumps(v) for v in vals))
+        return enums.get(tuple(vals), " | ".join(json.dumps(v) for v in vals))
     if (kind := str(prop.get("type", ""))) == "array":
         return f"readonly {_ts_type(_as_dict(prop.get('items')), enums)}[]"
     return _PRIM[kind]
 
 
 def _render_iface(
-    name: str, obj: dict[str, object], enums: dict[tuple[str, ...], str]
+    name: str, obj: dict[str, object], enums: dict[tuple[object, ...], str]
 ) -> list[str]:
     req = {str(v) for v in raw} if isinstance(raw := obj.get("required"), list) else set()
     body = [
@@ -71,12 +82,13 @@ def _render_iface(
 
 
 def render_client_schema() -> str:
-    """Render deterministic TS wire contracts from `BriefingResponse.model_json_schema()`."""
-    schema = _as_dict(BriefingResponse.model_json_schema())
-    enums = {tuple(str(v) for v in get_args(lit)): name for _, name, lit in _LITERALS}
+    """Render deterministic TS wire contracts from canonical Control Plane Pydantic models."""
+    enums: dict[tuple[object, ...], str] = {
+        tuple(get_args(lit)): name for _, name, lit in _LITERALS
+    }
     lines = [HEADER, ""]
     for cname, tname, lit in _LITERALS:
-        vals = [json.dumps(str(v)) for v in get_args(lit)]
+        vals = [json.dumps(v) for v in get_args(lit)]
         one = f"export const {cname} = [{', '.join(vals)}] as const;"
         block = (
             [one]
@@ -84,9 +96,18 @@ def render_client_schema() -> str:
             else [f"export const {cname} = [", *(f"  {v}," for v in vals), "] as const;"]
         )
         lines.extend([*block, f"export type {tname} = (typeof {cname})[number];", ""])
-    for dname, dobj in _as_dict(schema.get("$defs", {})).items():
-        lines.extend([*_render_iface(dname, _as_dict(dobj), enums), ""])
-    return "\n".join([*lines, *_render_iface(str(schema["title"]), schema, enums)]) + "\n"
+    emitted: set[str] = set()
+    for model in _MODELS:
+        schema = _as_dict(model.model_json_schema())
+        for dname, dobj in _as_dict(schema.get("$defs", {})).items():
+            if dname not in emitted:
+                emitted.add(dname)
+                lines.extend([*_render_iface(dname, _as_dict(dobj), enums), ""])
+        title = str(schema["title"])
+        if title not in emitted:
+            emitted.add(title)
+            lines.extend([*_render_iface(title, schema, enums), ""])
+    return "\n".join(lines[:-1]) + "\n"
 
 
 def main(argv: list[str] | None = None) -> int:

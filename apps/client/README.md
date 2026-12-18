@@ -6,6 +6,7 @@ Domain-neutral presentation tier for supervising an autonomous Sourdough Server 
 
 - **In-Memory Loopback Connect:** Authenticates directly to the loopback Control Plane using the operator `host.token` held strictly in browser memory (never persisted to browser storage, cookies, URLs, or proxy headers).
 - **Calm `$0`-LLM Briefing:** Live 3-state `Presence`, exact integer micro-USD spend (`daily_spent_micros`, `monthly_spent_micros`, `financial_committed_micros`), active work counts, and `HonestRealityTray` disclosure whenever paused or degraded.
+- **Pending Human Stops (`ApprovalFolio`):** Strict `expected_payload_sha256` CAS resolution (`approve`, `steer`, `reject`, `reconcile`) with verified host `Receipt` records and raw payload inspection.
 - **`0ms` Company Pause / Resume:** Immediate token revocation and scheduled-dispatch halt with confirmation dialog.
 
 ## UI development with Yogurt

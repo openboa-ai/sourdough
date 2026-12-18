@@ -13,6 +13,8 @@ export type {
   BriefingResponse as BriefingSnapshot,
   PresenceState,
   ProposalResponse as ProposalRecord,
+  ResolveProposalRequest as ResolveProposalInput,
+  StopKind,
 } from "./schema.generated.ts";
 
 const isObj = (v: unknown): v is Record<string, unknown> =>
