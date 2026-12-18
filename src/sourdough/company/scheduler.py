@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import datetime as dt
 import logging
+import os
 import pathlib
 from typing import TYPE_CHECKING, Final
 
@@ -31,6 +32,7 @@ from sourdough.company.workspaces import get_workspace_by_id, get_workspace_by_s
 from sourdough.domain.clock import format_utc, utc_day_key, utc_month_key
 from sourdough.domain.errors import (
     ConflictError,
+    ForbiddenError,
     InvariantError,
     NotFoundError,
     ValidationError,
@@ -49,7 +51,7 @@ from sourdough.domain.types import (
 from sourdough.platform.egress.llm_proxy import RegisteredProxyGrant
 from sourdough.platform.git_cli import clone_standalone, resolve_ref_sha
 from sourdough.platform.harnesses.registry import try_parse_session_id
-from sourdough.platform.host_files import rmtree_nofollow_force
+from sourdough.platform.host_files import rmtree_nofollow_force, write_relpath_nofollow
 
 if TYPE_CHECKING:
     from sourdough.domain.types import WorkspaceRecord
@@ -643,6 +645,57 @@ def _persist_sandbox_bases_tx(
         )
 
 
+def _read_text_nofollow(path: pathlib.Path) -> str | None:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, "rb") as fh:
+            return fh.read(256 * 1024).decode("utf-8")
+    except OSError, UnicodeDecodeError:
+        return None
+
+
+def _ensure_reused_clone_git_remote(
+    clone_dir: pathlib.Path, *, remote_url: str, default_branch: str, base_sha: str
+) -> bool:
+    """Migrate pre-upgrade reused sandboxes (missing `origin`/branch) strictly via `O_NOFOLLOW`."""
+    git_dir = clone_dir / ".git"
+    if clone_dir.is_symlink() or git_dir.is_symlink() or not git_dir.is_dir():
+        return False
+    cfg_text = _read_text_nofollow(git_dir / "config")
+    if cfg_text is None:
+        return False
+    if f"url = {remote_url}" in cfg_text:
+        return True
+    if '[remote "origin"]' in cfg_text:
+        return False
+    block = (
+        f'\n[remote "origin"]\n\turl = {remote_url}\n'
+        f"\tfetch = +refs/heads/*:refs/remotes/origin/*\n"
+        f'[branch "{default_branch}"]\n\tremote = origin\n'
+        f"\tmerge = refs/heads/{default_branch}\n"
+    )
+    try:
+        write_relpath_nofollow(git_dir, "config", (cfg_text + block).encode("utf-8"))
+        write_relpath_nofollow(
+            git_dir, f"refs/remotes/origin/{default_branch}", f"{base_sha}\n".encode("ascii")
+        )
+        head_text = (_read_text_nofollow(git_dir / "HEAD") or "").strip()
+        if len(head_text) == 40 and all(c in "0123456789abcdef" for c in head_text.lower()):
+            write_relpath_nofollow(
+                git_dir, f"refs/heads/{default_branch}", f"{head_text}\n".encode("ascii")
+            )
+            write_relpath_nofollow(
+                git_dir, "HEAD", f"ref: refs/heads/{default_branch}\n".encode("ascii")
+            )
+    except OSError, ForbiddenError:
+        return False
+    return True
+
+
 async def _prepare_persistent_work_sandbox(
     rt: CompanyRuntime,
     *,
@@ -658,7 +711,12 @@ async def _prepare_persistent_work_sandbox(
     reused_sha = await _can_reuse_persistent_clone(
         pathlib.Path(ws.root_path), work_clone, work.sandbox_base_sha
     )
-    if reused_sha is not None:
+    if reused_sha is not None and _ensure_reused_clone_git_remote(
+        work_clone,
+        remote_url=f"http://sourdough.local/git/{ws.slug}.git",
+        default_branch=ws.default_branch,
+        base_sha=reused_sha,
+    ):
         harness_home.mkdir(mode=0o700, parents=True, exist_ok=True)
         company_clone: pathlib.Path | None = None
         company_base_sha: str | None = None
@@ -668,6 +726,13 @@ async def _prepare_persistent_work_sandbox(
             company_base_sha = await _can_reuse_persistent_clone(
                 company_repo, company_clone, work.sandbox_company_base_sha
             )
+            if company_base_sha is not None and not _ensure_reused_clone_git_remote(
+                company_clone,
+                remote_url="http://sourdough.local/git/company.git",
+                default_branch=company_ws.default_branch,
+                base_sha=company_base_sha,
+            ):
+                company_base_sha = None
             if company_base_sha is None:
                 rmtree_nofollow_force(company_clone)
                 company_base_sha = await resolve_ref_sha(

@@ -5205,6 +5205,58 @@ async def test_pr3_round1_audit_external_bypass_stale_steer_auth_and_memory_case
             await land_changeset_three_step(rt, changeset_id=leg_chg_id)
         assert exc_leg.value.code == "stale_context"
 
+        #   3) Pre-upgrade persistent sandbox (no `origin`, detached HEAD) migrates via O_NOFOLLOW
+        #      preserving local uncommitted edits so `git push origin main` works cleanly!
+        from sourdough.company.scheduler import _ensure_reused_clone_git_remote
+        from sourdough.platform.git_cli import clone_standalone
+        from sourdough.platform.git_push_guard import run_git_rpc
+
+        pre_clone = tmp_path / "pre_upgrade_clone"
+        await clone_standalone(
+            pathlib.Path(co_ws.root_path),
+            pre_clone,
+            commit_sha=co_head,
+            remote_url=None,
+            checkout_branch=False,
+        )
+        (pre_clone / "local_draft.txt").write_text("keep-me\n", encoding="utf-8")
+        assert _ensure_reused_clone_git_remote(
+            pre_clone,
+            remote_url="http://sourdough.local/git/company.git",
+            default_branch="main",
+            base_sha=co_head,
+        )
+        assert (pre_clone / "local_draft.txt").read_text(encoding="utf-8") == "keep-me\n"
+        _, rem_out, _ = await run_git(("-C", str(pre_clone), "remote", "get-url", "origin"))
+        assert rem_out.strip() == "http://sourdough.local/git/company.git"
+        _, br_out, _ = await run_git(("-C", str(pre_clone), "symbolic-ref", "--short", "HEAD"))
+        assert br_out.strip() == "main"
+
+        #   4) Bounded `run_git_rpc` stdout cap kills runaway Git output; Worker Plane Git read
+        #      rate & concurrency limits return 429 cleanly!
+        with pytest.raises(ValidationError) as exc_big_out:
+            await run_git_rpc(
+                ("-C", co_ws.root_path, "cat-file", "-p", co_head),
+                max_stdout_bytes=16,
+            )
+        assert exc_big_out.value.code == "git_response_too_large"
+
+        limited_app = create_worker_app(rt, max_git_reads_per_run=2, max_git_per_run=1)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=limited_app), base_url="http://127.0.0.1"
+        ) as lim_client:
+            lim_hdr = {"Authorization": f"Bearer {ctx_leg.token}"}
+            for _ in range(2):
+                r_ok = await lim_client.get(
+                    "/git/company.git/info/refs?service=git-upload-pack", headers=lim_hdr
+                )
+                assert r_ok.status_code == 200
+            r_429 = await lim_client.get(
+                "/git/company.git/info/refs?service=git-upload-pack", headers=lim_hdr
+            )
+            assert r_429.status_code == 429
+            assert "git_read_limit_exceeded" in r_429.text
+
         # 4) P1-2 & P1-4: Auth/pause checked BEFORE body read; submit_attempts capped pre-unpack!
         worker_app = create_worker_app(rt)
         async with httpx.AsyncClient(
