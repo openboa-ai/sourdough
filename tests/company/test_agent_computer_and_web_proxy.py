@@ -108,7 +108,7 @@ async def test_persistent_agent_computer_home_and_live_server_web_proxy(
     tmp_path: pathlib.Path,
 ) -> None:
     """Agent home persists across works, isolates peers, survives sweeps, and proxies web calls."""
-    upstream, up_port, _ = _start_echo_http_server()
+    upstream, up_port, seen_headers = _start_echo_http_server()
     cfg = ServerConfig(
         company_dir=tmp_path / "co",
         control_port=0,
@@ -148,15 +148,21 @@ async def test_persistent_agent_computer_home_and_live_server_web_proxy(
             title="Write tool and browse",
             instructions=(
                 "# PYCODE_BEGIN\n"
-                "import os, pathlib, urllib.request\n"
+                "import os, pathlib, urllib.error, urllib.request\n"
                 "home = pathlib.Path(os.environ['HOME'])\n"
                 "(home / 'agent_state.txt').write_text('alpha-persisted', encoding='utf-8')\n"
                 "proxy_url = os.environ['HTTP_PROXY']\n"
+                "orig_no_proxy = os.environ.pop('NO_PROXY', '')\n"
+                "os.environ.pop('no_proxy', None)\n"
                 "handler = urllib.request.ProxyHandler({'http': proxy_url})\n"
                 "opener = urllib.request.build_opener(handler)\n"
-                f"url = 'http://localhost:{up_port}/via-proxy'\n"
-                "resp = opener.open(url, timeout=5)\n"
-                "print(resp.status, proxy_url, os.environ.get('NO_PROXY', ''))\n"
+                f"resp = opener.open('http://localhost:{up_port}/via-proxy', timeout=5)\n"
+                "deny_code = 0\n"
+                "try:\n"
+                "    opener.open('http://forbidden.example/', timeout=5)\n"
+                "except urllib.error.HTTPError as exc:\n"
+                "    deny_code = exc.code\n"
+                "print(resp.status, deny_code, proxy_url, orig_no_proxy)\n"
                 "# PYCODE_END"
             ),
             agent_id=agent_a.agent_id,
@@ -171,7 +177,9 @@ async def test_persistent_agent_computer_home_and_live_server_web_proxy(
         )
         assert r1 is not None
         assert str(r1["status"]) == "completed"
-        assert str(r1["summary"]).startswith("200 ")
+        assert str(r1["summary"]).startswith("200 403 ")
+        assert seen_headers
+        assert "proxy-authorization" not in seen_headers[-1]
         # Ephemeral web proxy token must be scrubbed from logs AND revoked after exit
         raw_log = (rt.company_dir / "logs" / f"{r1['run_id']}.jsonl").read_text(encoding="utf-8")
         assert "sd:tok_" not in raw_log
