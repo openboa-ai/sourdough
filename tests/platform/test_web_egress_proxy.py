@@ -634,15 +634,12 @@ async def test_web_egress_proxy_dns_timeout_releases_slot_and_idle_expiry(
 
 
 @pytest.mark.asyncio
-async def test_web_egress_proxy_dual_stack_fallback_and_full_duplex_activity(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Stalled first pinned IP falls back before 504; opposite-direction I/O keeps tunnel live."""
+async def test_web_egress_proxy_dual_stack_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Stalled first pinned IP must fall back to subsequent permitted IP before returning 504."""
     upstream, up_port, _ = _start_echo_http_server()
     proxy = WebEgressProxy(
         ssrf_policy=SsrfPolicy(is_production=False, allow_dev_loopback=True),
         connect_timeout_seconds=0.4,
-        idle_timeout_seconds=0.25,
     )
     orig_resolve = resolve_and_pin_ips
     orig_open = asyncio.open_connection
@@ -659,6 +656,39 @@ async def test_web_egress_proxy_dual_stack_fallback_and_full_duplex_activity(
             await asyncio.sleep(5.0)
         return await orig_open(host, port)
 
+    monkeypatch.setattr(web_proxy_mod, "resolve_and_pin_ips", _dual_resolve)
+    monkeypatch.setattr(asyncio, "open_connection", _stalling_first_open)
+    try:
+        _, proxy_port = await proxy.start(host="127.0.0.1", port=0)
+        proxy.register_run(
+            RegisteredWebProxyGrant(
+                token="tok-dual",
+                run_id="run_dual",
+                agent_id="agt_dns",
+                allowed_domains=("dualstack.test",),
+            )
+        )
+        r_dual = await _raw_proxy_exchange(
+            proxy_port,
+            (
+                f"GET http://dualstack.test:{up_port}/fallback HTTP/1.1\r\n"
+                f"Host: dualstack.test:{up_port}\r\n{_basic_auth_header('tok-dual')}\r\n\r\n"
+            ).encode(),
+            half_close=True,
+        )
+        assert r_dual.startswith((b"HTTP/1.0 200 ", b"HTTP/1.1 200 "))
+    finally:
+        await proxy.stop()
+        upstream.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_web_egress_proxy_full_duplex_activity_extends_backpressured_drain() -> None:
+    """Opposite-direction traffic keeps backpressured drain alive past `idle_timeout_seconds`."""
+    proxy = WebEgressProxy(
+        ssrf_policy=SsrfPolicy(is_production=False, allow_dev_loopback=True),
+        idle_timeout_seconds=0.25,
+    )
     received_beats: list[bytes] = []
 
     async def _duplex_srv(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
@@ -691,31 +721,16 @@ async def test_web_egress_proxy_dual_stack_fallback_and_full_duplex_activity(
         _, proxy_port = await proxy.start(host="127.0.0.1", port=0)
         proxy.register_run(
             RegisteredWebProxyGrant(
-                token="tok-dual",
-                run_id="run_dual",
+                token="tok-dup",
+                run_id="run_dup",
                 agent_id="agt_dns",
-                allowed_domains=("dualstack.test", "localhost"),
+                allowed_domains=("localhost",),
             )
         )
-        auth_dual = _basic_auth_header("tok-dual")
-
-        monkeypatch.setattr(web_proxy_mod, "resolve_and_pin_ips", _dual_resolve)
-        monkeypatch.setattr(asyncio, "open_connection", _stalling_first_open)
-        r_dual = await _raw_proxy_exchange(
-            proxy_port,
-            (
-                f"GET http://dualstack.test:{up_port}/fallback HTTP/1.1\r\n"
-                f"Host: dualstack.test:{up_port}\r\n{auth_dual}\r\n\r\n"
-            ).encode(),
-            half_close=True,
-        )
-        assert r_dual.startswith((b"HTTP/1.0 200 ", b"HTTP/1.1 200 "))
-
-        # Opposite-direction traffic keeps backpressured drain alive past idle_timeout (0.25s)
-        monkeypatch.setattr(asyncio, "open_connection", orig_open)
+        auth_dup = _basic_auth_header("tok-dup")
         dr, dw = await asyncio.open_connection("127.0.0.1", proxy_port)
         try:
-            dw.write(f"CONNECT localhost:{duplex_port} HTTP/1.1\r\n{auth_dual}\r\n\r\n".encode())
+            dw.write(f"CONNECT localhost:{duplex_port} HTTP/1.1\r\n{auth_dup}\r\n\r\n".encode())
             await dw.drain()
             dhead = await asyncio.wait_for(dr.readuntil(b"\r\n\r\n"), timeout=2.0)
             assert dhead.startswith(b"HTTP/1.1 200 ")
@@ -735,4 +750,3 @@ async def test_web_egress_proxy_dual_stack_fallback_and_full_duplex_activity(
         await proxy.stop()
         duplex_srv.close()
         await duplex_srv.wait_closed()
-        upstream.shutdown()

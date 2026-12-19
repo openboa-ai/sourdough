@@ -285,9 +285,11 @@ class WebEgressProxy:
     @property
     def base_url(self) -> str | None:
         """Return `http://<host>:<port>` while listening, else `None`."""
-        if self._bound_host is None or self._bound_port is None:
-            return None
-        return f"http://{_bracket_host(self._bound_host)}:{self._bound_port}"
+        return (
+            f"http://{_bracket_host(self._bound_host)}:{self._bound_port}"
+            if self._bound_host is not None and self._bound_port is not None
+            else None
+        )
 
     @property
     def bound_port(self) -> int | None:
@@ -303,10 +305,10 @@ class WebEgressProxy:
             port_set = {p for p in ports if p > 0}
             if self._bound_port is not None:
                 port_set.add(self._bound_port)
-            hosts = [
+            hosts = (
                 *self._configured_internal_hosts,
                 *((self._bound_host,) if self._bound_host else ()),
-            ]
+            )
             ips: set[str] = set()
             wildcard_local = False
             for host in hosts:
@@ -314,8 +316,7 @@ class WebEgressProxy:
                 wildcard_local = wildcard_local or is_unspec
                 if ip_str is not None and not is_unspec:
                     ips.add(ip_str)
-            self._blocked_ports = frozenset(port_set)
-            self._blocked_ips = frozenset(ips)
+            self._blocked_ports, self._blocked_ips = frozenset(port_set), frozenset(ips)
             self._block_all_local_ips = wildcard_local
 
     def _abort_conns(self, conns: Sequence[_LiveConn]) -> None:
@@ -335,10 +336,9 @@ class WebEgressProxy:
         if loop is None or loop.is_closed():
             _do_abort()
             return
-        try:
+        running: asyncio.AbstractEventLoop | None = None
+        with contextlib.suppress(RuntimeError):
             running = asyncio.get_running_loop()
-        except RuntimeError:
-            running = None
         if running is loop:
             _do_abort()
         else:
@@ -364,11 +364,7 @@ class WebEgressProxy:
         self._abort_conns(conns)
 
     def sync_agent_policy(
-        self,
-        agent_id: str,
-        *,
-        active: bool,
-        allowed_domains: tuple[str, ...],
+        self, agent_id: str, *, active: bool, allowed_domains: tuple[str, ...]
     ) -> int:
         """Immediately revoke or narrow all active proxy grants and tunnels for `agent_id`."""
         to_abort: list[_LiveConn] = []
@@ -408,8 +404,8 @@ class WebEgressProxy:
             grant = next(
                 (
                     g
-                    for tok, g in self._grants_by_token.items()
-                    if secrets.compare_digest(tok, raw_token)
+                    for t, g in self._grants_by_token.items()
+                    if secrets.compare_digest(t, raw_token)
                 ),
                 None,
             )
@@ -460,14 +456,11 @@ class WebEgressProxy:
         self.revoke_all()
         if self._server is not None:
             self._server.close()
-            abort_clients = getattr(self._server, "abort_clients", None)
-            if callable(abort_clients):
+            if callable(abort_clients := getattr(self._server, "abort_clients", None)):
                 abort_clients()
             await self._server.wait_closed()
             self._server = None
-        self._bound_host = None
-        self._bound_port = None
-        self._loop = None
+        self._bound_host = self._bound_port = self._loop = None
 
     async def _send_and_close(self, writer: asyncio.StreamWriter, payload: bytes) -> None:
         with contextlib.suppress(OSError, RuntimeError, TimeoutError):
@@ -524,10 +517,10 @@ class WebEgressProxy:
 
     async def _finish_bridge(
         self,
-        *,
         c2u: asyncio.Task[bool],
         u2c: asyncio.Task[bool],
         done: set[asyncio.Task[bool]],
+        *,
         single_response: bool,
     ) -> None:
         if any(not t.cancelled() and t.result() for t in done):
@@ -559,7 +552,7 @@ class WebEgressProxy:
         u2c = asyncio.create_task(self._pipe(up_r, client_w, last_activity))
         try:
             done, _ = await asyncio.wait({c2u, u2c}, return_when=asyncio.FIRST_COMPLETED)
-            await self._finish_bridge(c2u=c2u, u2c=u2c, done=done, single_response=single_response)
+            await self._finish_bridge(c2u, u2c, done, single_response=single_response)
             await asyncio.gather(c2u, u2c, return_exceptions=True)
         finally:
             for t in (c2u, u2c):
@@ -572,17 +565,15 @@ class WebEgressProxy:
 
     def _hits_blocked_internal(self, pinned_ips: Sequence[str], port: int) -> bool:
         with self._lock:
-            blocked_ports, blocked_ips, block_local = (
+            ports, ips, block_local = (
                 self._blocked_ports,
                 self._blocked_ips,
                 self._block_all_local_ips,
             )
-        if port not in blocked_ports:
+        if port not in ports:
             return False
         return any(
-            (addr := unwrap_ip(ip)).is_loopback
-            or str(addr) in blocked_ips
-            or (block_local and addr.is_private)
+            (a := unwrap_ip(ip)).is_loopback or str(a) in ips or (block_local and a.is_private)
             for ip in pinned_ips
         )
 
@@ -632,13 +623,13 @@ class WebEgressProxy:
 
     async def _connect_pinned(
         self,
-        *,
         host: str,
         port: int,
-        is_connect: bool,
         grant: RegisteredWebProxyGrant,
         conn: _LiveConn,
         client_w: asyncio.StreamWriter,
+        *,
+        is_connect: bool,
     ) -> tuple[asyncio.StreamReader, asyncio.StreamWriter] | None:
         if not is_web_domain_allowed(host, grant.allowed_domains):
             await self._send_and_close(client_w, _http_error_bytes(403, "Domain Not Allowed"))
@@ -730,7 +721,7 @@ class WebEgressProxy:
                 return
             host, port, origin_path = parsed_http
         upstream = await self._connect_pinned(
-            host=host, port=port, is_connect=is_connect, grant=grant, conn=conn, client_w=writer
+            host, port, grant, conn, writer, is_connect=is_connect
         )
         if upstream is None:
             return

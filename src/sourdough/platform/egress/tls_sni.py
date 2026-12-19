@@ -32,12 +32,10 @@ class TlsClientHelloProgress:
 def _parse_sni_extension(ext_data: bytes) -> str | None:
     if len(ext_data) < 5:
         return None
-    list_len = struct.unpack_from("!H", ext_data, 0)[0]
-    if list_len != len(ext_data) - 2:
+    list_len, name_type, name_len = struct.unpack_from("!HBH", ext_data, 0)
+    if list_len != len(ext_data) - 2 or name_type != _TLS_SNI_HOST_NAME or name_len == 0:
         return None
-    name_type = ext_data[2]
-    name_len = struct.unpack_from("!H", ext_data, 3)[0]
-    if name_type != _TLS_SNI_HOST_NAME or name_len == 0 or 3 + name_len != list_len:
+    if 3 + name_len != list_len:
         return None
     try:
         raw_host = ext_data[5 : 5 + name_len].decode("ascii")
@@ -121,22 +119,14 @@ def _evaluate_handshake_bytes(hs: bytes) -> TlsClientHelloProgress | None:
         return None
     ext = _extract_client_hello_extensions(hs[4 : 4 + hs_len])
     sni = _parse_extensions_sni(ext) if ext is not None else None
-    return (
-        TlsClientHelloProgress("valid", sni=sni)
-        if sni is not None
-        else TlsClientHelloProgress("invalid")
-    )
+    return TlsClientHelloProgress("valid", sni=sni) if sni else TlsClientHelloProgress("invalid")
 
 
 def inspect_tls_client_hello(wire: bytes) -> TlsClientHelloProgress:
     """Parse bounded TLS record(s) and extract the validated ClientHello SNI hostname."""
-    if not wire:
-        return TlsClientHelloProgress("need_more")
-    if len(wire) > MAX_TLS_CLIENT_HELLO_BYTES:
-        return TlsClientHelloProgress("invalid")
-    pos = 0
-    records = 0
-    hs = bytearray()
+    if not wire or len(wire) > MAX_TLS_CLIENT_HELLO_BYTES:
+        return TlsClientHelloProgress("invalid" if wire else "need_more")
+    pos, records, hs = 0, 0, bytearray()
     while pos < len(wire):
         records += 1
         if records > _MAX_CLIENT_HELLO_RECORDS:
