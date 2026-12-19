@@ -82,6 +82,7 @@ class CreateAgentRequest(StrictModel):
     model: str
     harness_options: dict[str, object] = Field(default_factory=dict)
     allowed_connectors: list[str] | None = None
+    allowed_web_domains: list[str] = Field(default_factory=list)
     daily_budget_micros: int = 10_000_000
     max_concurrent_runs: int = 2
 
@@ -91,6 +92,7 @@ class UpdateAgentRequest(StrictModel):
 
     status: AgentStatus | None = None
     mandate: str | None = None
+    allowed_web_domains: list[str] | None = None
     daily_budget_micros: int | None = None
     max_concurrent_runs: int | None = None
 

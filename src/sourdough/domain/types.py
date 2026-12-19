@@ -168,11 +168,12 @@ class AgentRecord:
     harness_options: tuple[tuple[str, object], ...]
     model: str
     allowed_connectors: tuple[str, ...] | None
-    daily_budget_micros: int
-    max_concurrent_runs: int
-    status: AgentStatus
-    created_at: str
-    updated_at: str
+    allowed_web_domains: tuple[str, ...] = ()
+    daily_budget_micros: int = 10_000_000
+    max_concurrent_runs: int = 2
+    status: AgentStatus = "active"
+    created_at: str = ""
+    updated_at: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -433,6 +434,8 @@ class SandboxLaunchSpec:
     extra_ro_mounts: tuple[tuple[pathlib.Path, str], ...] = ()
     extra_rw_mounts: tuple[tuple[pathlib.Path, str], ...] = ()
     agent_home_dir: pathlib.Path | None = None
+    web_proxy_url: str | None = None
+    no_proxy: str | None = None
     work_id: str | None = None
 
 
@@ -484,6 +487,9 @@ class WorkerRunSpec:
     harness_home_dir: pathlib.Path | None = None
     agent_home_dir: pathlib.Path | None = None
     response_spill_dir: pathlib.Path | None = None
+    web_proxy_url: str | None = None
+    web_proxy_token: str | None = None
+    no_proxy: str | None = None
     resume_session_id: str | None = None
     persistent_home: bool = False
     max_wall_seconds: int | None = None

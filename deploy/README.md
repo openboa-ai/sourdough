@@ -21,15 +21,18 @@ cp deploy/.env.example deploy/.env
 docker network create --internal sourdough-internal
 # Minimal CLI/code sandbox:
 docker build -f deploy/agent-sandbox.Dockerfile -t sourdough-agent:local .
-# Or full agent computer image (Chromium + Playwright + Xvfb + xauth + xdotool + scrot):
+# Or full agent computer image (Chromium + Playwright + Xvfb + xdotool + scrot):
 # docker build -f deploy/agent-computer.Dockerfile -t sourdough-computer:local .
 ENV=production sourdough-server \
   --company-dir /var/lib/sourdough/company \
   --port 4310 \
   --worker-host 172.18.0.1 \
   --worker-port 4311 \
+  --web-proxy-port 4312 \
   --oci-image sourdough-agent:local \
   --oci-network sourdough-internal
 ```
 
 > **Security invariant:** Never mount `/var/run/docker.sock` inside worker containers or untrusted containers, and never bind the Control Plane (`/api/v1/*`) to a container bridge interface reachable by workers.
+>
+> **TLS ECH note for browsers:** `WebEgressProxy` enforces exact TLS `ClientHello` SNI == `CONNECT` authority and rejects Encrypted Client Hello (`0xFE0D`) fail-closed. `deploy/agent-computer.Dockerfile` ships a managed Chromium policy disabling ECH (`{"EncryptedClientHelloEnabled":false}`); standalone Chromium/Playwright launches outside that image should pass `--disable-features=EncryptedClientHello`.

@@ -28,6 +28,7 @@ from sourdough.domain.errors import ForbiddenError, InvariantError, ValidationEr
 from sourdough.platform.db import CompanyDatabase
 from sourdough.platform.egress.llm_proxy import LlmBudgetProxy
 from sourdough.platform.egress.ssrf import SsrfPolicy
+from sourdough.platform.egress.web_proxy import WebEgressProxy
 from sourdough.platform.harnesses.runner import HarnessWorker, build_default_registry
 from sourdough.platform.sandbox.host_os import HostOsSandboxProvider
 from sourdough.platform.sandbox.in_container import ContainerSandboxProvider
@@ -70,6 +71,7 @@ class ServerConfig:
     control_port: int = 4310
     worker_host: str = "127.0.0.1"
     worker_port: int = 4311
+    web_proxy_port: int | None = None
     sandbox: SandboxMode = "auto"
     worker_user: str | None = None
     oci_image: str = DEFAULT_OCI_IMAGE
@@ -151,6 +153,7 @@ class SourdoughServer:
         )
         self.sandbox = build_sandbox_provider(cfg, company_tag=safe_tag)
         self.llm_proxy = LlmBudgetProxy(ssrf_policy=self.ssrf_policy, scrubber=self.scrubber)
+        self.web_proxy = WebEgressProxy(ssrf_policy=self.ssrf_policy)
         self.worker = HarnessWorker(
             sandbox=self.sandbox,
             scrubber=self.scrubber,
@@ -168,6 +171,7 @@ class SourdoughServer:
             sandbox=self.sandbox,
             worker=self.worker,
             llm_proxy=self.llm_proxy,
+            web_proxy=self.web_proxy,
             ssrf_policy=self.ssrf_policy,
             events=self.events,
             worker_plane_url=worker_url,
@@ -181,6 +185,11 @@ class SourdoughServer:
         )
         self.control_port = cfg.control_port
         self.worker_port = cfg.worker_port
+        self.web_proxy_port = (
+            (0 if cfg.worker_port == 0 else 4312)
+            if cfg.web_proxy_port is None
+            else cfg.web_proxy_port
+        )
         self._control_srv: _ManagedUvicornServer | None = None
         self._worker_srv: _ManagedUvicornServer | None = None
         self._sockets: list[socket.socket] = []
@@ -196,51 +205,14 @@ class SourdoughServer:
         """Return active internal Worker Plane base URL."""
         return f"http://{self.config.worker_host}:{self.worker_port}"
 
-    async def start(self) -> None:
-        """Verify sandbox network isolation, run `start == recover`, and launch listeners."""
-        await self.sandbox.verify_network(self.config.oci_network)
-        recovery = await start_recover(self.runtime)
-        logger.info("start_recover completed: %s", recovery)
+    @property
+    def web_proxy_url(self) -> str | None:
+        """Return active internal `WebEgressProxy` base URL while listening."""
+        return self.web_proxy.base_url
 
-        ctrl_sock, ctrl_port = _bind_tcp_socket("127.0.0.1", self.config.control_port)
-        wrk_sock, wrk_port = _bind_tcp_socket(self.config.worker_host, self.config.worker_port)
-        self._sockets = [ctrl_sock, wrk_sock]
-        self.control_port = ctrl_port
-        self.worker_port = wrk_port
-        self.runtime.worker_plane_url = self.worker_url
-
-        ctrl_cfg = uvicorn.Config(
-            self.control_app,
-            host="127.0.0.1",
-            port=ctrl_port,
-            log_level=self.config.log_level,
-            access_log=False,
-        )
-        wrk_cfg = uvicorn.Config(
-            self.worker_app,
-            host=self.config.worker_host,
-            port=wrk_port,
-            log_level=self.config.log_level,
-            access_log=False,
-        )
-        self._control_srv = _ManagedUvicornServer(ctrl_cfg)
-        self._worker_srv = _ManagedUvicornServer(wrk_cfg)
-
-        self._tasks = [
-            asyncio.create_task(self._control_srv.serve(sockets=[ctrl_sock])),
-            asyncio.create_task(self._worker_srv.serve(sockets=[wrk_sock])),
-        ]
-        while not (self._control_srv.started and self._worker_srv.started):
-            for t in self._tasks:
-                if t.done():
-                    t.result()
-            await asyncio.sleep(0.02)
-        self.scheduler.start()
-
-    async def stop(self) -> None:
-        """Gracefully stop scheduler, kill active runs, drain HTTP listeners, and close SQLite."""
-        await self.scheduler.stop()
-        await self.worker.kill_all()
+    async def _close_listeners(self) -> None:
+        await self.web_proxy.stop()
+        self.runtime.web_proxy_url = None
         if self._control_srv is not None:
             self._control_srv.should_exit = True
         if self._worker_srv is not None:
@@ -248,10 +220,74 @@ class SourdoughServer:
         if self._tasks:
             await asyncio.gather(*self._tasks, return_exceptions=True)
             self._tasks.clear()
+        self._control_srv = None
+        self._worker_srv = None
         for sock in self._sockets:
             with contextlib.suppress(OSError):
                 sock.close()
         self._sockets.clear()
+
+    async def start(self) -> None:
+        """Verify sandbox network isolation, run `start == recover`, and launch listeners."""
+        await self.sandbox.verify_network(self.config.oci_network)
+        recovery = await start_recover(self.runtime)
+        logger.info("start_recover completed: %s", recovery)
+
+        try:
+            ctrl_sock, ctrl_port = _bind_tcp_socket("127.0.0.1", self.config.control_port)
+            self._sockets.append(ctrl_sock)
+            wrk_sock, wrk_port = _bind_tcp_socket(self.config.worker_host, self.config.worker_port)
+            self._sockets.append(wrk_sock)
+            self.control_port = ctrl_port
+            self.worker_port = wrk_port
+            self.runtime.worker_plane_url = self.worker_url
+
+            _, proxy_port = await self.web_proxy.start(
+                host=self.config.worker_host, port=self.web_proxy_port
+            )
+            self.web_proxy_port = proxy_port
+            self.web_proxy.set_blocked_loopback_ports(
+                (ctrl_port, wrk_port, proxy_port),
+                internal_hosts=("127.0.0.1", "::1", self.config.worker_host),
+            )
+            self.runtime.web_proxy_url = self.web_proxy.base_url
+
+            ctrl_cfg = uvicorn.Config(
+                self.control_app,
+                host="127.0.0.1",
+                port=ctrl_port,
+                log_level=self.config.log_level,
+                access_log=False,
+            )
+            wrk_cfg = uvicorn.Config(
+                self.worker_app,
+                host=self.config.worker_host,
+                port=wrk_port,
+                log_level=self.config.log_level,
+                access_log=False,
+            )
+            self._control_srv = _ManagedUvicornServer(ctrl_cfg)
+            self._worker_srv = _ManagedUvicornServer(wrk_cfg)
+
+            self._tasks = [
+                asyncio.create_task(self._control_srv.serve(sockets=[ctrl_sock])),
+                asyncio.create_task(self._worker_srv.serve(sockets=[wrk_sock])),
+            ]
+            while not (self._control_srv.started and self._worker_srv.started):
+                for t in self._tasks:
+                    if t.done():
+                        t.result()
+                await asyncio.sleep(0.02)
+            self.scheduler.start()
+        except BaseException:
+            await self._close_listeners()
+            raise
+
+    async def stop(self) -> None:
+        """Gracefully stop scheduler, kill active runs, drain listeners, and close SQLite."""
+        await self.scheduler.stop()
+        await self.worker.kill_all()
+        await self._close_listeners()
         self.db.close()
 
     async def serve_forever(self) -> None:
@@ -276,6 +312,9 @@ def build_server_parser() -> argparse.ArgumentParser:
     parser.add_argument("--worker-host", default="127.0.0.1", help="Worker Plane bind host.")
     parser.add_argument("--worker-port", type=int, default=4311, help="Worker Plane bind port.")
     parser.add_argument(
+        "--web-proxy-port", type=int, default=4312, help="Worker Web Egress Proxy bind port."
+    )
+    parser.add_argument(
         "--sandbox",
         choices=("auto", "oci", "host", "container"),
         default="auto",
@@ -299,6 +338,7 @@ def run_server_args(ns: argparse.Namespace) -> int:
         control_port=int(ns.port),
         worker_host=str(ns.worker_host),
         worker_port=int(ns.worker_port),
+        web_proxy_port=int(ns.web_proxy_port),
         sandbox=ns.sandbox,
         worker_user=str(ns.worker_user) if ns.worker_user else None,
         oci_image=str(ns.oci_image),

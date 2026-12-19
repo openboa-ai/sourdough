@@ -172,6 +172,7 @@ def _register_agent_trigger_routes(router: APIRouter, rt: CompanyRuntime) -> Non
             model=body.model,
             harness_options=body.harness_options,
             allowed_connectors=body.allowed_connectors,
+            allowed_web_domains=body.allowed_web_domains,
             daily_budget_micros=body.daily_budget_micros,
             max_concurrent_runs=body.max_concurrent_runs,
         )
@@ -184,6 +185,7 @@ def _register_agent_trigger_routes(router: APIRouter, rt: CompanyRuntime) -> Non
             agent_id,
             status=body.status,
             mandate=body.mandate,
+            allowed_web_domains=body.allowed_web_domains,
             daily_budget_micros=body.daily_budget_micros,
             max_concurrent_runs=body.max_concurrent_runs,
         )

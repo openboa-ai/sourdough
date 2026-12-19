@@ -20,6 +20,7 @@ from sourdough.platform.sandbox.env_policy import (
     FILE_NOFOLLOW_FLAGS,
     SubprocessSandboxProcess,
     build_clean_host_env,
+    build_proxy_env_vars,
     clean_argv,
     exec_bounded_command,
     prepare_tree_nofollow,
@@ -331,6 +332,7 @@ class ContainerSandboxProvider:
                 "HOME",
                 str(agent_home_resolved) if agent_home_resolved is not None else self._home_dir,
             )
+            env.update(build_proxy_env_vars(spec.web_proxy_url, spec.no_proxy))
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 cwd=str(work_resolved),

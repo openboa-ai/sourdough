@@ -65,6 +65,7 @@ sourdough/
 │   │       ├── http_client.py          # Connector HTTP dispatch + secret injection + response caps
 │   │       ├── mcp_client.py           # Official mcp streamable_http_client + bounded sanitization
 │   │       ├── llm_proxy.py            # LlmBudgetProxy (/llm-proxy/*, 0ms stream sever, token metering)
+│   │       ├── web_proxy.py            # WebEgressProxy (SSRF-pinned HTTP/HTTPS CONNECT, 0ms tunnel abort)
 │   │       └── pricing.py              # genai-prices adapter (Decimal -> int micros + unpriced_tokens)
 │   ├── company/                        # L2: Unique 0->1 Agent-Native Company OS
 │   │   ├── company.py                  # Sovereign Node bootstrap, start == recover, 0ms Company Pause

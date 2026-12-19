@@ -469,6 +469,7 @@ async def cancel_work_cascade(
     for rid in runs_to_kill:
         rt.mcp_tokens.revoke_run(rid)
         rt.llm_proxy.revoke_run(rid)
+        rt.web_proxy.revoke_run(rid)
         await rt.worker.kill_run(rid)
     for cid in cancelled_ids:
         await destroy_work_sandbox(rt, cid)
@@ -940,6 +941,7 @@ def list_active_agents_roster(rt: CompanyRuntime) -> tuple[dict[str, object], ..
                 "mandate": ag.mandate,
                 "harness": ag.harness,
                 "model": ag.model,
+                "allowed_web_domains": list(ag.allowed_web_domains),
             }
         )
     return tuple(out)

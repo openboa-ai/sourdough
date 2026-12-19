@@ -5,8 +5,11 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime as dt
+import json
 import logging
 import pathlib
+import urllib.parse
+from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from sourdough.company.runtime import (
@@ -41,6 +44,7 @@ from sourdough.domain.types import (
     WorkRecord,
 )
 from sourdough.platform.egress.llm_proxy import RegisteredProxyGrant
+from sourdough.platform.egress.web_proxy import RegisteredWebProxyGrant
 from sourdough.platform.git_cli import clone_work_repo
 from sourdough.platform.harnesses.registry import try_parse_session_id
 from sourdough.platform.host_files import (
@@ -53,7 +57,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from sourdough.domain.types import WorkspaceRecord
-    from sourdough.platform.db import WriteTransaction
+    from sourdough.platform.db import ReadSnapshot, WriteTransaction
 
 logger = logging.getLogger("sourdough.scheduler")
 
@@ -132,6 +136,7 @@ async def recover_expired_leases(rt: CompanyRuntime) -> int:
     for rid in expired_run_ids:
         rt.mcp_tokens.revoke_run(rid)
         rt.llm_proxy.revoke_run(rid)
+        rt.web_proxy.revoke_run(rid)
         await rt.worker.kill_run(rid)
     if recovered:
         rt.signal_wakeup()
@@ -487,6 +492,60 @@ def _prepare_agent_home(rt: CompanyRuntime, agent_id: str) -> pathlib.Path:
     return assert_safe_sandbox_path(rt.company_dir, home_dir)
 
 
+def _read_committed_run_web_domains(snap: ReadSnapshot, run_id: str) -> tuple[str, ...]:
+    row = snap.fetchone(
+        """
+        SELECT r.status AS run_status,
+               c.status AS company_status,
+               a.status AS agent_status,
+               a.allowed_web_domains_json AS allowed_web_domains_json
+        FROM runs r
+        JOIN agents a ON a.agent_id = r.agent_id
+        JOIN company c ON c.singleton_slot = 1
+        WHERE r.run_id = ?
+        """,
+        (run_id,),
+    )
+    if row is None or (
+        str(row["run_status"]),
+        str(row["company_status"]),
+        str(row["agent_status"]),
+    ) != ("running", "active", "active"):
+        return ()
+    return tuple(str(x) for x in json.loads(str(row["allowed_web_domains_json"] or "[]")))
+
+
+def _build_web_proxy_env(
+    rt: CompanyRuntime, *, run_id: str, agent: AgentRecord
+) -> tuple[str | None, str | None, str | None]:
+    """Register ephemeral `WebEgressProxy` grant atomically with committed DB policy."""
+    if not rt.web_proxy_url:
+        return None, None, None
+    parsed = urllib.parse.urlsplit(rt.web_proxy_url)
+    if not parsed.hostname or parsed.port is None:
+        return None, None, None
+    tok = new_ephemeral_token()
+    with rt.db.serialized_read() as snap:
+        domains = _read_committed_run_web_domains(snap, run_id)
+        if not domains:
+            return None, None, None
+        rt.web_proxy.register_run(
+            RegisteredWebProxyGrant(
+                token=tok,
+                run_id=run_id,
+                agent_id=agent.agent_id,
+                allowed_domains=domains,
+            )
+        )
+    host_part = f"[{parsed.hostname}]" if ":" in parsed.hostname else parsed.hostname
+    auth_url = f"http://sd:{tok}@{host_part}:{parsed.port}"
+    no_proxy_hosts = ["127.0.0.1", "localhost", "::1"]
+    wrk_host = urllib.parse.urlsplit(rt.worker_plane_url).hostname
+    if wrk_host and wrk_host not in no_proxy_hosts:
+        no_proxy_hosts.append(wrk_host)
+    return auth_url, tok, ",".join(no_proxy_hosts)
+
+
 def _abort_prelaunch_for_inactive_agent(
     rt: CompanyRuntime, *, run_id: str, work_id: str, agent_status: str
 ) -> None:
@@ -644,7 +703,7 @@ async def execute_claimed_run(
         run_live = rt.db.fetchone(
             """
             SELECT r.status AS run_status, w.status AS work_status, c.status AS company_status,
-                   a.status AS agent_status
+                   a.status AS agent_status, a.allowed_web_domains_json AS allowed_web_domains_json
             FROM runs r
             JOIN work w ON w.work_id = r.work_id
             JOIN agents a ON a.agent_id = r.agent_id
@@ -667,6 +726,12 @@ async def execute_claimed_run(
             )
             finalized = True
             return
+        agent = replace(
+            agent,
+            allowed_web_domains=tuple(
+                str(x) for x in json.loads(str(run_live["allowed_web_domains_json"] or "[]"))
+            ),
+        )
 
         responses_dir = rt.sandboxes_dir / work.work_id / "responses"
         responses_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
@@ -721,6 +786,9 @@ async def execute_claimed_run(
                 )
             )
 
+        web_proxy_url, web_proxy_token, no_proxy = _build_web_proxy_env(
+            rt, run_id=run_id, agent=agent
+        )
         can_resume = (
             resumed_sandbox
             and work.harness_session_id is not None
@@ -764,6 +832,9 @@ async def execute_claimed_run(
             harness_home_dir=harness_home,
             agent_home_dir=agent_home,
             response_spill_dir=responses_dir,
+            web_proxy_url=web_proxy_url,
+            web_proxy_token=web_proxy_token,
+            no_proxy=no_proxy,
             resume_session_id=resume_session_id,
             persistent_home=True,
         )
@@ -799,6 +870,7 @@ async def execute_claimed_run(
     finally:
         rt.mcp_tokens.revoke_run(run_id)
         rt.llm_proxy.revoke_run(run_id)
+        rt.web_proxy.revoke_run(run_id)
         rt.llm_proxy.mark_run_settled(run_id)
         try:
             await _settle_run_sandbox(rt, work_id=work.work_id)
