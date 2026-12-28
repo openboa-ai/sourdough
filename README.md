@@ -5,16 +5,17 @@ put the dough to work
 <!-- /starter:project -->
 
 Sourdough aims to let anyone create, own and grow an agent-native company.
-The founder sets direction and delegates authority. Employees discover work,
-serve customers and improve how the company operates. What they learn should
-help the next employee make a better decision.
+A founder sets its purpose and delegates authority. Agents discover work,
+serve customers and change how the company organizes itself.
 
 ## Start here
 
-1. Read the [whitepaper](WHITEPAPER.md) and its proposed first proof. Can an
-   improvement reach a customer and survive a change of employee?
-2. Follow the [document map](docs/README.md#sourdough) from that decision to
-   the evidence a founder would need. Product design and code await approval.
+1. Read the [whitepaper](WHITEPAPER.md) to see how a company can organize
+   itself and which decisions stay with the founder.
+2. Review the [first proof proposal](docs/proposals/first-proof.md) separately.
+   It asks whether a benefit to customers survives a change of responsibility.
+3. Follow the [document map](docs/README.md#sourdough) to find the records.
+   Both drafts await review. Product design and implementation remain on hold.
 
 ## Working in this repository
 

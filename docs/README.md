@@ -2,17 +2,21 @@
 
 ## Sourdough
 
-Read [TASTE](../TASTE.md), the [founding brief](../WHITEPAPER.md) and
-[engineering principles](../PRINCIPLES.md) in that order. The founder's
-decision in the brief is open. The paths below are destinations for future
-decisions. Use the [record directory](#project-records) to find actual work.
+Read [TASTE](../TASTE.md), the [whitepaper](../WHITEPAPER.md) and
+[engineering principles](../PRINCIPLES.md) in that order. The founder’s
+decision on the company’s purpose and authority is pending.
+
+The [first proof proposal](proposals/first-proof.md) is a separate choice.
+It describes a possible trial and what could disprove the claim. No trial
+has been authorized or run. Use the [record directory](#project-records)
+to find existing work. The paths below are destinations after approval.
 
 | Reader's question | Where the answer belongs after approval |
 |---|---|
 | What can the founder delegate and what remains theirs to decide? | `docs/PRD.md` names the promise and its limits. |
-| Did the customer benefit, and did the company respect their choices? | `docs/prd-acceptance.md` gives both cases, observable differences and forbidden effects. |
+| Did the customer benefit, and did the company respect their choices? | `docs/prd-acceptance.md` gives success cases, counterexamples and forbidden effects. |
 | Did the benefit persist after handoff within the same budget? | `docs/metrics/` defines units, costs and exclusions. `docs/evaluations/` fixes the comparison and counterexamples before observing results. |
-| Who is accountable if work changes hands? | `docs/architecture.md` explains responsibilities and failure boundaries. Link shared contracts only where a second reader depends on them. |
+| How can responsibility move without losing a promise or extending authority? | `docs/architecture.md` explains responsibilities and failure boundaries. Link shared contracts only where a second reader depends on them. |
 | What exactly will change and how can we tell? | `docs/changes/<id>/spec.md` connects an approved promise to runnable cases. `docs/verification/` describes independent checks and recovery. |
 | What happened on this revision? | `docs/evidence/` records observations, costs, unresolved effects and gaps. Link the run from its owning record. |
 

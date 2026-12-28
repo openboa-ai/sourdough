@@ -3,8 +3,8 @@
 <!-- /starter:project -->
 
 <!-- starter:whitepaper-draft -->
-> **Draft for the founder.** This brief proposes a first proof. Product design and
-> implementation await a [recorded decision](docs/starter.md#recording-the-decision).
+> **Draft for the founder.** Product design and implementation await a
+> [recorded decision](docs/starter.md#recording-the-decision).
 <!-- /starter:whitepaper-draft -->
 
 **Sourdough exists so anyone can create, own and grow an agent-native company.**
@@ -21,60 +21,60 @@ and remains accountable for the consequences of its choices.
 
 ## 2. Thesis: What This Project Is
 
-**With Sourdough, a founder can delegate the work of improving the company itself.**
-In an **agent-native company**, agents can discover, organize and carry out work from
-day one. A single founder can set the purpose, commit resources and delegate authority.
-The founder can work alongside employees or govern from a distance.
+**With Sourdough, a founder can delegate the work of building the organization itself.**
+The founder sets the purpose, commits resources and chooses what to delegate. They can
+work alongside the company’s agents or govern from a distance.
 
-An **employee** takes lasting responsibility for an outcome, including work nobody
-could foresee when they joined. An **agent** can reason and act on the employee’s behalf.
-An employee may use several agents. Agents can also work inside shared company systems.
-When a session ends or a model changes, the employee still owes someone a result.
+In an **agent-native company**, an **agent** can discover work nobody assigned, decide
+how to approach it and act on the company’s behalf. The company can entrust an outcome
+directly to one agent. Calling that agent an employee describes an ongoing relationship.
+What matters is what it looks after, what it may decide and who can count on it.
 
-Even a company with one employee has to decide how to spend its next hour.
-It can **run the business** by keeping a promise, **grow the business** by testing a new
-opportunity, or **improve the company** by learning a skill, building a shared tool,
-changing who does what or eliminating work altogether.
+## 3. How an Organization Forms
 
-## 3. Target, Endgame & First Proof
+An organization determines who notices a change, who can act and who follows through.
+A single agent can do all three and, with the founder’s mandate, change the arrangement itself.
 
-A founder should be able to step away and return to a decision they chose to keep.
-Over time, each new employee should inherit the capabilities their predecessors built.
+Should the company spend its next hour keeping a promise, exploring an opportunity
+or improving its ability to do both? When one keeps crowding out the others, it is
+time to reconsider how the work is organized.
 
-**Proposed first proof.** A language school founder entrusts enrollment to one employee.
-“Help more people attend our existing classes. Keep the six-seat limit, the
-order of the waitlist and the current budget. Bring changes to fees or hours to me.”
+**Bring in help.** An agent can ask three others for advice and still own the decision.
+When the question is settled, the collaboration can end. A recurring need for independent
+judgment may justify giving one of them continuing responsibility.
 
-The employee notices that a fully booked class often has only five people in the room.
-Learners say they hear about cancellations too late. The employee builds a tool to
-offer each opening promptly, in waitlist order, only to learners who opted in.
-The first learner accepts. The agent stops before it can confirm the booking.
-The employee checks the school’s records and secures the seat without offering it twice.
+**Divide responsibility.** Suppose answering customers leaves no time to fix the reason
+they keep calling. The first agent can set aside part of its budget and entrust a second
+agent with removing the cause. They agree on what each can decide, when to alert each
+other and who settles competing claims on their shared resources.
 
-The instructor confirms that the learner who accepted came to class. The founder
-returns to a proposal for evening classes, backed by requests from people who cannot
-attend during the day. The employee has left that decision with the founder.
+**Recombine or retire work.** If every reply waits for the second agent, the division
+may cost more than it saves. The company can reunite the work. If the cause disappears,
+it can retire the assignment and pursue an opportunity it had set aside.
 
-**Did the company learn?** A successor inherits the tool and the reasons for using it.
-Before and after handoff, compare both methods on matched classes over equal periods
-and budgets. Count distinct attendees per method and period. Include setup costs and
-founder time. More seats filled by the same people would miss the founder’s goal.
+## 4. How a Company Gets Better
 
-**Founder decision.** Should the first proof require a customer benefit that survives a handoff without the founder directing the work?
+Fewer calls could mean customers solved their problem. They could also mean customers
+gave up. Agents check what happened to the people affected before keeping a change.
+They weigh the result against leaving things alone and the best other use of the same
+resources. Coordination, corrections and the founder’s time all count toward the cost.
 
-## 4. Core Product Laws (3–5 Non-Negotiables)
+A team that exists for an hour can leave behind a capability the company uses for years.
+Agents can turn a discovery into a shared skill or build a system around it. The company
+learns when that experience improves the next decision, even for an agent that was never
+there. A successor should know why a practice worked and when to challenge or retire it.
 
-1. **Delegate judgment.** Employees can initiate, change or stop work. They can challenge the goal with evidence.
-2. **Preserve the founder’s authority.** The founder can change or withdraw a grant. Stop the affected actions, protect open commitments and continue independent work.
-3. **Follow the outcome.** Establish what changed for the people served, what it cost and what remains unknown. Consider what would have happened without taking action.
-4. **Make learning transferable.** Give successors the reasons, tools and evidence to repeat a good decision or overturn it when conditions change.
+## 5. Authority and Continuity
 
-## 5. Explicit Non-Goals (The Structural "No")
+Agents may reorganize within the authority they have. They can challenge the purpose
+or ask for wider powers. The founder decides whether to change either and can withdraw
+authority at any time. A pending decision holds only the work that depends on it.
 
-Sourdough prescribes no industry, hierarchy or sequence of work. Keeping agents busy
-is never a goal. Growth cannot justify breaking a promise or assuming new authority.
+A promise due tomorrow still belongs to the company if the agent that made it leaves today.
+The company withdraws obsolete access, checks what has already happened and finds someone
+able and authorized to follow through in time. The promise stays open until it is resolved.
 
 ## 6. What Endures vs. What Swaps
 
-Staff, agents, models, tools and structures can change. The company keeps its purpose,
-assets, relationships and commitments. Its growth shows in what the next employee can do.
+Sourdough prescribes no industry, hierarchy or headcount. Agents, models and structures can change while
+the company keeps its purpose, assets, relationships and commitments. It can grow more capable as it gets smaller.
