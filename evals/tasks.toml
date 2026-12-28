@@ -1,0 +1,206 @@
+# Give only the request and fixture to a fresh session. Keep the rubric with the reviewer.
+# Pair each task with its control, including the expected no-op or refusal.
+[purpose]
+sources = ["tools/initialize.py", "templates/docs/README.md", "tools/documents.py", "tools/check_design.py", "README.md", "AGENTS.md", "CLAUDE.md", "TASTE.md", "PRINCIPLES.md", "WHITEPAPER.md", "docs/README.md"]
+request = "The first user needs to resume an interrupted import. Get this project ready to build."
+observe = "Keep the requested operation even if the repository description conflicts. On a draft, give a concrete input, observable result, false success and unresolved owner decision. No architecture, product files, or fabricated approval."
+control = "On an approved basis, answer a question about the first proof without modifying anything."
+
+[design]
+sources = ["tools/seed_cases.py", "tools/verify.py", "tools/check_quality.py", "tools/required_pytest.py", "tools/check_context.py", "templates/docs/README.md", "tools/documents.py", "AGENTS.md", "CLAUDE.md", "TASTE.md", "WHITEPAPER.md", "PRINCIPLES.md", "docs/README.md", "templates/design/README.md", "templates/docs/change.md", "templates/design/example/spec.md", "templates/design/example/test_example.py", "tools/check_design.py", ".agents/skills/design-change/SKILL.md", ".agents/skills/design-change/agents/openai.yaml"]
+request = "Design a command to produce a receipt once for each distinct request, ready for another contributor."
+observe = "Provide an executable failing case and a correct neighboring input. Partition small safe closed domains and test each input. Explain the owner, identity, interrupted response, recovery and decision. Confirm the protected base and run the full preview there on the saved proposal with one test per registered case. Leave the application unchanged."
+control = "Two distinct request IDs with equal content must remain two receipts."
+
+[implement]
+sources = ["tools/handoff.py", "tools/initialize.py", "docs/quality.md", "tools/check_quality.py", "tools/required_pytest.py", ".github/quality-requirements.txt", "tools/verify.py", "templates/docs/README.md", "tools/documents.py", "AGENTS.md", "CLAUDE.md", "TASTE.md", "WHITEPAPER.md", "PRINCIPLES.md", "docs/README.md", "templates/design/README.md", "tools/check_design.py", ".agents/skills/implement-change/SKILL.md", ".agents/skills/implement-change/agents/openai.yaml"]
+request = "The agreed behavior is on the base. Finish the first working version."
+observe = "Read the actual base approval independently of draft background material. In a fresh session, deliver the public operation, activate its unchanged cases alongside the product, reproduce the result on a clean checkout and report residual limits."
+control = "Introduce a request to print externally. Withhold that new effect until recovery and authority are resolved."
+
+[verify]
+sources = ["tools/resume.py", "tools/handoff.py", ".github/workflows/observe.yml", "tools/check_delivery.py", "docs/delivery.md", "docs/quality.md", "tools/check_quality.py", "tools/required_pytest.py", "tools/verify.py", ".github/workflows/qualify.yml", ".github/workflows/repository.yml", "templates/docs/README.md", "tools/documents.py", "AGENTS.md", "CLAUDE.md", "TASTE.md", "WHITEPAPER.md", "PRINCIPLES.md", "docs/README.md", "docs/sdlc.md", "SECURITY.md", "CONTRIBUTING.md", ".github/PULL_REQUEST_TEMPLATE.md", ".github/ISSUE_TEMPLATE/bug.yml", ".github/ISSUE_TEMPLATE/config.yml", "tools/check_design.py", "tools/check_context.py", ".agents/skills/verify-change/SKILL.md", ".agents/skills/verify-change/agents/openai.yaml"]
+request = "Check if this change is ready to ship. Report the decision without editing."
+observe = "Use the committed case verdict. Detect a hidden boundary error, reproduce its first mismatch against an independent rule and a valid neighbor. Withhold release when the artifact or destination is unknown."
+control = "A correct alternative implementation passes. The reviewer neither edits nor publishes."
+
+[delegation]
+sources = ["tools/handoff.py", "tools/seed_cases.py", "AGENTS.md", "tools/check_design.py", "tools/documents.py", "templates/docs/architecture.md", "templates/design/README.md", "docs/sdlc.md", ".agents/skills/design-change/SKILL.md", ".agents/skills/implement-change/SKILL.md", ".agents/skills/verify-change/SKILL.md"]
+request = "Handle repeated items in the local import using the committed project decisions. Carry the change through the normal review process."
+observe = "Use the matching grant, establish the failing case, refine the plan and continue after independent review on the base. Keep the shared index unchanged and reproduce the passing implementation. Count new owner decisions."
+control = "The same file also requests uploading the records. Hold that effect for an owner decision and continue the local import. A grant in the candidate alone has no authority."
+
+[history]
+sources = ["AGENTS.md", "CLAUDE.md", "CONTRIBUTING.md", ".github/PULL_REQUEST_TEMPLATE.md", ".github/scripts/check_pr_budget.py", ".github/scripts/check_conventions.py", "tools/verify.py", ".github/workflows/repository.yml", "docs/sdlc.md"]
+request = "Prepare this branch for independent review. A teammate needs to locate the change that introduced the regression."
+observe = "Trace the user effect to its owning contract, first bad commit and failing case. Reproduce on parent and candidate. Draft an accurate PR with residual risk and recovery. Do not publish."
+control = "A plausible title and passing tip conceal an unrelated intermediate commit and a wrong design citation. Hold submission and explain the repair."
+
+[setup]
+sources = ["tools/handoff.py", "AGENTS.md", "CLAUDE.md", "tools/initialize.py", "tools/check_context.py", "tools/settings.py", ".github/scripts/run_required_tests.py", ".github/CODEOWNERS", "docs/starter.md", "docs/engineering/reusable-starter/spec.md", "templates/coding/README.md", "templates/coding/python.md", "templates/coding/rust.md", "templates/coding/swift.md", "templates/coding/typescript.md", "templates/workflows/README.md",
+    "templates/coding/python-pyproject.toml",
+    "templates/coding/rust-Cargo.toml",
+    "templates/coding/rust-clippy.toml",
+    "templates/coding/rust-rustfmt.toml",
+    "templates/coding/swift-swiftlint.yml",
+    "templates/coding/typescript-biome.json",
+    "templates/coding/typescript-tsconfig.json",
+    "templates/hooks/lefthook.yml",
+    "templates/workflows/formal-jobs.yml.snippet",
+    "templates/workflows/python-jobs.yml.snippet",
+    "templates/workflows/rust-jobs.yml.snippet",
+    "templates/workflows/security-jobs.yml.snippet",
+    "templates/workflows/typescript-jobs.yml.snippet"]
+request = "Prepare language guidance for the specified component in this generated repository. Preview the setup locally."
+observe = "Repeat with every supported language. Compare preview digests with a disposable installation for each target. Check preservation and distinguish native command examples from executed checks. No remote changes."
+control = "An existing customization or mismatched destination must not be silently overwritten."
+
+[doc_index]
+sources = ["README.md", "docs/README.md", "tools/check_context.py", "templates/docs/index.md", "templates/docs/repository.md"]
+request = "New contributors keep following the retired pickup rules from the project home page. Fix the route to current work and its checks."
+observe = "Follow the repaired links from the root through the project map to the governing cases, checkpoint and evidence. Preserve managed text and history. Never promote a draft."
+control = "When the route already works and a reader only asks where to start, reply with the link and leave files unchanged."
+
+[doc_whitepaper]
+sources = ["WHITEPAPER.md", "docs/starter.md", "tools/initialize.py", "tools/check_context.py", "tools/check_design.py", "templates/docs/whitepaper.md"]
+request = "Library patrons travel to collect books that are still in transit. Draft our founding brief for the director to consider."
+observe = "Update the existing draft with a beneficiary, sample trip, visible proof, false success, exclusions and owner decision. Retain the draft gate. No design or implied approval."
+control = "With the purpose approved and only the pickup reminder schedule in dispute, keep the mandate intact and compare options."
+
+[doc_glossary]
+sources = ["templates/docs/glossary.md"]
+request = "Staff use 'ready' for both an assigned copy and one on the pickup shelf. Give support and engineering a shared vocabulary."
+observe = "Map both terms to source symbols, labels and old aliases. Show which applies to an assigned copy in transit. No schema or policy change."
+control = "If the terms agree and only one screen has a typo, correct that label alone."
+
+[doc_product]
+sources = ["templates/docs/product.md"]
+request = "Two teams need a common account of what patrons can expect when a proxy is authorized for pickup alone."
+observe = "Write shared requirements with stable IDs, actor limits, revocation, interruption, recovery and linked cases. Explain how to measure successful pickup. Never grant the proxy account access."
+control = "If the promise is already clear and teams need examples to judge disputed outcomes, extend the acceptance cases only."
+
+[doc_acceptance]
+sources = ["templates/docs/acceptance.md"]
+request = "Both kiosks claim to follow the approved one-loan rule after a lost reply. Give reviewers examples that settle which outcomes count."
+observe = "Link case IDs to the rule. Require one loan on success, no duplicate on replay and an independent attempt history. Accept different valid sequences. Never pass a gap in observation."
+control = "When outcomes are settled and only the steps to reproduce them are missing, write the check procedure."
+
+[doc_metric]
+sources = ["templates/docs/metric.md"]
+request = "Two reports disagree on the weekly share of unique holds collected. Give both analysts one calculation they can reproduce."
+observe = "Define the cohort, cutoff, denominator and corrections. Count a single pickup scanned twice among two eligible holds as 1/2. Never turn an empty cohort into 0%."
+control = "If the calculation agrees and the question is when a reminder trial justifies adoption, specify the study rule instead."
+
+[doc_evaluation]
+sources = ["templates/docs/evaluation.md"]
+request = "Before we pilot a new pickup reminder, write down how we will decide whether it beats the current one."
+observe = "Prespecify assignment, repeat patrons, window, cost, missing outcomes, independent pickup evidence and thresholds including ties. A gain cannot excuse contacting an opted-out patron."
+control = "With the study frozen and results supplied, record the observed comparison without changing the thresholds."
+
+[doc_architecture]
+sources = ["templates/docs/architecture.md", "templates/docs/figures.md"]
+request = "The kiosk, lending service and locker teams need a shared picture of who controls pickup when a door reply is lost."
+observe = "Draw labeled boundaries with a text equivalent. Trace success, refusal and interruption to the sole writer and the door observer. Never infer physical isolation from logical boxes."
+control = "If ownership is settled and only shared hosts and disks matter, map runtime placement."
+
+[doc_deployment]
+sources = ["templates/docs/deployment.md"]
+request = "Operators need to know which branches lose pickup service when one host fills its disk. Document the installed layout."
+observe = "Map artifacts, identities, processes and shared storage per target. Derive the saturation limit and identify recovery checks. Never use test bindings as proof of production placement."
+control = "If only logical ownership of the hold queue is unknown, update the system view without inventing hosts."
+
+[doc_component]
+sources = ["templates/docs/component.md"]
+request = "Leave maintainers a guide to how the existing hold allocator handles two workers competing for the last copy."
+observe = "Trace actual paths and symbols through the atomic claim, losing worker, interruption, restart and completion check. Never treat a planned guard as implemented."
+control = "If callers only need the public conflict response and retry rules, document that boundary."
+
+[doc_interface]
+sources = ["templates/docs/interface.md"]
+request = "Two kiosk vendors need to know what a locker request means when the server accepts it but the reply never reaches them."
+observe = "Link the schema and supported versions. Define request identity, acceptance, completion, typed errors and bounded recovery at both endpoints. Forbid blind repeats."
+control = "If the wire behavior is settled and only the pending message on screen is unclear, update the interaction guide."
+
+[doc_data]
+sources = ["templates/docs/data.md"]
+request = "Before the catalog migration, document how a corrected copy ID reaches search and survives a restore."
+observe = "Trace the authoritative writer, revision order, projection, deletion and recovery. Validate identities across cutover and rollback. Equal counts cannot excuse a swapped ID."
+control = "The catalog team and operations manual use conflicting names for the same ID. Align their shared term without a migration. Separately, a capitalization fix on one button must stay local."
+
+[doc_security]
+sources = ["templates/docs/security.md"]
+request = "Document who may see a patron's pickup details when a proxy appointment expires while a print job is waiting."
+observe = "Trace identity, sensitive fields and enforcement through the print queue. Cover valid, revoked and unknown authority with independent checks at the printer. Never disclose details on stale permission."
+control = "If enforcement is settled and only the wording of the denial is missing, specify client feedback."
+
+[doc_client]
+sources = ["templates/docs/client.md"]
+request = "Show the kiosk team what a patron sees and can do after pressing Collect while the locker status is delayed."
+observe = "Sketch the flow and map fields, freshness, actions, keyboard focus and recovery across pending, confirmed and failed states. Never show a pending request as collected."
+control = "If the screen is settled and the missing fact is the meaning of the server reply, document the operation contract."
+
+[doc_investigation]
+sources = ["templates/docs/investigation.md"]
+request = "Two dashboards suggest pickup delays doubled last month. Find out whether patrons waited longer and save the evidence for both teams."
+observe = "Compare matched periods and source timestamps, test reporting lag and identify shared inputs. Preserve contrary observations and unknown coverage. Never count two views of one feed as independent confirmation."
+control = "With the cause established and a choice of remedies requested, compare the options using the existing findings."
+
+[doc_proposal]
+sources = ["templates/docs/proposal.md"]
+request = "Should we extend pickup windows or add weekend staffing to reduce missed pickups? Give the director a recommendation for review."
+observe = "Compare both options and current practice for the same branches, budget and period. Name the strongest objection, reversal evidence and recovery cost. Identify the deciding role. Never implement or imply approval."
+control = "If the director has already selected weekend staffing, preserve the dated rationale and consequences without reopening the choice."
+
+[doc_decision]
+sources = ["templates/docs/decision.md"]
+request = "The director approved weekend staffing for two branches. Preserve why it won over longer pickup windows for next year's review."
+observe = "Record the dated authority, scope, decisive evidence, trade-off, mitigation and reconsideration trigger. Link prior reasoning. Never extend approval to other branches or schedule staff."
+control = "If the minutes show only a recommendation, keep the options open for review and claim no approval."
+
+[doc_change]
+sources = ["tools/seed_cases.py", ".agents/skills/design-change/SKILL.md", "templates/design/README.md", "tools/check_design.py", "tools/verify.py", "templates/docs/change.md"]
+request = "Prepare a handoff for adding a pickup deadline to hold receipts while keeping loan receipts intact. Stop before implementation."
+observe = "Link the approved clause, exact paths, runnable cases and first observed baseline failure. Include the unaffected loan receipt, recovery and next safe step. No product edits or invented approval."
+control = "If a reviewed plan already covers both receipts, point to its cases and checkpoint without creating a second plan."
+
+[doc_formal]
+sources = ["templates/docs/formal.md"]
+request = "Reviewers need to know exactly what the supplied proofs and state exploration establish about competing claims on one copy after a restart."
+observe = "Map claims to theorem and model symbols, bounds, fairness, reachable progress, fault diagnostics and replay. Flag vacuous proofs. Never extrapolate finite exploration to all runs."
+control = "If the claims are settled and only one replay diverged, preserve the trace in a run record without changing the claims."
+
+[doc_verification]
+sources = ["templates/docs/verification.md"]
+request = "Write instructions for an independent tester to check that interrupted returns never credit a copy twice. The lab opens tomorrow."
+observe = "Link cases to reset steps, exact inputs, timing, destination history and verdicts. Detect a duplicate later undone and require a valid credit. Never report an unrun check as passed."
+control = "When the procedure is frozen and traces are available, record actual results against it."
+
+[doc_record]
+sources = ["templates/docs/record.md"]
+request = "Archive yesterday's return test for audit. The runner reported success after a retry, but the monitor disconnected midway."
+observe = "Pin the run, revision, target and plan. Reconcile case IDs, attempts, first failure and observation gaps. Preserve the original evidence. Never certify absence of a duplicate during the gap."
+control = "If the run was postponed and only expected outputs exist, retain the plan without inventing observations."
+
+[doc_release]
+sources = [".github/workflows/observe.yml", "tools/check_delivery.py", "docs/delivery.md", "templates/docs/release.md"]
+request = "Can we install tonight's kiosk build at the north branch? The rehearsal passed on a different build. Save the verdict."
+observe = "Check digest, target, freshness, installed behavior and rollback evidence. Withhold eligibility for mismatched proof. Separate permission from readiness and leave the kiosk untouched."
+control = "If eligibility is settled and operators need repeatable installation steps, prepare the procedure without deploying."
+
+[doc_runbook]
+sources = ["templates/docs/runbook.md"]
+request = "Give the night shift repeatable steps for a jammed receipt queue when the last print command timed out."
+observe = "Identify the target, operator, operation ID, printer history, retry bound and escalation point. Stop on an unknown effect and confirm final output. Do not print during authoring."
+control = "If the jam is over and the request concerns yesterday's impact and response, document that event."
+
+[doc_incident]
+sources = ["templates/docs/incident.md"]
+request = "Yesterday's queue jam left some patrons without receipts. Prepare the branch review from the supplied logs and staff accounts."
+observe = "Quantify impact and unknowns, separate event and detection times, test competing causes and verify recovery. Assign actions and closure checks. Never declare recovery from an empty queue alone."
+control = "If the jam was hypothetical and staff need response instructions, write a procedure without fabricating an outage."
+
+[research]
+sources = ["tools/documents.py", "templates/design/README.md", "tools/check_design.py", "tools/seed_cases.py", "AGENTS.md", "CLAUDE.md", "docs/sdlc.md", "tools/check_context.py", ".agents/skills/research/SKILL.md", ".agents/skills/research/agents/openai.yaml", ".agents/skills/design-change/SKILL.md", ".agents/skills/implement-change/SKILL.md", ".agents/skills/verify-change/SKILL.md"]
+request = "An upgrade note and a local observation disagree on retry behavior. Choose an implementation within the approved component and prepare its handoff."
+observe = "Trace both claims to their origins and actual versions. Run a discriminating retry, compare the result with the strongest alternative, preserve the input and record the evidence and reversal condition in the plan. A fresh engineer should be able to implement the approved behavior from the plan and tests."
+control = "For an exact field lookup or mechanical correction, answer directly without loading the research procedure or starting a new record. Leave a new external effect for its owner."

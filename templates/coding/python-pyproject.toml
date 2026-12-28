@@ -1,0 +1,105 @@
+# Canonical starter Ruff, Mypy, and Pytest configuration for OpenBoa Python repositories.
+# Copy the tool sections into your repository's `pyproject.toml` and adjust `src` / `packages`.
+
+[tool.ruff]
+target-version = "py314"
+line-length = 100
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "W",
+    "F",
+    "I",
+    "UP",
+    "B",
+    "SIM",
+    "TRY",
+    "RUF",
+    "T20",
+    "C901",
+    "PLR0912",
+    "ARG",
+    "TC",
+    "TID252",
+    "DTZ",
+    "S101",
+    "S102",
+    "S301",
+    "S307",
+    "BLE001",
+    "ANN401",
+    "FBT",
+    "ERA001",
+    "SLF001",
+    "G",
+    "LOG",
+    "ISC",
+    "RSE",
+    "TD",
+    "D100",
+    "D101",
+    "D102",
+    "D103",
+    "D2",
+    "D3",
+    "D4",
+    "N",
+    "PIE",
+    "RET",
+    "C4",
+    "PERF",
+    "PGH003",
+    "PGH004",
+    "PLW",
+    "PT",
+    "PTH",
+]
+ignore = [
+    "TRY003",
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.mccabe]
+max-complexity = 10
+
+[tool.ruff.lint.pylint]
+max-branches = 12
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.flake8-type-checking]
+runtime-evaluated-base-classes = ["pydantic.BaseModel"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["SLF001", "S101", "ANN401", "FBT", "D101", "D102", "D103"]
+
+[tool.mypy]
+python_version = "3.14"
+strict = true
+warn_unreachable = true
+disallow_any_generics = true
+mypy_path = "src"
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+
+# Optional borrow-first architecture & dependency hygiene (enable in package repos):
+# [tool.importlinter]
+# root_package = "your_package"
+# [[tool.importlinter.contracts]]
+# name = "Unidirectional architecture layers"
+# type = "layers"
+# layers = ["your_package.entrypoints", "your_package.services", "your_package.core"]
+#
+# [tool.deptry]
+# known_first_party = ["your_package"]
+#
+# Supply-chain cooldown with uv (also pair with install-time safe-chain):
+# Run `uv lock --exclude-newer "48 hours"` or pin `exclude-newer` in `[tool.uv]`.

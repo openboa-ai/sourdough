@@ -1,0 +1,4 @@
+interface:
+  display_name: "Design a Change"
+  short_description: "Define behavior and test the first failure"
+  default_prompt: "Use $design-change to prepare a change for a new user-visible requirement."

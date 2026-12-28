@@ -1,0 +1,4 @@
+interface:
+  display_name: "Research a Decision"
+  short_description: "Resolve conflicting evidence with a local check"
+  default_prompt: "Use $research to resolve a decision and verify the evidence that could change it."

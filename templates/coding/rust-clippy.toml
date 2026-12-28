@@ -1,0 +1,21 @@
+# Canonical starter Clippy configuration for OpenBoa Rust repositories.
+# Copy to repository root as `clippy.toml`.
+
+cognitive-complexity-threshold = 15
+
+# Permit ergonomic assertions and indexing inside `#[cfg(test)]` while keeping production panic-free.
+# Note: in multi-crate workspaces (`crates/*/tests/*.rs`), non-`#[test]` helpers in integration test
+# files are not matched by Clippy's top-level `tests/` heuristic—return `Result` with `?` from shared
+# integration helpers or keep them inside `#[cfg(test)]` modules.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-indexing-slicing-in-tests = true
+allow-dbg-in-tests = true
+allow-print-in-tests = true
+
+# Optional project-specific bans for pure core crates (uncomment and tailor per repository):
+# disallowed-methods = [
+#   { path = "std::time::SystemTime::now", reason = "Inject an explicit Clock trait instead of ambient wall time." },
+#   { path = "std::time::Instant::now", reason = "Inject an explicit Clock trait for deterministic simulation." },
+# ]

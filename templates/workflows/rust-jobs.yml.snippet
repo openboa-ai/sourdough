@@ -1,0 +1,55 @@
+# Add this job to `.github/workflows/repository.yml`, expose `run_rust` from `naming`,
+# list `rust` in `required.needs`, and require:
+#   [[ ("$RUN_RUST" == false && "$RUST" == skipped) || ("$RUN_RUST" == true && "$RUST" == success) ]]
+#
+# Uses SHA-pinned `dtolnay/rust-toolchain` (master) and `Swatinem/rust-cache` with committed
+# `Cargo.lock` (`--locked`) and strict Clippy/rustdoc warnings-as-errors.
+
+  rust:
+    name: Rust checks
+    needs: naming
+    if: ${{ needs.naming.outputs.run_rust == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      RUSTDOCFLAGS: "-D warnings"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          # Pin a concrete channel (e.g., "1.94.1") or match committed `rust-toolchain.toml`
+          # so 6-week toolchain updates remain deliberate PRs.
+          toolchain: stable
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Run format, strict Clippy, rustdoc, and workspace test suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+          cargo doc --workspace --no-deps --all-features --locked
+          test_log="${RUNNER_TEMP}/cargo-test.log"
+          cargo test --workspace --all-features --locked | tee "$test_log"
+          python3 -I - "$test_log" <<'PY'
+          import re, sys
+          ansi = re.compile(r"\x1b\[[0-9;]*m")
+          text = ansi.sub("", open(sys.argv[1], encoding="utf-8").read())
+          matches = re.findall(
+              r"^test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored; \d+ measured; (\d+) filtered out\b",
+              text,
+              flags=re.MULTILINE,
+          )
+          passed = sum(int(m[0]) for m in matches)
+          failed = sum(int(m[1]) for m in matches)
+          ignored = sum(int(m[2]) for m in matches)
+          filtered = sum(int(m[3]) for m in matches)
+          if not matches or passed < 1 or failed > 0 or ignored > 0 or filtered > 0:
+              raise SystemExit(
+                  f"Required cargo test suite must run >= 1 test with 0 failures, 0 ignored, and 0 filtered "
+                  f"(suites={len(matches)}, passed={passed}, failed={failed}, ignored={ignored}, filtered={filtered})"
+              )
+          PY

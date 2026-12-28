@@ -1,0 +1,77 @@
+# Canonical starter workspace manifest and lint floor for OpenBoa Rust 2024 repositories.
+# Copy into your repository's root `Cargo.toml`, adjust `members`, and inherit workspace lints
+# in member crates with:
+#
+#   [lints]
+#   workspace = true
+#
+# Any leaf crate genuinely requiring FFI or low-level `unsafe` MUST define its own `[lints]` table
+# (instead of `workspace = true`) with `unsafe_code = "deny"` and `undocumented_unsafe_blocks = "deny"`.
+# Enable `#![warn(missing_docs)]` at library crate roots (`src/lib.rs`) so binaries and integration
+# tests remain clean without boilerplate crate-level headers.
+
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+unused_qualifications = "warn"
+trivial_casts = "warn"
+trivial_numeric_casts = "warn"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+
+# Zero panic and crash shortcuts in production code (allowed in tests via `clippy.toml`).
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+indexing_slicing = "deny"
+exit = "deny"
+
+# Zero silent result discards, lossy casts, or raw float equality.
+let_underscore_must_use = "deny"
+float_cmp = "deny"
+lossy_float_literal = "deny"
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "deny"
+cast_precision_loss = "deny"
+
+# Zero telemetry noise, leaked destructors, or blanket suppressions.
+# (`await_holding_lock` is already enforced via `all = "deny"` / `clippy::suspicious`.)
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+mem_forget = "deny"
+rc_mutex = "deny"
+undocumented_unsafe_blocks = "deny"
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+
+# Guard genuine complexity without arbitrary argument-count, line-count, or noisy pedantic churn.
+cognitive_complexity = "warn"
+rest_pat_in_fully_bound_structs = "warn"
+too_many_arguments = "allow"
+too_many_lines = "allow"
+must_use_candidate = "allow"
+implicit_hasher = "allow"
+multiple_crate_versions = "allow"
+cargo_common_metadata = "allow"
+
+# Recommended release hardening for financial or safety-critical workspaces:
+# [profile.release]
+# overflow-checks = true
+# lto = "thin"
+# codegen-units = 1

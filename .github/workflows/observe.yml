@@ -1,0 +1,76 @@
+name: Verify destination evidence
+
+on:
+  workflow_call:
+    inputs:
+      stage:
+        type: string
+        required: true
+      target:
+        type: string
+        required: true
+      deployment:
+        type: string
+        required: true
+      revision:
+        type: string
+        required: true
+      plan_sha256:
+        type: string
+        required: true
+      plan:
+        type: string
+        required: true
+      recovery:
+        type: string
+        default: "null"
+      observation:
+        type: string
+        required: true
+    outputs:
+      observation_sha256:
+        description: Digest of the verified observation for this attempt
+        value: ${{ jobs.reconcile.outputs.observation_sha256 }}
+
+permissions:
+  contents: read
+
+jobs:
+  reconcile:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    outputs:
+      observation_sha256: ${{ steps.observe.outputs.observation_sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: observe
+        shell: bash
+        env:
+          STAGE: ${{ inputs.stage }}
+          TARGET: ${{ inputs.target }}
+          DEPLOYMENT: ${{ inputs.deployment }}
+          REVISION: ${{ inputs.revision }}
+          EXPECTED: ${{ inputs.plan_sha256 }}
+          PLAN: ${{ inputs.plan }}
+          RECOVERY: ${{ inputs.recovery }}
+          OBSERVATION: ${{ inputs.observation }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          if [[ "$GITHUB_SHA" != "$REVISION" ]]; then
+            echo "Delivery unverified. Run the trusted observer at the qualified revision." >&2
+            exit 1
+          fi
+          umask 077
+          evidence="$(mktemp -d "$RUNNER_TEMP/evidence.XXXXXXXX")"
+          printf '%s' "$PLAN" > "$evidence/plan"
+          printf '%s' "$OBSERVATION" > "$evidence/observed"
+          printf '%s' "$RECOVERY" > "$evidence/recovery"
+          python3 -IB tools/check_delivery.py "$evidence/plan" "$evidence/observed" \
+            --stage "$STAGE" --target "$TARGET" --deployment "$DEPLOYMENT" \
+            --recovery "$evidence/recovery" --revision "$REVISION" --plan-sha256 "$EXPECTED" > "$evidence/result"
+          python3 -I -c 'import json, sys
+          print("observation_sha256=" + json.load(sys.stdin)["observation_sha256"])' \
+            < "$evidence/result" >> "$GITHUB_OUTPUT"

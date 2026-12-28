@@ -1,0 +1,4 @@
+interface:
+  display_name: "Verify a Change"
+  short_description: "Reproduce a result and check its scope"
+  default_prompt: "Use $verify-change to review a change against its expected behavior."

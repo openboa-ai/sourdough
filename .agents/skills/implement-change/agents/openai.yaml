@@ -1,0 +1,4 @@
+interface:
+  display_name: "Implement a Change"
+  short_description: "Implement and replay a reviewed change"
+  default_prompt: "Use $implement-change to implement a reviewed behavior and verify recovery."

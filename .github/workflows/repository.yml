@@ -1,0 +1,198 @@
+name: Repository checks
+
+on:
+  pull_request:
+    branches: ["main", "codex/**"]  # starter-default-branch
+    types: [opened, reopened, synchronize, edited, ready_for_review, labeled, unlabeled]
+  push:
+    branches: ["main"]  # starter-default-branch
+
+permissions:
+  contents: read
+
+concurrency:
+  group: repository-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  naming:
+    name: Contribution names
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run required repository tests
+        run: python3 -I .github/scripts/run_required_tests.py .github/scripts
+      - name: Test repository initialization and settings
+        run: python3 -I .github/scripts/run_required_tests.py tools
+      - name: Check branch and PR title or final commit subject
+        run: python3 -I .github/scripts/check_conventions.py
+
+  hygiene:
+    name: Repository hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+    steps:
+      - name: Get verified tool installers
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: openboa-ai/.github
+          ref: 0d6bb15e85183386857bbee873826e85893b7cd6
+          persist-credentials: false
+          path: controls
+      - name: Get candidate history
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+          path: candidate
+      - name: Get trusted PR budget script from base
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+          path: base-repo
+      - name: Check PR batch budget and contract
+        if: ${{ github.event_name == 'pull_request' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f base-repo/.github/scripts/check_pr_budget.py ]]; then
+            script=base-repo/.github/scripts/check_pr_budget.py
+          else
+            script=candidate/.github/scripts/check_pr_budget.py
+          fi
+          python3 -I "$script" --repo candidate --base "$BASE_SHA" --head "$HEAD_SHA"
+      - name: Check changed lines
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git -C candidate rev-parse HEAD)" = "$HEAD_SHA"
+          if [[ "$BASE_SHA" == 0000000000000000000000000000000000000000 ]]; then
+            base=$(git -C candidate hash-object -t tree /dev/null)
+          else
+            base=$(git -C candidate merge-base "$BASE_SHA" "$HEAD_SHA")
+          fi
+          # Use the same text diff for whitespace checks and historical secret scanning.
+          printf '%s\n' '* diff whitespace=blank-at-eol,blank-at-eof,space-before-tab' > candidate/.git/info/attributes
+          git -C candidate diff --check --no-ext-diff --no-textconv "$base" "$HEAD_SHA" --
+      - name: Install pinned tools
+        run: |
+          bash controls/.github/scripts/install-actionlint.sh
+          bash controls/.github/scripts/install-gitleaks.sh
+      - name: Lint GitHub Actions workflows
+        shell: bash
+        run: |
+          set -euo pipefail
+          for dir in candidate/.github candidate/.github/workflows; do
+            [[ -d "$dir" && ! -L "$dir" ]]
+          done
+          shopt -s nullglob dotglob
+          workflows=(candidate/.github/workflows/*.yml candidate/.github/workflows/*.yaml)
+          (( ${#workflows[@]} > 0 ))
+          config=$(mktemp "$RUNNER_TEMP/actionlint.XXXXXX")
+          printf '{}\n' > "$config"
+          for file in "${workflows[@]}"; do
+            [[ -f "$file" && ! -L "$file" ]]
+            actionlint -config-file "$config" -shellcheck= -pyflakes= - < "$file"
+          done
+      - name: Prepare trusted zizmor configuration
+        shell: bash
+        run: |
+          printf 'rules: {}\n' > "$RUNNER_TEMP/zizmor.yml"
+      - name: Audit GitHub Actions security with zizmor
+        uses: zizmorcore/zizmor-action@1b4550e929643b8b26a62303c6bd64814271a4f1 # v0.9.2
+        with:
+          inputs: candidate/.github/workflows
+          config: ${{ runner.temp }}/zizmor.yml
+          collect: all
+          strict-collection: "true"
+          online-audits: "false"
+          advanced-security: "false"
+          annotations: "true"
+      - name: Scan reachable history and the working directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          options=(--config "$GITLEAKS_TRUSTED_CONFIG" --gitleaks-ignore-path /dev/null --ignore-gitleaks-allow --redact --no-banner)
+          gitleaks git "${options[@]}" --log-opts="--full-history HEAD" candidate
+          gitleaks dir "${options[@]}" candidate
+
+  design:
+    name: Design and acceptance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check repository and product code
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          venv="$RUNNER_TEMP/quality"
+          python3 -I -m venv "$venv"
+          "$venv/bin/python" -I -m pip install --only-binary=:all: --no-deps --require-hashes -r .github/quality-requirements.txt
+          PATH="$venv/bin:$PATH" python3 -IB tools/check_quality.py
+      - name: Check instruction references, installations and submitted evaluations
+        run: python3 -IB tools/check_context.py --base "$BASE_SHA"
+      - name: Verify the proposed history rules alongside the base rules
+        if: ${{ github.event_name == 'pull_request' }}
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if ! git diff --quiet "$BASE_SHA" HEAD -- .github/scripts/check_pr_budget.py .github/scripts/check_conventions.py; then
+            python3 -IB .github/scripts/check_pr_budget.py --base "$BASE_SHA" --head "$HEAD_SHA"
+          fi
+      - name: Compare the tested tree with the governing base
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          checker="$RUNNER_TEMP/check_design.py"
+          if [[ "$BASE_SHA" == 0000000000000000000000000000000000000000 ]]; then
+            git show HEAD:tools/check_design.py > "$checker"
+          elif git cat-file -e "$BASE_SHA:tools/check_design.py" 2>/dev/null; then
+            git show "$BASE_SHA:tools/check_design.py" > "$checker"
+          else
+            # Initial adoption. The protected workflow and new checker require owner review.
+            git cat-file -e "$BASE_SHA:WHITEPAPER.md"
+            git show HEAD:tools/check_design.py > "$checker"
+          fi
+          test -s "$checker"
+          test -f tools/check_design.py
+          python3 -IB "$checker" --base "$BASE_SHA"
+          if ! cmp -s "$checker" tools/check_design.py; then
+            python3 -IB tools/check_design.py --base "$BASE_SHA"
+          fi
+
+  required:
+    name: Required CI
+    needs: [naming, hygiene, design]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require every prerequisite to succeed
+        env:
+          NAMING: ${{ needs.naming.result }}
+          HYGIENE: ${{ needs.hygiene.result }}
+          DESIGN: ${{ needs.design.result }}
+        shell: bash
+        run: |
+          printf 'Contribution names=%s, Repository hygiene=%s\n' "$NAMING" "$HYGIENE"
+          printf 'Design and acceptance=%s\n' "$DESIGN"
+          [[ "$NAMING" == success && "$HYGIENE" == success && "$DESIGN" == success ]]

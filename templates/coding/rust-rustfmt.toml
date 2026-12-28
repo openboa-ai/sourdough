@@ -1,0 +1,7 @@
+# Canonical starter rustfmt configuration for OpenBoa Rust 2024 repositories.
+# Copy to repository root as `rustfmt.toml` (stable options only).
+
+edition = "2024"
+max_width = 100
+use_field_init_shorthand = true
+newline_style = "Unix"

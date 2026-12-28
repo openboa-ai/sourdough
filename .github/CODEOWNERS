@@ -1,0 +1,25 @@
+# The initializer sets the designated maintainer for each generated repository.
+# starter:owners
+/.github/ @SonSangjoon
+/.gitattributes @SonSangjoon
+/.gitleaks* @SonSangjoon
+/SECURITY.md @SonSangjoon
+/tools/ @SonSangjoon
+/WHITEPAPER.md @SonSangjoon
+AGENTS.md @SonSangjoon
+CLAUDE.md @SonSangjoon
+/docs/changes/ @SonSangjoon
+/.agents/skills/ @SonSangjoon
+/.claude/skills/ @SonSangjoon
+/evals/ @SonSangjoon
+/templates/design/ @SonSangjoon
+/docs/README.md @SonSangjoon
+/PRINCIPLES.md @SonSangjoon
+/TASTE.md @SonSangjoon
+/docs/sdlc.md @SonSangjoon
+/templates/docs/ @SonSangjoon
+/docs/ @SonSangjoon
+/templates/ @SonSangjoon
+/CONTRIBUTING.md @SonSangjoon
+/.gitignore @SonSangjoon
+# /starter:owners

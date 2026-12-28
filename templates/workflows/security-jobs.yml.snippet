@@ -1,0 +1,34 @@
+# Add these jobs to `.github/workflows/repository.yml` when your repository maintains package
+# lockfiles (`uv.lock`, `requirements*.lock`, `package-lock.json`, `pnpm-lock.yaml`, `Cargo.lock`, `Package.resolved`).
+# `osv-scan` runs under `permissions: contents: read` with zero elevated SARIF permissions so it
+# works identically on public repositories, private repositories, and fork pull requests.
+
+  osv-scan:
+    name: OSV vulnerability scan
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: google/osv-scanner-action/osv-scanner-action@32d3cd482bdadfb38b186c0ad1b031902d55d932 # v2.7.1
+        with:
+          scan-args: |-
+            --allow-no-lockfiles
+            --recursive
+            ./
+
+  # Optional for public repositories with Dependency Graph enabled:
+  # dependency-review:
+  #   name: Dependency review
+  #   if: ${{ github.event_name == 'pull_request' }}
+  #   runs-on: ubuntu-24.04
+  #   timeout-minutes: 5
+  #   steps:
+  #     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  #       with:
+  #         persist-credentials: false
+  #     - uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+  #       with:
+  #         fail-on-severity: high

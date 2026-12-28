@@ -1,0 +1,40 @@
+name: Release source checks
+
+on:
+  workflow_call:
+    outputs:
+      revision:
+        description: Clean source commit that passed the active behavior checks
+        value: ${{ jobs.source.outputs.revision }}
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      revision: ${{ steps.qualify.outputs.revision }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Provision pinned verification tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          venv="$RUNNER_TEMP/quality"
+          python3 -I -m venv "$venv"
+          "$venv/bin/python" -I -m pip install --only-binary=:all: --no-deps --require-hashes -r .github/quality-requirements.txt
+          echo "$venv/bin" >> "$GITHUB_PATH"
+      - id: qualify
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -IB tools/verify.py --release
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          printf 'revision=%s\n' "$GITHUB_SHA" >> "$GITHUB_OUTPUT"

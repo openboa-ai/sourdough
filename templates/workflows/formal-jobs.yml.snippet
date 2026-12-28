@@ -1,0 +1,130 @@
+# Opt-in formal protocol verification job for repositories that maintain `specs/formal/**`.
+# Add this job to `.github/workflows/repository.yml`, expose `run_formal` from `naming`
+# (true when `specs/formal/**` or formal-model test drivers change), list `formal` in
+# `required.needs`, and require:
+#   [[ ("$RUN_FORMAL" == false && "$FORMAL" == skipped) || ("$RUN_FORMAL" == true && "$FORMAL" == success) ]]
+#
+# Repositories without `specs/formal/**` should NOT include this job ($0 CI overhead).
+# Both tracks enforce three active, fail-closed anti-gaming gates:
+#   1. Clean model passes all invariants.
+#   2. Zero dead actions (final TLC -coverage block total > 0) / reached milestone observations (Quint).
+#   3. Deliberate negative mutants MUST fail specifically with a safety invariant violation
+#      (never a parse/type error or deadlock shortcut).
+
+  formal:
+    name: Formal protocol checks
+    needs: naming
+    if: ${{ needs.naming.outputs.run_formal == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      NO_COLOR: "1"
+      FORCE_COLOR: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # --- Track A: Quint (locked package-lock.json + SHA-256 verified Rust evaluator, zero JVM) ---
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: specs/formal/package-lock.json
+      - name: Verify Quint protocol models, observations, and negative mutants
+        working-directory: specs/formal
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm ci --ignore-scripts
+          # Pre-install SHA-256 verified Linux Rust evaluator into QUINT_HOME (avoids unauthenticated api.github.com fetch)
+          export QUINT_HOME="$RUNNER_TEMP/quint-home"
+          eval_dir="$QUINT_HOME/rust-evaluator-v0.8.0"
+          eval_tgz="$RUNNER_TEMP/quint_evaluator-v0.8.0.tar.gz"
+          mkdir -p "$eval_dir"
+          curl -fsSL -o "$eval_tgz" \
+            "https://github.com/quint-co/quint/releases/download/evaluator/v0.8.0/quint_evaluator-x86_64-unknown-linux-gnu.tar.gz"
+          echo "774020b648a887f511d040fd564a8223c62a996b80f8dc50ea24d8630235be51  $eval_tgz" | sha256sum -c -
+          tar -xzf "$eval_tgz" -C "$eval_dir"
+
+          # Configure >= 1 milestone observation and >= 1 deliberate negative mutant matching specs/formal/protocol.qnt.
+          # Fails closed if either list is left empty.
+          observations=(reachedRecovery)
+          mutant_steps=(mutantBuggyStep)
+          if [[ "${#observations[@]}" -lt 1 || "${#mutant_steps[@]}" -lt 1 ]]; then
+            echo "Both observations and mutant_steps must be non-empty (anti-gaming gate)" >&2
+            exit 1
+          fi
+
+          # Gate 1: Clean simulation (quint run chains parse + typecheck + simulation)
+          clean_out=$(npm exec --no -- quint run --backend rust --max-samples 10000 --max-steps 20 \
+            --invariant allInvariants protocol.qnt 2>&1) || { printf '%s\n' "$clean_out" >&2; exit 1; }
+          if ! grep -Fq "[ok] No violation found" <<<"$clean_out"; then
+            printf '%s\n' "$clean_out" >&2
+            exit 1
+          fi
+
+          # Gate 2: Verify every milestone observation is reachable in its own run
+          for obs in "${observations[@]}"; do
+            obs_out=$(npm exec --no -- quint run --backend rust --max-samples 5000 --max-steps 20 \
+              --invariant allInvariants --observation "$obs" protocol.qnt 2>&1) || { printf '%s\n' "$obs_out" >&2; exit 1; }
+            if ! grep -Fq "Observed $obs" <<<"$obs_out"; then
+              printf '%s\n' "$obs_out" >&2
+              exit 1
+            fi
+          done
+
+          # Gate 3: Verify every deliberate negative mutant fails specifically with "error: Invariant violated"
+          for mutant_step in "${mutant_steps[@]}"; do
+            set +e
+            mutant_out=$(npm exec --no -- quint run --backend rust --max-samples 5000 --max-steps 20 \
+              --step "$mutant_step" --invariant allInvariants protocol.qnt 2>&1)
+            mutant_rc=$?
+            set -e
+            if [[ "$mutant_rc" -eq 0 ]] || ! grep -qx "error: Invariant violated" <<<"$mutant_out"; then
+              printf '%s\n' "$mutant_out" >&2
+              echo "Mutant '$mutant_step' did not fail with an invariant violation (exit=$mutant_rc)" >&2
+              exit 1
+            fi
+          done
+
+      # --- Track B (Optional): Pure TLA+ with pinned SHA-256 tla2tools.jar (exhaustive BFS + coverage) ---
+      # - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      #   with:
+      #     distribution: temurin
+      #     java-version: "21"
+      # - name: Verify TLA+ models with TLC coverage and strict exit-12 negative mutants
+      #   shell: bash
+      #   run: |
+      #     set -euo pipefail
+      #     jar="$RUNNER_TEMP/tla2tools.jar"
+      #     curl -fsSL -o "$jar" "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+      #     echo "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88  $jar" | sha256sum -c -
+      #     set +e
+      #     clean_out=$(java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers auto \
+      #       -metadir "$RUNNER_TEMP/tlc-clean" -coverage 1 -cleanup \
+      #       -config specs/formal/Protocol.cfg specs/formal/Protocol.tla 2>&1)
+      #     clean_rc=$?
+      #     set -e
+      #     if [[ "$clean_rc" -ne 0 ]] || ! grep -Fq "Model checking completed. No error has been found." <<<"$clean_out"; then
+      #       printf '%s\n' "$clean_out" >&2
+      #       exit 1
+      #     fi
+      #     final_cov=$(awk '/The coverage statistics at/{buf=""} {buf=buf $0 "\n"} END{printf "%s", buf}' <<<"$clean_out")
+      #     cov_lines=$(grep -Ec '^<[^>]+ line [0-9]+.*>: [0-9]+:[0-9]+$' <<<"$final_cov" || true)
+      #     if [[ "$cov_lines" -lt 1 ]] || grep -Eq '^<[^>]+ line [0-9]+.*>: [0-9]+:0$' <<<"$final_cov"; then
+      #       printf '%s\n' "$final_cov" >&2
+      #       echo "TLC coverage failed (actions=$cov_lines or dead action total=0 detected)" >&2
+      #       exit 1
+      #     fi
+      #     set +e
+      #     mutant_out=$(java -XX:+UseParallelGC -cp "$jar" tlc2.TLC -workers auto \
+      #       -metadir "$RUNNER_TEMP/tlc-mutant1" -cleanup \
+      #       -config specs/formal/Mutant.cfg specs/formal/Mutant1.tla 2>&1)
+      #     mutant_rc=$?
+      #     set -e
+      #     if [[ "$mutant_rc" -ne 12 ]] || ! grep -Eq "Error: Invariant .* is violated" <<<"$mutant_out"; then
+      #       printf '%s\n' "$mutant_out" >&2
+      #       echo "TLA+ mutant did not fail with safety invariant violation exit 12 (exit=$mutant_rc)" >&2
+      #       exit 1
+      #     fi
