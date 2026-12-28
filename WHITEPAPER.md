@@ -1,69 +1,80 @@
 <!-- starter:project -->
-# Repository starter
-
-A starting point for projects with pull-request checks, secret scanning and repeatable GitHub settings.
+# sourdough
 <!-- /starter:project -->
 
 <!-- starter:whitepaper-draft -->
-> **Keep both draft markers while writing or revising this brief.** Only an
-> actual owner decision can replace this callout with an Accepted header.
-> See [recording the decision](docs/starter.md#recording-the-decision).
->
-> Start with the action in the user's current request. Use that action in
-> the example, the observable result, the false success and the owner decision.
-> The repository summary describes the project. If it suggests another action,
-> point out the difference and keep the requested action throughout the proof.
->
-> **FOUNDER GATE — REPLACE BEFORE DESIGNING:** Every repository MUST have a real, founder-approved `WHITEPAPER.md` before architecture specs, schemas, or product features are designed. Delete this callout block once authored. Keep this document concise (30–80 lines): one page of honest conviction beats a twenty-page manifesto.
+> **Draft for the founder.** The example below is a proposal. Product design
+> and implementation await a [recorded decision](docs/starter.md#recording-the-decision).
 <!-- /starter:whitepaper-draft -->
-
----
 
 ## 1. The Premise
 
-*What broken reality, structural seam, or shift in constraints makes this project necessary now?*
-
----
+A founder can delegate a task and still be the only person who notices a missed
+opportunity, connects two pieces of work or restarts a stalled effort. If the
+founder has to supply the next instruction every morning, the company stops
+the moment the founder steps away.
 
 ## 2. Thesis: What This Project Is
 
-*State what this project is in 2–4 plain sentences of conviction—its irreducible essence, not a feature list.*
-
----
+Sourdough lets a founder entrust a continuing business objective to a company
+staffed by agents. The founder sets direction, commits resources and decides
+which powers to grant. Employees discover what needs doing, choose methods,
+coordinate, act and revisit decisions as the world changes. They owe the
+company an account of what changed, what it cost and what remains at risk.
 
 ## 3. Target, Endgame & First Proof
 
-*Trace a specific person from their starting situation through their next
-action and visible outcome. Name the evidence they would have at the time.
-Distinguish possible timings from guarantees. Contrast a convincing failure.*
+**Who.** A founder wants to return after a week away and make the next
+decision about the business without reconstructing a week of conversations.
 
-- **Who this is for & the felt human moment:** *Describe the concrete human breakthrough moment that proves this project works.*
-- **3–10 year endgame:** *Where does this trajectory compound if the thesis is right?*
-- **0→1 first proof:** *What single hard, verifiable wedge proves the core works before expanding?*
+**Endgame.** Over years the company gets better at allocating scarce effort.
+A successor can challenge a past decision, learn why it was reasonable at the
+time and act on better evidence without losing outstanding obligations.
 
----
+**Proposed first proof.** Give a quantitative research company seven days to
+decide whether to replace its current simulated strategy. Keep the comparison
+period and cost assumptions fixed. Allow paper decisions only, with no real
+orders or spending. Give no daily instructions.
+
+On day three an employee notices a source correction. The candidate's apparent
+lead of 6 basis points over the incumbent becomes a loss of 2 basis points
+after recomputing the same comparison net of costs. The agent doing the work
+stops midway. The company recovers, withdraws the stale recommendation and
+keeps the incumbent. A request for a paid data source waits for the founder.
+An independent check using available data continues.
+
+On return the founder can verify the unchanged paper allocation, reproduce the
+reversal from the two source versions and see who owns the next observation.
+If the correction cannot be verified, the comparison stays open. An unchanged
+allocation alone could equally mean that everyone stopped working.
+
+**False success.** Every agent reports completion, yet the decision still
+uses the old numbers or the founder has to restart the independent check.
+A sound paper decision alone establishes no claim of future profit.
+
+**Founder decision.** Should the first proof be a company that independently
+owns this week of research and its paper allocation decision within those limits?
 
 ## 4. Core Product Laws (3–5 Non-Negotiables)
 
-*Permanent truths that every downstream specification, interface, and change is audited against:*
-
-1. **Law 1:** *...*
-2. **Law 2:** *...*
-3. **Law 3:** *...*
-
----
+1. Delegate an outcome. Employees can initiate, change or abandon work within
+   their mandate and must explain what would change their judgment.
+2. Limit authority at the affected action. A decision outside the mandate
+   goes back to its owner while unrelated authorized work continues.
+3. Keep responsibility through interruption. A change of agent or employee
+   leaves the company accountable for open commitments and uncertain effects.
+4. Judge the result where it happened. Include losses, costs, deliberate
+   inaction and missing evidence when comparing against the next best choice.
 
 ## 5. Explicit Non-Goals (The Structural "No")
 
-*What this project explicitly refuses to become so scope cannot drift:*
-
-- *Refusal 1*
-- *Refusal 2*
-- *Refusal 3*
-
----
+- Requiring the founder to dispatch routine work or repair ordinary failures.
+- Imposing one industry, organization chart or sequence of tasks on every company.
+- Authorizing real capital or claiming investment performance from this proof.
 
 ## 6. What Endures vs. What Swaps
 
-- **Endures (slow durable truth):** *What permanent truth, data, or contract must outlive today's stack?*
-- **Swaps (fast-expiring layers):** *Which models, frameworks, hosts, or outer adapters stay cleanly replaceable?*
+The company owns its objectives, resources, systems and obligations. An
+employee carries a continuing responsibility. Agents, tools and models can
+change as the work demands. Quantitative research is one business in which
+to test that distinction.

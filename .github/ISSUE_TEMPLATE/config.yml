@@ -2,6 +2,6 @@ blank_issues_enabled: true
 contact_links:
   - name: Report a vulnerability privately
     # starter:report
-    url: https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability
+    url: https://github.com/openboa-ai/sourdough/security/advisories/new
     # /starter:report
     about: Open the Security tab in this repository to send a private report.

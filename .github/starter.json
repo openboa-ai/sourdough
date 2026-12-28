@@ -1,0 +1,8 @@
+{
+  "repo": "openboa-ai/sourdough",
+  "description": "put the dough to work",
+  "reviewer": "@SonSangjoon",
+  "default_branch": "main",
+  "starter_version": 1,
+  "brief_header": "title"
+}

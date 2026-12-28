@@ -1,7 +1,5 @@
 <!-- starter:project -->
-# Repository starter
-
-A starting point for projects with pull-request checks, secret scanning and repeatable GitHub settings.
+# sourdough
 <!-- /starter:project -->
 
 ## Choose the first action

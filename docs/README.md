@@ -1,5 +1,28 @@
 # From a user request to a verified change
 
+## Sourdough
+
+Read [TASTE](../TASTE.md), the [founding brief](../WHITEPAPER.md) and
+[engineering principles](../PRINCIPLES.md) in that order. The founder's
+decision in the brief is open. The paths below are destinations for future
+decisions. Use the [record directory](#project-records) to find actual work.
+
+| Reader's question | Where the answer belongs after approval |
+|---|---|
+| What can the founder delegate and what remains theirs to decide? | `docs/PRD.md` names the promise and its limits. |
+| Did the company choose to hold, or did it stall? | `docs/prd-acceptance.md` gives both cases, observable differences and forbidden effects. |
+| Did the decision improve on keeping the incumbent at the same cost? | `docs/metrics/` defines units, costs and exclusions. `docs/evaluations/` fixes the comparison and counterexamples before observing results. |
+| Who is accountable if work changes hands? | `docs/architecture.md` explains responsibilities and failure boundaries. Link shared contracts only where a second reader depends on them. |
+| What exactly will change and how can we tell? | `docs/changes/<id>/spec.md` connects an approved promise to runnable cases. `docs/verification/` describes independent checks and recovery. |
+| What happened on this revision? | `docs/evidence/` records observations, costs, unresolved effects and gaps. Link the run from its owning record. |
+
+Derive acceptance cases from the founder's promise independently of the
+architecture. Test whether commitments survived the interruption. Evaluate
+the quality of the decision separately against the same cases and budget.
+A passing recovery test cannot establish that the company chose well.
+
+## Using this map
+
 **Repairing navigation?** Edit this map in place. Point the home page at
 the current section here. Link the existing rule, cases, checkpoint and
 evidence from that section. Label retired links as history. Preserve the
