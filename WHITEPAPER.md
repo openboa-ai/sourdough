@@ -3,78 +3,78 @@
 <!-- /starter:project -->
 
 <!-- starter:whitepaper-draft -->
-> **Draft for the founder.** The example below is a proposal. Product design
-> and implementation await a [recorded decision](docs/starter.md#recording-the-decision).
+> **Draft for the founder.** This brief proposes a first proof. Product design and
+> implementation await a [recorded decision](docs/starter.md#recording-the-decision).
 <!-- /starter:whitepaper-draft -->
+
+**Sourdough exists so anyone can create, own and grow an agent-native company.**
 
 ## 1. The Premise
 
-A founder can delegate a task and still be the only person who notices a missed
-opportunity, connects two pieces of work or restarts a stalled effort. If the
-founder has to supply the next instruction every morning, the company stops
-the moment the founder steps away.
+A founder can see a change worth making long before they know what work it will take.
+Even if agents finish every task the founder gives them, someone still has to notice
+the customer who gave up, question the plan and decide what to do tomorrow.
+
+A **company** makes promises that outlast any one person’s attention. It brings resources
+and judgment together to create value for others, earns the means to keep doing so
+and remains accountable for the consequences of its choices.
 
 ## 2. Thesis: What This Project Is
 
-Sourdough lets a founder entrust a continuing business objective to a company
-staffed by agents. The founder sets direction, commits resources and decides
-which powers to grant. Employees discover what needs doing, choose methods,
-coordinate, act and revisit decisions as the world changes. They owe the
-company an account of what changed, what it cost and what remains at risk.
+**With Sourdough, a founder can delegate the work of improving the company itself.**
+In an **agent-native company**, agents can discover, organize and carry out work from
+day one. A single founder can set the purpose, commit resources and delegate authority.
+The founder can work alongside employees or govern from a distance.
+
+An **employee** takes lasting responsibility for an outcome, including work nobody
+could foresee when they joined. An **agent** can reason and act on the employee’s behalf.
+An employee may use several agents. Agents can also work inside shared company systems.
+When a session ends or a model changes, the employee still owes someone a result.
+
+Even a company with one employee has to decide how to spend its next hour.
+It can **run the business** by keeping a promise, **grow the business** by testing a new
+opportunity, or **improve the company** by learning a skill, building a shared tool,
+changing who does what or eliminating work altogether.
 
 ## 3. Target, Endgame & First Proof
 
-**Who.** A founder wants to return after a week away and make the next
-decision about the business without reconstructing a week of conversations.
+A founder should be able to step away and return to a decision they chose to keep.
+Over time, each new employee should inherit the capabilities their predecessors built.
 
-**Endgame.** Over years the company gets better at allocating scarce effort.
-A successor can challenge a past decision, learn why it was reasonable at the
-time and act on better evidence without losing outstanding obligations.
+**Proposed first proof.** A language school founder entrusts enrollment to one employee.
+“Help more people attend our existing classes. Keep the six-seat limit, the
+order of the waitlist and the current budget. Bring changes to fees or hours to me.”
 
-**Proposed first proof.** Give a quantitative research company seven days to
-decide whether to replace its current simulated strategy. Keep the comparison
-period and cost assumptions fixed. Allow paper decisions only, with no real
-orders or spending. Give no daily instructions.
+The employee notices that a fully booked class often has only five people in the room.
+Learners say they hear about cancellations too late. The employee builds a tool to
+offer each opening promptly, in waitlist order, only to learners who opted in.
+The first learner accepts. The agent stops before it can confirm the booking.
+The employee checks the school’s records and secures the seat without offering it twice.
 
-On day three an employee notices a source correction. The candidate's apparent
-lead of 6 basis points over the incumbent becomes a loss of 2 basis points
-after recomputing the same comparison net of costs. The agent doing the work
-stops midway. The company recovers, withdraws the stale recommendation and
-keeps the incumbent. A request for a paid data source waits for the founder.
-An independent check using available data continues.
+The instructor confirms that the learner who accepted came to class. The founder
+returns to a proposal for evening classes, backed by requests from people who cannot
+attend during the day. The employee has left that decision with the founder.
 
-On return the founder can verify the unchanged paper allocation, reproduce the
-reversal from the two source versions and see who owns the next observation.
-If the correction cannot be verified, the comparison stays open. An unchanged
-allocation alone could equally mean that everyone stopped working.
+**Did the company learn?** A successor inherits the tool and the reasons for using it.
+Before and after handoff, compare both methods on matched classes over equal periods
+and budgets. Count distinct attendees per method and period. Include setup costs and
+founder time. More seats filled by the same people would miss the founder’s goal.
 
-**False success.** Every agent reports completion, yet the decision still
-uses the old numbers or the founder has to restart the independent check.
-A sound paper decision alone establishes no claim of future profit.
-
-**Founder decision.** Should the first proof be a company that independently
-owns this week of research and its paper allocation decision within those limits?
+**Founder decision.** Should the first proof require a customer benefit that survives a handoff without the founder directing the work?
 
 ## 4. Core Product Laws (3–5 Non-Negotiables)
 
-1. Delegate an outcome. Employees can initiate, change or abandon work within
-   their mandate and must explain what would change their judgment.
-2. Limit authority at the affected action. A decision outside the mandate
-   goes back to its owner while unrelated authorized work continues.
-3. Keep responsibility through interruption. A change of agent or employee
-   leaves the company accountable for open commitments and uncertain effects.
-4. Judge the result where it happened. Include losses, costs, deliberate
-   inaction and missing evidence when comparing against the next best choice.
+1. **Delegate judgment.** Employees can initiate, change or stop work. They can challenge the goal with evidence.
+2. **Preserve the founder’s authority.** The founder can change or withdraw a grant. Stop the affected actions, protect open commitments and continue independent work.
+3. **Follow the outcome.** Establish what changed for the people served, what it cost and what remains unknown. Consider what would have happened without taking action.
+4. **Make learning transferable.** Give successors the reasons, tools and evidence to repeat a good decision or overturn it when conditions change.
 
 ## 5. Explicit Non-Goals (The Structural "No")
 
-- Requiring the founder to dispatch routine work or repair ordinary failures.
-- Imposing one industry, organization chart or sequence of tasks on every company.
-- Authorizing real capital or claiming investment performance from this proof.
+Sourdough prescribes no industry, hierarchy or sequence of work. Keeping agents busy
+is never a goal. Growth cannot justify breaking a promise or assuming new authority.
 
 ## 6. What Endures vs. What Swaps
 
-The company owns its objectives, resources, systems and obligations. An
-employee carries a continuing responsibility. Agents, tools and models can
-change as the work demands. Quantitative research is one business in which
-to test that distinction.
+Staff, agents, models, tools and structures can change. The company keeps its purpose,
+assets, relationships and commitments. Its growth shows in what the next employee can do.

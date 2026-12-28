@@ -4,14 +4,15 @@
 put the dough to work
 <!-- /starter:project -->
 
-Sourdough is a proposal for a company staffed by agents. The founder sets
-direction and limits. Employees decide what to do next, recover from setbacks
-and show the founder what changed while they were away.
+Sourdough aims to let anyone create, own and grow an agent-native company.
+The founder sets direction and delegates authority. Employees discover work,
+serve customers and improve how the company operates. What they learn should
+help the next employee make a better decision.
 
 ## Start here
 
-1. Read the [founding brief](WHITEPAPER.md) and its proposed week without
-   founder intervention. The first decision belongs to the founder.
+1. Read the [whitepaper](WHITEPAPER.md) and its proposed first proof. Can an
+   improvement reach a customer and survive a change of employee?
 2. Follow the [document map](docs/README.md#sourdough) from that decision to
    the evidence a founder would need. Product design and code await approval.
 
