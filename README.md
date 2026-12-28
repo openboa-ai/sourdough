@@ -5,8 +5,9 @@ put the dough to work
 <!-- /starter:project -->
 
 Sourdough aims to let anyone create, own and grow an agent-native company.
-A founder sets its purpose and delegates authority. Agents discover work,
-serve customers and change how the company organizes itself.
+A founder sets its purpose and delegates authority. Each agent is an individual
+with its own memory, judgment and responsibilities. It can use subagents to
+work in parallel and join other agents to reorganize the company.
 
 ## Start here
 

@@ -55,11 +55,22 @@ Learner accepts → interruption → check the school's booking record
                                  └─ uncertain      → protect the seat and reconcile
 ```
 
-**Test continuity.** Interrupt just before and just after the booking takes effect.
-Replace the agent. Check the order of offers, attempted contacts and booking history.
-Once resolved, the learner has one seat. Nobody receives a conflicting offer and the
-outgoing agent loses its authority. With no eligible consent, send nothing. Requests
-for evening classes can support a proposal to the founder while enrollment continues.
+**Interrupt a subagent.** In a separate recovery exercise, have the enrollment agent
+use a subagent to book the seat. Stop the subagent just before the booking takes
+effect, then repeat on a fresh case just after it takes effect. The enrollment agent
+remains responsible in both cases. It checks the record and finishes the work.
+Replacing its subagent does not count as a handoff.
+
+**Change the responsible agent.** Replay both interruptions with the enrollment
+agent leaving the company. Withdraw its authority, including that of its subagents.
+The company retains the open offer until an authorized successor can reconcile it.
+The successor must be able to act from the company’s records without the founder
+reconstructing private conversations.
+
+Check the order of offers, attempted contacts, who acted and the booking history.
+Once resolved, the learner has one seat. Nobody receives a conflicting offer.
+With no eligible consent, send nothing. Requests for evening classes can support
+a proposal to the founder while ordinary enrollment continues.
 
 **Evaluate the benefit.** Compare all three approaches before and after the handoff.
 Count distinct people who attended at least once per approach and period, including

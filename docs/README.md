@@ -21,10 +21,10 @@ to find existing work. The paths below are destinations after approval.
 | What happened on this revision? | `docs/evidence/` records observations, costs, unresolved effects and gaps. Link the run from its owning record. |
 
 Derive acceptance cases from the founder's promise independently of the
-architecture. Test that an interruption preserves consent and every open
-promise. Evaluate the customer result separately by comparing the old and
-new approaches after handoff. Include the cost of changing how the company
-works and any help the founder had to give.
+architecture. Interrupting a subagent tests how the same agent recovers.
+Replacing the responsible agent tests whether the company can keep a promise
+through a handoff. Check consent in both cases. Compare customer outcomes
+separately and include the cost of setup, recovery and founder involvement.
 
 ## Using this map
 
